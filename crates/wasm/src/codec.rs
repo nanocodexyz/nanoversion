@@ -32,7 +32,6 @@ pub fn namespace_of(code: u32) -> Option<Namespace> {
 pub fn encode_call(call: &Call) -> Vec<u8> {
     let mut writer = Writer::with_capacity(16 + call.target.len() + call.body.len());
     writer.u32(call.round);
-    writer.u8(u8::from(call.probe));
     writer.str(&call.method);
     writer.str(&call.target);
     writer.bytes(&call.body);
@@ -43,11 +42,6 @@ pub fn decode_call(bytes: &[u8], limits: &Limits) -> Result<Call, DecodeError> {
     let mut reader = Reader::new(bytes);
     let call = Call {
         round: reader.u32()?,
-        probe: match reader.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(DecodeError::Invalid { what: "probe" }),
-        },
         method: reader.str(CALL_METHOD_BYTES_MAX)?.to_string(),
         target: reader.str(CALL_TARGET_BYTES_MAX)?.to_string(),
         body: reader.bytes(limits.blob_bytes_max.max(limits.text_bytes_max))?.to_vec(),

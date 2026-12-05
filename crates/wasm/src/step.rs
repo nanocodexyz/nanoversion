@@ -1,5 +1,6 @@
 use crate::host::{Host, Lookup};
 use crate::overlay::Overlay;
+use crate::round::{ROUND_PATH, decode_calls, encode_responses, round};
 use nanoversion_core::codec::DecodeError;
 use nanoversion_core::{Canary, Change, Changeset, Config, Hash, Namespace, Refusal, Repo};
 use nanoversion_http::{Handler, Request, Response};
@@ -12,6 +13,7 @@ pub struct StepConfig {
     pub limits: Limits,
     pub needs_max: u64,
     pub rounds_max: u32,
+    pub round_rounds_max: u32,
 }
 
 impl StepConfig {
@@ -24,6 +26,7 @@ impl StepConfig {
             },
             needs_max: 1024,
             rounds_max: 64,
+            round_rounds_max: 1024,
         }
     }
 }
@@ -31,7 +34,6 @@ impl StepConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub round: u32,
-    pub probe: bool,
     pub method: String,
     pub target: String,
     pub body: Vec<u8>,
@@ -44,11 +46,16 @@ pub enum Outcome {
 }
 
 pub fn step<H: Host>(host: H, config: &StepConfig, call: Call) -> Outcome {
-    assert!(config.needs_max > 0 && config.rounds_max > 0);
-    if call.round >= config.rounds_max {
+    assert!(config.needs_max > 0 && config.rounds_max > 0 && config.round_rounds_max > 0);
+    let (bound, rounds_max) = if call.target == ROUND_PATH {
+        ("round_rounds_max", config.round_rounds_max)
+    } else {
+        ("rounds_max", config.rounds_max)
+    };
+    if call.round >= rounds_max {
         return Outcome::Response(refusal_response(&Refusal::Full {
-            bound: "rounds_max",
-            value: u64::from(config.rounds_max),
+            bound,
+            value: u64::from(rounds_max),
         }));
     }
     let request = Request {
@@ -60,11 +67,22 @@ pub fn step<H: Host>(host: H, config: &StepConfig, call: Call) -> Outcome {
     let service = RepoService::new(Repo::new(Overlay::new(host), config.repo.clone()), config.limits);
     let response = if request.method == "POST" && request.path() == "/v1/objects" {
         objects(&service.repo.store, &request.body, config, call.round)
-    } else {
-        for (namespace, key) in hints(&request, config).iter().take(config.needs_max as usize) {
-            service.repo.store.lookup(*namespace, key);
+    } else if request.method == "POST" && request.path() == ROUND_PATH {
+        match decode_calls(&request.body, &config.limits) {
+            Ok(calls) => {
+                prefetch(&service.repo.store, calls.iter().flat_map(|call| hints(call, config)), config);
+                if service.repo.store.needs_count() > 0 {
+                    return Outcome::Need(service.repo.store.needs());
+                }
+                Response::new(200, encode_responses(&round(&service, calls))).with_header("content-type", nanoversion_protocol::BINARY_TYPE)
+            }
+            Err(error) => refusal_response(&Refusal::Invalid {
+                what: format!("round calls: {error:?}"),
+            }),
         }
-        if call.probe || service.repo.store.needs_count() > 0 {
+    } else {
+        prefetch(&service.repo.store, hints(&request, config), config);
+        if service.repo.store.needs_count() > 0 {
             return Outcome::Need(service.repo.store.needs());
         }
         service.handle(request)
@@ -80,6 +98,12 @@ pub fn step<H: Host>(host: H, config: &StepConfig, call: Call) -> Outcome {
     }
 }
 
+fn prefetch<H: Host>(store: &Overlay<H>, hints: impl Iterator<Item = (Namespace, Hash)>, config: &StepConfig) {
+    for (namespace, key) in hints.take(config.needs_max as usize) {
+        store.lookup(namespace, &key);
+    }
+}
+
 fn changesets(text: &str) -> Vec<(Namespace, Hash)> {
     text.split('/')
         .filter_map(|part| Hash::from_hex(part).ok())
@@ -87,7 +111,11 @@ fn changesets(text: &str) -> Vec<(Namespace, Hash)> {
         .collect()
 }
 
-fn hints(request: &Request, config: &StepConfig) -> Vec<(Namespace, Hash)> {
+fn hints(request: &Request, config: &StepConfig) -> std::vec::IntoIter<(Namespace, Hash)> {
+    hints_of(request, config).into_iter()
+}
+
+fn hints_of(request: &Request, config: &StepConfig) -> Vec<(Namespace, Hash)> {
     let path = request.path().strip_prefix("/v1/").unwrap_or_default();
     let (endpoint, rest) = path.split_once('/').unwrap_or((path, ""));
     let first = rest.split('/').next().unwrap_or_default();

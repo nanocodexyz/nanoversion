@@ -33,6 +33,7 @@ name = "nanoversion-sim"
 version = "0.1.0"
 dependencies = [
  "nanoversion-core",
+ "nanoversion-http",
  "nanoversion-protocol",
  "nanoversion-stores",
  "nanoversion-wasm",

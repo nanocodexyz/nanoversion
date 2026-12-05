@@ -1,16 +1,20 @@
 use crate::fault::FaultStore;
 use crate::prng::Prng;
+use nanoversion_core::codec::DecodeError;
 use nanoversion_core::{Config, Hash, LandOutcome, Namespace, ObjectStore, RefStore, Refusal, StoreError};
+use nanoversion_http::Request;
 use nanoversion_protocol::wire::decode_land;
 use nanoversion_protocol::{decode_refusal, percent_encode};
 use nanoversion_wasm::{
-    Call, DERIVED_KEYED_BY_CHANGESET, Host, Lookup, Outcome, StepConfig, decode_call, decode_outcome, encode_call, encode_outcome, step,
+    Call, DERIVED_KEYED_BY_CHANGESET, Host, Lookup, Outcome, ROUND_PATH, StepConfig, decode_call, decode_outcome, decode_responses,
+    encode_call, encode_calls, encode_outcome, step,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 pub const EDGE_LAND_PER_MILLE: u64 = 250;
 pub const EDGE_CACHE_CLEAR_PER_MILLE: u64 = 100;
+pub const EDGE_ROUND_PER_MILLE: u64 = 500;
 pub const EDGE_CACHE_OBJECTS_MAX: usize = 4096;
 const EDGE_SEED_MIX: u64 = 0xed6e_0000_0000_0001;
 
@@ -118,18 +122,41 @@ impl Edge {
             state.absent.clear();
             state.fresh.clear();
         }
-        let target = format!("/v1/land/{}/{}", percent_encode(ref_name, true), changeset.to_hex());
-        self.drive(store, &target)
+        let land = Request {
+            method: "POST".to_string(),
+            target: format!("/v1/land/{}/{}", percent_encode(ref_name, true), changeset.to_hex()),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        if self.chance(EDGE_ROUND_PER_MILLE) {
+            return self.drive_round(store, land);
+        }
+        Ok(self
+            .drive(store, &land.target, Vec::new())?
+            .and_then(|body| decode_land(&body).map_err(protocol_of)))
     }
 
-    fn drive(&self, store: &FaultStore, target: &str) -> EdgeLand {
-        for round in 0..=self.config.rounds_max {
+    fn drive_round(&self, store: &FaultStore, land: Request) -> EdgeLand {
+        let answered = self.drive(store, ROUND_PATH, encode_calls(&[land]))?;
+        let body = match answered {
+            Err(refusal) => return Ok(Err(refusal)),
+            Ok(body) => body,
+        };
+        let mut responses = decode_responses(&body, &self.config.limits).map_err(|error| format!("round responses: {error:?}"))?;
+        if responses.len() != 1 {
+            return Err(format!("round of one land answered {} times", responses.len()));
+        }
+        let response = responses.remove(0);
+        Ok(answer(&response.body, response.status, &self.config).and_then(|body| decode_land(&body).map_err(protocol_of)))
+    }
+
+    fn drive(&self, store: &FaultStore, target: &str, body: Vec<u8>) -> Result<Result<Vec<u8>, Refusal>, String> {
+        for round in 0..=self.config.rounds_max.max(self.config.round_rounds_max) {
             let call = Call {
                 round,
-                probe: false,
                 method: "POST".to_string(),
                 target: target.to_string(),
-                body: Vec::new(),
+                body: body.clone(),
             };
             let call = decode_call(&encode_call(&call), &self.config.limits).map_err(|error| format!("call codec: {error:?}"))?;
             self.state.lock().expect("edge host lock").unknowns.clear();
@@ -181,13 +208,15 @@ impl Edge {
     }
 }
 
-fn answer(body: &[u8], status: u16, config: &StepConfig) -> Result<LandOutcome, Refusal> {
-    let protocol = |what: String| Refusal::Store(StoreError::Protocol { what });
+fn protocol_of(error: DecodeError) -> Refusal {
+    Refusal::Store(StoreError::Protocol {
+        what: format!("edge answer: {error:?}"),
+    })
+}
+
+fn answer(body: &[u8], status: u16, config: &StepConfig) -> Result<Vec<u8>, Refusal> {
     if status == 200 {
-        return decode_land(body).map_err(|error| protocol(format!("land: {error:?}")));
+        return Ok(body.to_vec());
     }
-    match decode_refusal(body, &config.limits) {
-        Ok(refusal) => Err(refusal),
-        Err(error) => Err(protocol(format!("refusal: {error:?}"))),
-    }
+    Err(decode_refusal(body, &config.limits).unwrap_or_else(protocol_of))
 }
