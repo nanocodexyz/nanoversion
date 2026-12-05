@@ -11,12 +11,13 @@ const NAV_ITEMS = [
   { slug: "quickstart", label: "Quickstart", ordinal: "02" },
   { slug: "concepts", label: "Concepts", ordinal: "03" },
   { slug: "cli", label: "CLI", ordinal: "04" },
-  { slug: "api", label: "HTTP API", ordinal: "05" },
+  { slug: "api", label: "HTTP API", topLabel: "API", ordinal: "05" },
   { slug: "stores", label: "Stores", ordinal: "06" },
-  { slug: "architecture", label: "Architecture", ordinal: "07" },
-  { slug: "benchmarks", label: "Benchmarks", ordinal: "08" },
-  { slug: "contributing", label: "Contributing", ordinal: "09" },
-  { slug: "ds", label: "Design System", topLabel: "DS", ordinal: "10" },
+  { slug: "workers", label: "Cloudflare Workers", topLabel: "Workers", ordinal: "07" },
+  { slug: "architecture", label: "Architecture", topLabel: "Arch", ordinal: "08" },
+  { slug: "benchmarks", label: "Benchmarks", topLabel: "Bench", ordinal: "09" },
+  { slug: "contributing", label: "Contributing", topLabel: "Contrib", ordinal: "10" },
+  { slug: "ds", label: "Design System", topLabel: "DS", ordinal: "11" },
 ];
 
 const REPO_URL = "https://github.com/nanocodexyz/nanoversion";
@@ -271,7 +272,7 @@ function renderPage({ meta, html, toc }) {
     return '<li><a class="nv-sidebar-link" href="' + pageHref(item.slug) + '"' + cur + '><span class="nv-ordinal">' + item.ordinal + " </span>" + escapeHtml(item.label) + "</a></li>";
   }).join("\n          ");
   const tocHtml = toc.length > 0 ? '<div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list">' + toc.map((h) => '<li><a class="nv-toc-link" href="#' + h.id + '">' + escapeHtml(h.label) + "</a></li>").join("") + "</ul></div>" : "";
-  const footer = '<footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer>';
+  const footer = '<footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/workers/">Workers</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer>';
   const eyebrow = meta.eyebrow ? '<div class="nv-eyebrow">' + escapeHtml(meta.eyebrow) + "</div>" : "";
   const lead = meta.lead ? '<p class="nv-lead">' + renderInline(meta.lead) + "</p>" : "";
   const bodyShell = isWide
