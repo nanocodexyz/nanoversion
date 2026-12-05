@@ -1,8 +1,6 @@
 use nanoversion_core::{Hash, Namespace, StoreError};
-use nanoversion_protocol::wire::namespace_parse;
-use nanoversion_protocol::{ObjectSource, RemoteRepo};
+use nanoversion_protocol::{ObjectSource, RemoteRepo, wire_header};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -83,13 +81,6 @@ impl<V: Clone> Lru<V> {
         Some(value.clone())
     }
 
-    fn remove(&mut self, key: &Key) {
-        if let Some((bytes, tick, _)) = self.entries.remove(key) {
-            self.order.remove(&tick);
-            self.bytes -= bytes;
-        }
-    }
-
     fn admit(&mut self, key: Key, bytes: u64, value: V) -> Vec<Key> {
         let mut evicted = Vec::new();
         if bytes > self.bytes_max || self.entries.contains_key(&key) {
@@ -150,91 +141,6 @@ impl Cache for MemoryCache {
     }
 }
 
-pub struct DiskCache {
-    root: PathBuf,
-    lru: Mutex<Lru<()>>,
-    temporary: AtomicU64,
-}
-
-impl DiskCache {
-    pub fn open(root: PathBuf, bytes_max: u64) -> Result<DiskCache, String> {
-        let cache = DiskCache {
-            root,
-            lru: Mutex::new(Lru::new(bytes_max)),
-            temporary: AtomicU64::new(0),
-        };
-        let temporary = cache.root.join("tmp");
-        let _ = std::fs::remove_dir_all(&temporary);
-        std::fs::create_dir_all(&temporary).map_err(|error| format!("create {}: {error}", temporary.display()))?;
-        let mut found = Vec::new();
-        for directory in std::fs::read_dir(&cache.root).map_err(|error| format!("read {}: {error}", cache.root.display()))? {
-            let directory = directory.map_err(|error| format!("read dir: {error}"))?;
-            let Some(namespace) = directory.file_name().to_str().and_then(namespace_parse) else {
-                continue;
-            };
-            for file in std::fs::read_dir(directory.path()).map_err(|error| format!("read dir: {error}"))? {
-                let file = file.map_err(|error| format!("read dir: {error}"))?;
-                let key = file.file_name().to_str().and_then(|name| Hash::from_hex(name).ok());
-                let bytes = file.metadata().map(|metadata| metadata.len());
-                if let (Some(key), Ok(bytes)) = (key, bytes) {
-                    found.push(((namespace, key), bytes));
-                }
-            }
-        }
-        found.sort();
-        for (key, bytes) in found {
-            cache.admit(key, bytes);
-        }
-        Ok(cache)
-    }
-
-    fn path(&self, key: &Key) -> PathBuf {
-        self.root.join(key.0.prefix()).join(key.1.to_hex())
-    }
-
-    fn admit(&self, key: Key, bytes: u64) {
-        let evicted = self.lru.lock().expect("cache lock").admit(key, bytes, ());
-        for old in evicted {
-            let _ = std::fs::remove_file(self.path(&old));
-        }
-    }
-}
-
-impl Cache for DiskCache {
-    fn lookup(&self, namespace: Namespace, key: &Hash) -> Option<Vec<u8>> {
-        let key = (namespace, *key);
-        self.lru.lock().expect("cache lock").touch(&key)?;
-        match std::fs::read(self.path(&key)) {
-            Ok(bytes) => Some(bytes),
-            Err(_) => {
-                self.lru.lock().expect("cache lock").remove(&key);
-                None
-            }
-        }
-    }
-    fn insert(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) {
-        let key = (namespace, *key);
-        if bytes.len() as u64 > self.lru.lock().expect("cache lock").bytes_max {
-            return;
-        }
-        let path = self.path(&key);
-        let temporary = self
-            .root
-            .join("tmp")
-            .join(self.temporary.fetch_add(1, Ordering::Relaxed).to_string());
-        let parent = path.parent().expect("object path has a namespace directory");
-        let written = std::fs::create_dir_all(parent)
-            .and_then(|()| std::fs::write(&temporary, bytes))
-            .and_then(|()| std::fs::rename(&temporary, &path));
-        if written.is_ok() {
-            self.admit(key, bytes.len() as u64);
-        }
-    }
-    fn usage(&self) -> Usage {
-        self.lru.lock().expect("cache lock").usage()
-    }
-}
-
 struct Flight {
     done: Mutex<Option<Fetched>>,
     ready: Condvar,
@@ -254,17 +160,27 @@ pub struct Tier<C> {
     pub cache: C,
     pub upstream: RemoteRepo,
     pub counters: Counters,
+    pub verify: bool,
     flights: Mutex<BTreeMap<Key, Arc<Flight>>>,
 }
 
 impl<C: Cache> Tier<C> {
-    pub fn new(cache: C, upstream: RemoteRepo) -> Self {
+    pub fn new(cache: C, upstream: RemoteRepo, verify: bool) -> Self {
         Tier {
             cache,
             upstream,
             counters: Counters::default(),
+            verify,
             flights: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn checked(&self, key: Key, frame: &[u8]) -> Result<(), StoreError> {
+        wire_header(key.0, &key.1, frame)?;
+        if self.verify {
+            self.upstream.unframer().decode(&self.upstream, key.0, &key.1, frame)?;
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> String {
@@ -311,6 +227,37 @@ impl<C: Cache> Tier<C> {
     }
 }
 
+impl<C: Cache> Tier<C> {
+    fn fetch(
+        &self,
+        led: &[(usize, Arc<Flight>)],
+        wants: &[(Namespace, Hash)],
+        answers: &mut [Option<Option<Vec<u8>>>],
+    ) -> Result<(), StoreError> {
+        Counters::add(&self.counters.misses, led.len() as u64);
+        let batch: Vec<Key> = led.iter().map(|(index, _)| wants[*index]).collect();
+        let fetched = self.upstream.frames(&batch).and_then(|frames| {
+            for (key, frame) in batch.iter().zip(&frames) {
+                if let Some(frame) = frame {
+                    self.checked(*key, frame)?;
+                }
+            }
+            Ok(frames)
+        });
+        for (position, (index, flight)) in led.iter().enumerate() {
+            let one = match &fetched {
+                Ok(found) => Ok(found[position].clone()),
+                Err(error) => Err(error.clone()),
+            };
+            if let Ok(found) = &one {
+                answers[*index] = Some(found.clone());
+            }
+            self.finish(wants[*index], flight, one);
+        }
+        fetched.map(|_| ())
+    }
+}
+
 impl<C: Cache> ObjectSource for Tier<C> {
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         let found = self.get_many(&[(namespace, *key)])?;
@@ -318,13 +265,18 @@ impl<C: Cache> ObjectSource for Tier<C> {
     }
 
     fn get_many(&self, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        let frames = self.get_frames(wants)?;
+        self.upstream.unframer().decode_many(&self.upstream, wants, frames)
+    }
+
+    fn get_frames(&self, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         let mut answers: Vec<Option<Option<Vec<u8>>>> = vec![None; wants.len()];
         let mut led = Vec::new();
         let mut waiting = Vec::new();
         for (index, want) in wants.iter().enumerate() {
-            if let Some(bytes) = self.cache.lookup(want.0, &want.1) {
+            if let Some(frame) = self.cache.lookup(want.0, &want.1) {
                 Counters::add(&self.counters.hits, 1);
-                answers[index] = Some(Some(bytes));
+                answers[index] = Some(Some(frame));
                 continue;
             }
             let (flight, leader) = self.claim(*want);
@@ -336,20 +288,7 @@ impl<C: Cache> ObjectSource for Tier<C> {
             }
         }
         if !led.is_empty() {
-            Counters::add(&self.counters.misses, led.len() as u64);
-            let batch: Vec<Key> = led.iter().map(|(index, _)| wants[*index]).collect();
-            let fetched = self.upstream.get_many(&batch);
-            for (position, (index, flight)) in led.iter().enumerate() {
-                let one = match &fetched {
-                    Ok(found) => Ok(found[position].clone()),
-                    Err(error) => Err(error.clone()),
-                };
-                if let Ok(found) = &one {
-                    answers[*index] = Some(found.clone());
-                }
-                self.finish(wants[*index], flight, one);
-            }
-            fetched?;
+            self.fetch(&led, wants, &mut answers)?;
         }
         for (index, flight) in waiting {
             answers[index] = Some(flight.wait()?);

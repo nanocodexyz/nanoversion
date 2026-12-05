@@ -3,6 +3,7 @@ mod refusal;
 mod remote;
 mod serve;
 mod source;
+mod unframe;
 mod url;
 pub mod wire;
 
@@ -11,6 +12,7 @@ pub use refusal::{decode_refusal, encode_refusal, refusal_response, status_of};
 pub use remote::{RemoteConfig, RemoteRepo};
 pub use serve::{RepoService, ref_name_check};
 pub use source::{ObjectSource, serve_objects, verify};
+pub use unframe::{FrameSource, Unframer, wire_header};
 pub use url::{percent_decode, percent_encode, query_param};
 pub use wire::{Edit, Limits, MergeRequest, WriteRequest, WriteResponse};
 

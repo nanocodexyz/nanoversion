@@ -10,6 +10,7 @@ pub const DERIVED_DICTIONARY: u8 = 200;
 pub const DICTIONARY_REF: &str = "nv/dictionary";
 pub const DICTIONARIES_MAX: usize = 64;
 pub const DECODED_SHARDS_COUNT: usize = 16;
+pub const DELTA_HOPS_MAX: u8 = u8::MAX;
 
 #[derive(Debug, Clone)]
 pub struct FramedConfig {
@@ -20,6 +21,7 @@ pub struct FramedConfig {
     pub decoded_cache_bytes_max: u64,
     pub train_sample_bytes: u64,
     pub dictionary_content_bytes_max: usize,
+    pub compress: bool,
     pub canary: Canary,
 }
 
@@ -33,6 +35,7 @@ impl FramedConfig {
             decoded_cache_bytes_max: 64 * 1024 * 1024,
             train_sample_bytes: 4 * 1024 * 1024,
             dictionary_content_bytes_max: DICTIONARY_CONTENT_BYTES_MAX,
+            compress: true,
             canary: Canary::None,
         }
     }
@@ -207,7 +210,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             None => None,
         };
         let base = match &header.base {
-            Some(base) if hops < self.config.delta_depth_max && base.depth > 0 => Some(self.resolve(namespace, &base.key, hops + 1)?),
+            Some(base) if hops < DELTA_HOPS_MAX && base.depth > 0 => Some(self.resolve(namespace, &base.key, hops + 1)?),
             Some(_) => return Err(StoreError::Corrupt { namespace, key: *key }),
             None => None,
         };
@@ -288,8 +291,10 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
         if namespace != Namespace::Derived(DERIVED_DICTIONARY) {
             self.sample(namespace, bytes)?;
         }
-        let dictionary = self.current_dictionary();
-        let frame = encode(bytes, &self.encoding(dictionary.as_deref(), None));
+        let frame = match self.config.compress {
+            true => encode(bytes, &self.encoding(self.current_dictionary().as_deref(), None)),
+            false => raw(bytes),
+        };
         self.put_frame(namespace, key, bytes, &frame)?;
         if namespace == Namespace::Tree {
             self.remember(namespace, key, Arc::from(bytes), 0);
@@ -298,6 +303,9 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
     }
 
     fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
+        if !self.config.compress {
+            return self.put(namespace, key, bytes);
+        }
         let Some((base_bytes, base_depth)) = self.delta_base(namespace, base)? else {
             return self.put(namespace, key, bytes);
         };

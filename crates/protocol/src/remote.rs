@@ -1,5 +1,6 @@
 use crate::refusal::decode_refusal;
 use crate::source::{ObjectSource, verify};
+use crate::unframe::{FrameSource, Unframer, wire_header};
 use crate::url::percent_encode;
 use crate::wire::{
     Limits, MergeRequest, WriteRequest, WriteResponse, decode_blame, decode_bool, decode_changes, decode_file, decode_hash, decode_hashes,
@@ -27,6 +28,7 @@ impl RemoteConfig {
 pub struct RemoteRepo {
     client: Client,
     limits: Limits,
+    unframer: Unframer,
 }
 
 fn transport(error: HttpError) -> Refusal {
@@ -66,6 +68,7 @@ impl RemoteRepo {
         let client = Client::new(url, config.http).map_err(transport)?;
         Ok(RemoteRepo {
             client,
+            unframer: Unframer::new(config.limits.blob_bytes_max),
             limits: config.limits,
         })
     }
@@ -88,40 +91,46 @@ impl RemoteRepo {
     }
 
     pub fn object(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        let target = format!("/v1/object/{}/{}", namespace_name(namespace), key.to_hex());
+        let target = format!("/v1/frame/{}/{}", namespace_name(namespace), key.to_hex());
         match self.call("GET", &target, &[]) {
-            Ok(bytes) => {
-                verify(namespace, key, &bytes)?;
-                Ok(Some(bytes))
-            }
+            Ok(frame) => Ok(Some(self.unframer.decode(self, namespace, key, &frame)?)),
             Err(Refusal::Missing { .. }) => Ok(None),
             Err(refusal) => Err(store_error(refusal)),
         }
     }
 
     pub fn objects(&self, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        let frames = self.frames(wants)?;
+        self.unframer.decode_many(self, wants, frames)
+    }
+
+    pub fn frames(&self, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         assert!(self.limits.objects_wants_max > 0);
         let mut found: Vec<Option<Vec<u8>>> = Vec::with_capacity(wants.len());
         while found.len() < wants.len() {
             let batch_end = (found.len() + self.limits.objects_wants_max as usize).min(wants.len());
             let batch = &wants[found.len()..batch_end];
-            let bytes = self.call("POST", "/v1/objects", &encode_wants(batch)).map_err(store_error)?;
+            let bytes = self.call("POST", "/v1/frames", &encode_wants(batch)).map_err(store_error)?;
             let answered = decode_objects(&bytes, &self.limits).map_err(|error| StoreError::Protocol {
-                what: format!("objects: {error:?}"),
+                what: format!("frames: {error:?}"),
             })?;
             if answered.is_empty() || answered.len() > batch.len() {
                 return Err(StoreError::Protocol {
-                    what: format!("objects answered {} of {}", answered.len(), batch.len()),
+                    what: format!("frames answered {} of {}", answered.len(), batch.len()),
                 });
             }
-            for (object, (namespace, key)) in answered.into_iter().zip(batch) {
-                if let Some(bytes) = &object {
-                    verify(*namespace, key, bytes)?;
+            for (frame, (namespace, key)) in answered.into_iter().zip(batch) {
+                if let Some(frame) = &frame {
+                    wire_header(*namespace, key, frame)?;
                 }
-                found.push(object);
+                found.push(frame);
             }
         }
         Ok(found)
+    }
+
+    pub fn unframer(&self) -> &Unframer {
+        &self.unframer
     }
 
     pub fn put_blob(&self, bytes: &[u8]) -> Result<Hash, Refusal> {
@@ -234,5 +243,14 @@ impl ObjectSource for RemoteRepo {
     }
     fn get_many(&self, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         self.objects(wants)
+    }
+    fn get_frames(&self, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.frames(wants)
+    }
+}
+
+impl FrameSource for RemoteRepo {
+    fn frames(&self, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        RemoteRepo::frames(self, wants)
     }
 }

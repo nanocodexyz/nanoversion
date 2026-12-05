@@ -1,19 +1,22 @@
+mod segments;
 mod tier;
 
-use nanoversion_core::{Config, Hash, Namespace, Refusal, Repo, StoreError};
+use nanoversion_core::{Config, FramedConfig, FramedStore, Hash, Namespace, Refusal, Repo, StoreError};
 use nanoversion_http::{Handler, Request, Response, Server, ServerConfig};
 use nanoversion_protocol::{CombinerConfig, Limits, ObjectSource, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects};
 use nanoversion_stores::AnyStore;
 use nanoversion_stores::address::Credentials;
+use segments::SegmentCache;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tier::{Cache, Counters, DiskCache, MemoryCache, Tier};
+use tier::{Cache, Counters, MemoryCache, Tier};
 
 const USAGE: &str = "usage:
   nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
     [--workers N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
-  nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--workers N]";
+  nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--workers N]
+  serve also takes [--compress on|off]; cache and daemon take [--verify on|off]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -65,6 +68,17 @@ fn server_config(flags: &BTreeMap<String, String>) -> Result<ServerConfig, Strin
     Ok(config)
 }
 
+const SEGMENT_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
+
+fn switch(flags: &BTreeMap<String, String>, name: &str, default: bool) -> Result<bool, String> {
+    match flags.get(name).map(String::as_str) {
+        None => Ok(default),
+        Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(text) => Err(format!("--{name} {text:?} is not on or off")),
+    }
+}
+
 fn environment(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
@@ -100,6 +114,12 @@ fn serve(args: &[String]) -> Result<(), String> {
         "nv-server serve: store holds {} indexed objects in {} segments, index {} bytes",
         usage.objects, usage.segments, usage.index_bytes
     );
+    let mut framed = FramedConfig::standard();
+    framed.compress = switch(&flags, "compress", true)?;
+    if !framed.compress {
+        framed.train_sample_bytes = 0;
+    }
+    let store = FramedStore::open(store, framed).map_err(|error| format!("open framed store: {error:?}"))?;
     let limits = Limits::standard();
     let mut service = RepoService::new(Repo::new(store, Config::standard()), limits);
     let mut combiner = CombinerConfig::standard();
@@ -128,16 +148,21 @@ fn tier(args: &[String], on_disk: bool) -> Result<(), String> {
     }
     let upstream = RemoteRepo::connect(required(&flags, "upstream")?, RemoteConfig::standard()).map_err(|error| format!("{error:?}"))?;
     let limits = Limits::standard();
+    let verify = switch(&flags, "verify", true)?;
     if on_disk {
-        let cache = DiskCache::open(required(&flags, "dir")?.into(), bytes_max)?;
+        let segment_bytes_max = number(&flags, "segment-bytes-max", SEGMENT_BYTES_MAX_DEFAULT)?;
+        if segment_bytes_max == 0 {
+            return Err("--segment-bytes-max must be positive".to_string());
+        }
+        let cache = SegmentCache::open(required(&flags, "dir")?.into(), bytes_max, segment_bytes_max)?;
         let handler = TierHandler {
-            tier: Tier::new(cache, upstream),
+            tier: Tier::new(cache, upstream, verify),
             limits,
         };
         listen(&flags, "daemon", handler)
     } else {
         let handler = TierHandler {
-            tier: Tier::new(MemoryCache::new(bytes_max), upstream),
+            tier: Tier::new(MemoryCache::new(bytes_max), upstream, verify),
             limits,
         };
         listen(&flags, "cache", handler)
@@ -153,19 +178,30 @@ struct Counted<'a, O> {
     counters: &'a Counters,
 }
 
-impl<O: ObjectSource> ObjectSource for Counted<'_, O> {
-    fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        let found = self.inner.get(namespace, key)?;
-        if let Some(bytes) = &found {
+impl<O: ObjectSource> Counted<'_, O> {
+    fn count(&self, found: &[Option<Vec<u8>>]) {
+        for bytes in found.iter().flatten() {
             Counters::add(&self.counters.served_objects, 1);
             Counters::add(&self.counters.served_bytes, bytes.len() as u64);
         }
+    }
+}
+
+impl<O: ObjectSource> ObjectSource for Counted<'_, O> {
+    fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        let found = self.inner.get(namespace, key)?;
+        self.count(std::slice::from_ref(&found));
+        Ok(found)
+    }
+    fn get_frames(&self, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        let found = self.inner.get_frames(wants)?;
+        self.count(&found);
         Ok(found)
     }
 }
 
 struct ServeHandler {
-    service: RepoService<AnyStore>,
+    service: RepoService<FramedStore<AnyStore>>,
     counters: Counters,
     limits: Limits,
 }
@@ -173,7 +209,7 @@ struct ServeHandler {
 impl Handler for ServeHandler {
     fn handle(&self, request: Request) -> Response {
         if request.method == "GET" && request.path() == "/v1/stats" {
-            let usage = self.service.repo.store.log_usage();
+            let usage = self.service.repo.store.inner.log_usage();
             return stats_response(format!(
                 "{}store_objects {}
 store_index_bytes {}
