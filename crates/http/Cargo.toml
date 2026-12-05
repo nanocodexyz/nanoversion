@@ -1,0 +1,9 @@
+[package]
+name = "nanoversion-http"
+description = "A small, bounded, std-only HTTP/1.1 client and server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

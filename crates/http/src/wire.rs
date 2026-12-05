@@ -1,0 +1,276 @@
+use std::io::{BufRead, ErrorKind, Read, Write};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub head_bytes_max: u64,
+    pub headers_max: u64,
+    pub body_bytes_max: u64,
+}
+
+impl Limits {
+    pub fn standard() -> Limits {
+        Limits {
+            head_bytes_max: 64 * 1024,
+            headers_max: 128,
+            body_bytes_max: 256 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpError {
+    Io { what: &'static str, kind: ErrorKind },
+    Timeout { what: &'static str },
+    Closed { what: &'static str },
+    Malformed { what: &'static str },
+    Full { bound: &'static str, value: u64 },
+    Address { what: String },
+}
+
+pub fn io_error(what: &'static str, error: std::io::Error) -> HttpError {
+    match error.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => HttpError::Timeout { what },
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe => {
+            HttpError::Closed { what }
+        }
+        kind => HttpError::Io { what, kind },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub method: String,
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        header(&self.headers, name)
+    }
+    pub fn path(&self) -> &str {
+        self.target.split_once('?').map_or(self.target.as_str(), |(path, _)| path)
+    }
+    pub fn query(&self) -> Option<&str> {
+        self.target.split_once('?').map(|(_, query)| query)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn new(status: u16, body: Vec<u8>) -> Response {
+        Response {
+            status,
+            headers: Vec::new(),
+            body,
+        }
+    }
+    pub fn text(status: u16, body: &str) -> Response {
+        Response::new(status, body.as_bytes().to_vec()).with_header("content-type", "text/plain")
+    }
+    pub fn with_header(mut self, name: &str, value: &str) -> Response {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+    pub fn header(&self, name: &str) -> Option<&str> {
+        header(&self.headers, name)
+    }
+}
+
+pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+pub struct Head {
+    pub start: String,
+    pub headers: Vec<(String, String)>,
+}
+
+fn read_line<R: BufRead>(reader: &mut R, bytes_left: &mut u64, line: &mut Vec<u8>, limits: &Limits) -> Result<usize, HttpError> {
+    line.clear();
+    let read = reader
+        .by_ref()
+        .take(*bytes_left)
+        .read_until(b'\n', line)
+        .map_err(|error| io_error("read head", error))?;
+    *bytes_left -= read as u64;
+    if read > 0 && line.last() != Some(&b'\n') {
+        if *bytes_left == 0 {
+            return Err(HttpError::Full {
+                bound: "head_bytes_max",
+                value: limits.head_bytes_max,
+            });
+        }
+        return Err(HttpError::Closed { what: "head" });
+    }
+    Ok(read)
+}
+
+fn line_text(line: &[u8]) -> Result<&str, HttpError> {
+    let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+    std::str::from_utf8(trimmed).map_err(|_| HttpError::Malformed { what: "head utf8" })
+}
+
+pub fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> Result<Option<Head>, HttpError> {
+    let mut bytes_left = limits.head_bytes_max;
+    let mut line = Vec::new();
+    if read_line(reader, &mut bytes_left, &mut line, limits)? == 0 {
+        return Ok(None);
+    }
+    let start = line_text(&line)?.to_string();
+    let mut headers = Vec::new();
+    loop {
+        if read_line(reader, &mut bytes_left, &mut line, limits)? == 0 {
+            return Err(HttpError::Closed { what: "head" });
+        }
+        let text = line_text(&line)?;
+        if text.is_empty() {
+            return Ok(Some(Head { start, headers }));
+        }
+        if headers.len() as u64 >= limits.headers_max {
+            return Err(HttpError::Full {
+                bound: "headers_max",
+                value: limits.headers_max,
+            });
+        }
+        let (name, value) = text.split_once(':').ok_or(HttpError::Malformed { what: "header" })?;
+        if name.is_empty() || name.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err(HttpError::Malformed { what: "header name" });
+        }
+        headers.push((name.to_string(), value.trim().to_string()));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    Empty,
+    Length(u64),
+    Chunked,
+    UntilClose,
+}
+
+pub fn framing(headers: &[(String, String)], until_close_allowed: bool) -> Result<Framing, HttpError> {
+    if let Some(encoding) = header(headers, "transfer-encoding") {
+        if encoding.eq_ignore_ascii_case("chunked") {
+            return Ok(Framing::Chunked);
+        }
+        return Err(HttpError::Malformed { what: "transfer-encoding" });
+    }
+    if let Some(length) = header(headers, "content-length") {
+        let length = length.parse::<u64>().map_err(|_| HttpError::Malformed { what: "content-length" })?;
+        return Ok(Framing::Length(length));
+    }
+    if until_close_allowed {
+        return Ok(Framing::UntilClose);
+    }
+    Ok(Framing::Empty)
+}
+
+fn body_full(limits: &Limits) -> HttpError {
+    HttpError::Full {
+        bound: "body_bytes_max",
+        value: limits.body_bytes_max,
+    }
+}
+
+pub fn read_body<R: BufRead>(reader: &mut R, framing: Framing, limits: &Limits) -> Result<Vec<u8>, HttpError> {
+    match framing {
+        Framing::Empty => Ok(Vec::new()),
+        Framing::Length(length) => {
+            if length > limits.body_bytes_max {
+                return Err(body_full(limits));
+            }
+            let mut body = vec![0u8; length as usize];
+            reader.read_exact(&mut body).map_err(|error| io_error("read body", error))?;
+            Ok(body)
+        }
+        Framing::Chunked => read_chunked(reader, limits),
+        Framing::UntilClose => {
+            let mut body = Vec::new();
+            reader
+                .by_ref()
+                .take(limits.body_bytes_max + 1)
+                .read_to_end(&mut body)
+                .map_err(|error| io_error("read body", error))?;
+            if body.len() as u64 > limits.body_bytes_max {
+                return Err(body_full(limits));
+            }
+            Ok(body)
+        }
+    }
+}
+
+fn read_chunked<R: BufRead>(reader: &mut R, limits: &Limits) -> Result<Vec<u8>, HttpError> {
+    let mut body = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        let mut bytes_left = limits.head_bytes_max;
+        if read_line(reader, &mut bytes_left, &mut line, limits)? == 0 {
+            return Err(HttpError::Closed { what: "chunk size" });
+        }
+        let text = line_text(&line)?;
+        let size_text = text.split_once(';').map_or(text, |(size, _)| size).trim();
+        let size = u64::from_str_radix(size_text, 16).map_err(|_| HttpError::Malformed { what: "chunk size" })?;
+        if size == 0 {
+            loop {
+                if read_line(reader, &mut bytes_left, &mut line, limits)? == 0 {
+                    return Err(HttpError::Closed { what: "chunk trailer" });
+                }
+                if line_text(&line)?.is_empty() {
+                    return Ok(body);
+                }
+            }
+        }
+        if body.len() as u64 + size > limits.body_bytes_max {
+            return Err(body_full(limits));
+        }
+        let start = body.len();
+        body.resize(start + size as usize, 0);
+        reader
+            .read_exact(&mut body[start..])
+            .map_err(|error| io_error("read chunk", error))?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|error| io_error("read chunk", error))?;
+        if &crlf != b"\r\n" {
+            return Err(HttpError::Malformed { what: "chunk terminator" });
+        }
+    }
+}
+
+pub fn write_message<W: Write>(
+    writer: &mut W,
+    start: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    length_header: bool,
+) -> Result<(), HttpError> {
+    let mut out = Vec::with_capacity(256 + body.len());
+    out.extend_from_slice(start.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for (name, value) in headers {
+        assert!(!name.contains(['\r', '\n', ':']), "header name is one token");
+        assert!(!value.contains(['\r', '\n']), "header value is one line");
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if length_header && header(headers, "content-length").is_none() {
+        out.extend_from_slice(format!("content-length: {}\r\n", body.len()).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    writer.write_all(&out).map_err(|error| io_error("write", error))?;
+    writer.flush().map_err(|error| io_error("flush", error))
+}

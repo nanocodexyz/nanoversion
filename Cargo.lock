@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "nanoversion-core"
 version = "0.1.0"
+
+[[package]]
+name = "nanoversion-http"
+version = "0.1.0"

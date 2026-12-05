@@ -1,0 +1,224 @@
+use crate::wire::{Framing, HttpError, Limits, Response, framing, header, io_error, read_body, read_head, write_message};
+use std::io::BufReader;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClientConfig {
+    pub limits: Limits,
+    pub connect_timeout_ms: u64,
+    pub read_timeout_ms: u64,
+    pub write_timeout_ms: u64,
+    pub idle_connections_max: u64,
+}
+
+impl ClientConfig {
+    pub fn standard() -> ClientConfig {
+        ClientConfig {
+            limits: Limits::standard(),
+            connect_timeout_ms: 5_000,
+            read_timeout_ms: 60_000,
+            write_timeout_ms: 60_000,
+            idle_connections_max: 32,
+        }
+    }
+}
+
+pub struct Client {
+    authority: String,
+    base_path: String,
+    config: ClientConfig,
+    idle: Mutex<Vec<BufReader<TcpStream>>>,
+}
+
+struct Failure {
+    error: HttpError,
+    stale: bool,
+}
+
+impl Client {
+    pub fn new(url: &str, config: ClientConfig) -> Result<Client, HttpError> {
+        assert!(config.connect_timeout_ms > 0 && config.read_timeout_ms > 0 && config.write_timeout_ms > 0);
+        let rest = url.strip_prefix("http://").ok_or_else(|| HttpError::Address {
+            what: format!("only http:// urls: {url}"),
+        })?;
+        let (authority, base_path) = match rest.find('/') {
+            Some(index) => (&rest[..index], rest[index..].trim_end_matches('/')),
+            None => (rest, ""),
+        };
+        if authority.is_empty() {
+            return Err(HttpError::Address {
+                what: format!("no host: {url}"),
+            });
+        }
+        let authority = if authority.contains(':') && !authority.ends_with(']') {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        };
+        Ok(Client {
+            authority,
+            base_path: base_path.to_string(),
+            config,
+            idle: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    pub fn base_path(&self) -> &str {
+        &self.base_path
+    }
+
+    pub fn config(&self) -> &ClientConfig {
+        &self.config
+    }
+
+    pub fn get(&self, target: &str) -> Result<Response, HttpError> {
+        self.request("GET", target, &[], &[])
+    }
+
+    pub fn post(&self, target: &str, body: &[u8]) -> Result<Response, HttpError> {
+        self.request("POST", target, &[], body)
+    }
+
+    pub fn request(&self, method: &str, target: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, HttpError> {
+        assert!(target.starts_with('/'), "target is absolute");
+        let pooled = self.idle.lock().expect("client pool lock").pop();
+        let reused = pooled.is_some();
+        let mut connection = match pooled {
+            Some(connection) => connection,
+            None => self.connect()?,
+        };
+        let result = match self.exchange(&mut connection, method, target, headers, body) {
+            Err(failure) if reused && failure.stale => {
+                connection = self.connect()?;
+                self.exchange(&mut connection, method, target, headers, body)
+            }
+            other => other,
+        };
+        match result {
+            Ok((response, keep_alive)) => {
+                if keep_alive {
+                    self.release(connection);
+                }
+                Ok(response)
+            }
+            Err(failure) => Err(failure.error),
+        }
+    }
+
+    fn release(&self, connection: BufReader<TcpStream>) {
+        let mut idle = self.idle.lock().expect("client pool lock");
+        if (idle.len() as u64) < self.config.idle_connections_max {
+            idle.push(connection);
+        }
+    }
+
+    fn connect(&self) -> Result<BufReader<TcpStream>, HttpError> {
+        let addresses = self.authority.to_socket_addrs().map_err(|error| HttpError::Address {
+            what: format!("resolve {}: {error}", self.authority),
+        })?;
+        let mut last = HttpError::Address {
+            what: format!("no address for {}", self.authority),
+        };
+        for address in addresses {
+            match TcpStream::connect_timeout(&address, Duration::from_millis(self.config.connect_timeout_ms)) {
+                Ok(stream) => {
+                    let read = Some(Duration::from_millis(self.config.read_timeout_ms));
+                    let write = Some(Duration::from_millis(self.config.write_timeout_ms));
+                    stream.set_read_timeout(read).map_err(|error| io_error("set read timeout", error))?;
+                    stream
+                        .set_write_timeout(write)
+                        .map_err(|error| io_error("set write timeout", error))?;
+                    stream.set_nodelay(true).map_err(|error| io_error("set nodelay", error))?;
+                    return Ok(BufReader::new(stream));
+                }
+                Err(error) => last = io_error("connect", error),
+            }
+        }
+        Err(last)
+    }
+
+    fn exchange(
+        &self,
+        connection: &mut BufReader<TcpStream>,
+        method: &str,
+        target: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(Response, bool), Failure> {
+        let limits = &self.config.limits;
+        if body.len() as u64 > limits.body_bytes_max {
+            return Err(Failure {
+                error: HttpError::Full {
+                    bound: "body_bytes_max",
+                    value: limits.body_bytes_max,
+                },
+                stale: false,
+            });
+        }
+        let mut all = Vec::with_capacity(headers.len() + 1);
+        if header(headers, "host").is_none() {
+            all.push(("host".to_string(), self.authority.clone()));
+        }
+        all.extend_from_slice(headers);
+        let start = format!("{method} {}{target} HTTP/1.1", self.base_path);
+        let length_header = !body.is_empty() || method == "POST" || method == "PUT";
+        write_message(connection.get_mut(), &start, &all, body, length_header).map_err(|error| Failure { error, stale: true })?;
+        self.read_response(connection, method == "HEAD")
+    }
+
+    fn read_response(&self, connection: &mut BufReader<TcpStream>, head_only: bool) -> Result<(Response, bool), Failure> {
+        let limits = &self.config.limits;
+        let mut first = true;
+        loop {
+            let head = match read_head(connection, limits) {
+                Ok(Some(head)) => head,
+                Ok(None) => {
+                    return Err(Failure {
+                        error: HttpError::Closed { what: "response head" },
+                        stale: first,
+                    });
+                }
+                Err(error) => {
+                    let stale = first && matches!(error, HttpError::Closed { .. });
+                    return Err(Failure { error, stale });
+                }
+            };
+            first = false;
+            let fail = |error| Failure { error, stale: false };
+            let mut parts = head.start.splitn(3, ' ');
+            let version = parts.next().unwrap_or("");
+            let status = parts
+                .next()
+                .and_then(|status| status.parse::<u16>().ok())
+                .ok_or(HttpError::Malformed { what: "status line" })
+                .map_err(fail)?;
+            if !version.starts_with("HTTP/1.") {
+                return Err(fail(HttpError::Malformed { what: "http version" }));
+            }
+            if status == 100 {
+                continue;
+            }
+            let no_body = head_only || status == 204 || status == 304 || (100..200).contains(&status);
+            let body_framing = if no_body {
+                Framing::Empty
+            } else {
+                framing(&head.headers, true).map_err(fail)?
+            };
+            let body = read_body(connection, body_framing, limits).map_err(fail)?;
+            let close = header(&head.headers, "connection").is_some_and(|value| value.eq_ignore_ascii_case("close"));
+            let keep_alive = !close && version == "HTTP/1.1" && body_framing != Framing::UntilClose;
+            let response = Response {
+                status,
+                headers: head.headers,
+                body,
+            };
+            return Ok((response, keep_alive));
+        }
+    }
+}
