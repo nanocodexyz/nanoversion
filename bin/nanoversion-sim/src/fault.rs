@@ -1,5 +1,5 @@
 use crate::prng::Prng;
-use nanoversion_core::{Hash, MemoryStore, Namespace, ObjectStore, RefStore, StoreError};
+use nanoversion_core::{FramedStore, Hash, MemoryStore, Namespace, ObjectStore, RefStore, StoreError};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
@@ -74,12 +74,12 @@ enum Fault {
 
 #[derive(Clone)]
 pub struct FaultStore {
-    pub memory: MemoryStore,
+    pub memory: Arc<FramedStore<MemoryStore>>,
     state: Arc<Mutex<FaultState>>,
 }
 
 impl FaultStore {
-    pub fn new(memory: MemoryStore, prng: Prng, rates: FaultRates) -> FaultStore {
+    pub fn new(memory: FramedStore<MemoryStore>, prng: Prng, rates: FaultRates) -> FaultStore {
         assert!(rates.get_per_mille <= 1000 && rates.put_per_mille <= 1000 && rates.cas_per_mille <= 1000);
         let state = FaultState {
             prng,
@@ -93,7 +93,7 @@ impl FaultStore {
             fired: Vec::new(),
         };
         FaultStore {
-            memory,
+            memory: Arc::new(memory),
             state: Arc::new(Mutex::new(state)),
         }
     }
@@ -190,23 +190,33 @@ impl FaultStore {
     }
 }
 
-impl ObjectStore for FaultStore {
-    fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+impl FaultStore {
+    fn faulty_put(&self, namespace: Namespace, key: &Hash, write: impl Fn() -> Result<(), StoreError>) -> Result<(), StoreError> {
         let rate_per_mille = self.lock().rates.put_per_mille;
         self.lock().counts.puts += 1;
         match self.decide(rate_per_mille, "put", true) {
             Fault::Before(error) => Err(error),
             Fault::After(error) => {
-                self.memory.put(namespace, key, bytes)?;
+                write()?;
                 self.record(namespace, key);
                 Err(error)
             }
             Fault::Clean => {
-                self.memory.put(namespace, key, bytes)?;
+                write()?;
                 self.record(namespace, key);
                 Ok(())
             }
         }
+    }
+}
+
+impl ObjectStore for FaultStore {
+    fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+        self.faulty_put(namespace, key, || self.memory.put(namespace, key, bytes))
+    }
+
+    fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
+        self.faulty_put(namespace, key, || self.memory.put_delta(namespace, key, bytes, base))
     }
 
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {

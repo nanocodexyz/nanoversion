@@ -3,7 +3,8 @@ use crate::fault::{Counts, FaultRates, FaultStore, Race};
 use crate::prng::Prng;
 use crate::reference::{self, File, Files};
 use nanoversion_core::{
-    Canary, Change, Changeset, Config, Hash, Kind, LandOutcome, MemoryStore, ObjectStore, Path, RefStore, Refusal, Repo,
+    Canary, Change, Changeset, Config, FramedConfig, FramedStore, Hash, Kind, LandOutcome, MemoryStore, ObjectStore, Path, RefStore,
+    Refusal, Repo,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -26,6 +27,7 @@ pub enum Invariant {
     StoreObjects,
     StoreRecovery,
     StoreRefs,
+    Frame,
 }
 
 #[derive(Debug)]
@@ -114,6 +116,7 @@ pub struct Sim {
     pub steps: u64,
     pub prng: Prng,
     pub config: Config,
+    pub framed: FramedConfig,
     pub repo: Repo<FaultStore>,
     pub agents: Vec<crate::agent::Agent>,
     pub heads: Vec<Hash>,
@@ -173,6 +176,24 @@ fn config(prng: &mut Prng, canary: Canary) -> Config {
     }
 }
 
+pub fn framed_config(prng: &mut Prng, canary: Canary) -> FramedConfig {
+    let train_sample_bytes = if prng.chance(200) { 0 } else { prng.between(1024, 32 * 1024) };
+    FramedConfig {
+        object_bytes_max: 4 << 20,
+        chain_steps: prng.between(1, 16) as usize,
+        delta_depth_max: prng.between(1, 4) as u8,
+        delta_base_bytes_max: [64, 4096, 1 << 20][prng.index(3)],
+        decoded_cache_bytes_max: [0, 4096, 1 << 20][prng.index(3)],
+        train_sample_bytes,
+        dictionary_content_bytes_max: prng.between(256, 8192) as usize,
+        canary: if canary == Canary::LzDistanceOffByOne {
+            Canary::None
+        } else {
+            canary
+        },
+    }
+}
+
 fn rates(prng: &mut Prng) -> FaultRates {
     if prng.chance(150) {
         return FaultRates::NONE;
@@ -191,7 +212,9 @@ impl Sim {
         let mut prng = Prng::new(seed);
         let config = config(&mut prng, canary);
         let rates = rates(&mut prng);
-        let store = FaultStore::new(MemoryStore::new(), prng.fork(), rates);
+        let framed = framed_config(&mut prng, canary);
+        let memory = FramedStore::open(MemoryStore::new(), framed.clone()).expect("open framed memory store");
+        let store = FaultStore::new(memory, prng.fork(), rates);
         let agents_count = prng.between(AGENTS_MIN, AGENTS_MAX);
         let agents = (0..agents_count).map(crate::agent::Agent::new).collect();
         Sim {
@@ -199,6 +222,7 @@ impl Sim {
             prng,
             repo: Repo::new(store, config.clone()),
             config,
+            framed,
             agents,
             heads: Vec::new(),
             snapshots: BTreeMap::new(),

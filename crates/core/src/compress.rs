@@ -1,0 +1,383 @@
+use crate::bits::{BitReader, BitWriter};
+use crate::codec::DecodeError;
+use crate::dictionary::Dictionary;
+use crate::huffman::{CODE_BITS_MAX, Code, Table, code_lengths, lengths_cost_bits, read_lengths, write_lengths};
+use crate::lz::{Chains, MATCH_BYTES_MIN, Matcher, Prefix, Sequence};
+use crate::repo::Canary;
+
+pub const BLOCK_BYTES_MAX: usize = 1 << 17;
+const BLOCK_BYTES_BITS: u32 = 17;
+const BLOCK_HEADER_BITS: u64 = 3 + BLOCK_BYTES_BITS as u64;
+pub const BUCKET_DIRECT: usize = 16;
+pub const LENGTH_SYMBOLS: usize = 40;
+pub const LITERAL_LENGTH_SYMBOLS: usize = 256 + LENGTH_SYMBOLS;
+pub const DISTANCE_SYMBOLS: usize = 48;
+const BLOCK_STORED: u32 = 0;
+const BLOCK_INLINE: u32 = 1;
+const BLOCK_SHARED: u32 = 2;
+const SHARED_SET_BITS: u64 = 1;
+pub const SHARED_ONLY_BYTES_MAX: usize = 16 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct Tables {
+    pub literal_lengths: Code,
+    pub distances: Code,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodeTables {
+    pub literal_lengths: Table,
+    pub distances: Table,
+}
+
+impl Tables {
+    pub fn decode_tables(&self) -> DecodeTables {
+        DecodeTables {
+            literal_lengths: self.literal_lengths.table(),
+            distances: self.distances.table(),
+        }
+    }
+}
+
+pub fn bucket(value: u32) -> (usize, u32, u32) {
+    if (value as usize) < BUCKET_DIRECT {
+        return (value as usize, 0, 0);
+    }
+    let top = 31 - value.leading_zeros();
+    let half = (value >> (top - 1)) & 1;
+    let extra_bits = top - 1;
+    (
+        BUCKET_DIRECT + (top as usize - 4) * 2 + half as usize,
+        extra_bits,
+        value & ((1 << extra_bits) - 1),
+    )
+}
+
+fn unbucket(symbol: usize, reader: &mut BitReader) -> Result<u32, DecodeError> {
+    if symbol < BUCKET_DIRECT {
+        return Ok(symbol as u32);
+    }
+    let top = 4 + (symbol - BUCKET_DIRECT) as u32 / 2;
+    let half = (symbol - BUCKET_DIRECT) as u32 & 1;
+    let extra = reader.bits(top - 1)?;
+    Ok((1 << top) | (half << (top - 1)) | extra)
+}
+
+pub struct Frequencies {
+    pub literal_lengths: Vec<u64>,
+    pub distances: Vec<u64>,
+    pub extra_bits: u64,
+}
+
+pub fn frequencies(local: &[u8], start: usize, sequences: &[Sequence], into: &mut Frequencies) {
+    let mut cursor = start;
+    for sequence in sequences {
+        for byte in &local[cursor..cursor + sequence.literals as usize] {
+            into.literal_lengths[*byte as usize] += 1;
+        }
+        cursor += sequence.literals as usize + sequence.length as usize;
+        if sequence.length == 0 {
+            continue;
+        }
+        let (length_symbol, length_bits, _) = bucket(sequence.length - MATCH_BYTES_MIN as u32);
+        let (distance_symbol, distance_bits, _) = bucket(sequence.distance - 1);
+        into.literal_lengths[256 + length_symbol] += 1;
+        into.distances[distance_symbol] += 1;
+        into.extra_bits += u64::from(length_bits + distance_bits);
+    }
+}
+
+impl Frequencies {
+    pub fn new() -> Frequencies {
+        Frequencies {
+            literal_lengths: vec![0; LITERAL_LENGTH_SYMBOLS],
+            distances: vec![0; DISTANCE_SYMBOLS],
+            extra_bits: 0,
+        }
+    }
+}
+
+impl Default for Frequencies {
+    fn default() -> Self {
+        Frequencies::new()
+    }
+}
+
+fn emit(writer: &mut BitWriter, local: &[u8], start: usize, sequences: &[Sequence], tables: &Tables) {
+    let mut cursor = start;
+    for sequence in sequences {
+        for byte in &local[cursor..cursor + sequence.literals as usize] {
+            tables.literal_lengths.put(writer, *byte as usize);
+        }
+        cursor += sequence.literals as usize + sequence.length as usize;
+        if sequence.length == 0 {
+            continue;
+        }
+        let distance = sequence.distance;
+        let (length_symbol, length_bits, length_extra) = bucket(sequence.length - MATCH_BYTES_MIN as u32);
+        tables.literal_lengths.put(writer, 256 + length_symbol);
+        writer.bits(length_extra, length_bits);
+        let (distance_symbol, distance_bits, distance_extra) = bucket(distance - 1);
+        tables.distances.put(writer, distance_symbol);
+        writer.bits(distance_extra, distance_bits);
+    }
+}
+
+pub struct Context<'a> {
+    pub dictionary: Option<&'a Dictionary>,
+    pub base: &'a [u8],
+    pub chain_steps: usize,
+    pub canary: Canary,
+}
+
+pub struct Compressed {
+    pub stream: Vec<u8>,
+    pub uses_dictionary: bool,
+}
+
+enum Choice {
+    Stored,
+    Inline(Tables),
+    Shared(usize),
+}
+
+fn shared_best(counted: &Frequencies, shared: &[Tables]) -> Option<(u64, usize)> {
+    let mut best: Option<(u64, usize)> = None;
+    for (set, tables) in shared.iter().enumerate() {
+        let literal = tables.literal_lengths.cost_bits(&counted.literal_lengths);
+        let distance = tables.distances.cost_bits(&counted.distances);
+        if let (Some(literal), Some(distance)) = (literal, distance) {
+            let cost = BLOCK_HEADER_BITS + SHARED_SET_BITS + literal + distance + counted.extra_bits;
+            if best.is_none_or(|(best_cost, _)| cost < best_cost) {
+                best = Some((cost, set));
+            }
+        }
+    }
+    best
+}
+
+fn choose(local: &[u8], start: usize, end: usize, sequences: &[Sequence], shared: &[Tables]) -> Choice {
+    let mut counted = Frequencies::new();
+    frequencies(local, start, sequences, &mut counted);
+    let stored = BLOCK_HEADER_BITS + 7 + (end - start) as u64 * 8;
+    let shared = shared_best(&counted, shared);
+    if let Some((cost, set)) = shared
+        && end - start <= SHARED_ONLY_BYTES_MAX
+    {
+        return if cost < stored { Choice::Shared(set) } else { Choice::Stored };
+    }
+    let literal_lengths = Code::from_lengths(code_lengths(&counted.literal_lengths, CODE_BITS_MAX)).expect("built lengths are valid");
+    let distances = Code::from_lengths(code_lengths(&counted.distances, CODE_BITS_MAX)).expect("built lengths are valid");
+    let inline = BLOCK_HEADER_BITS
+        + lengths_cost_bits(&literal_lengths.lengths)
+        + lengths_cost_bits(&distances.lengths)
+        + literal_lengths
+            .cost_bits(&counted.literal_lengths)
+            .expect("own code covers its symbols")
+        + distances.cost_bits(&counted.distances).expect("own code covers its symbols")
+        + counted.extra_bits;
+    if let Some((cost, set)) = shared
+        && cost <= inline
+        && cost < stored
+    {
+        return Choice::Shared(set);
+    }
+    if inline < stored {
+        return Choice::Inline(Tables {
+            literal_lengths,
+            distances,
+        });
+    }
+    Choice::Stored
+}
+
+pub fn compress(input: &[u8], context: &Context) -> Compressed {
+    assert!(!input.is_empty(), "empty objects are framed raw");
+    let mut local = Vec::with_capacity(context.base.len() + input.len());
+    local.extend_from_slice(context.base);
+    local.extend_from_slice(input);
+    let mut chains = Chains::new(local.len());
+    for position in 0..context.base.len() {
+        chains.insert(&local, position);
+    }
+    let mut matcher = Matcher {
+        local: &local,
+        chains,
+        prefix: context.dictionary.map(|dictionary| Prefix {
+            bytes: &dictionary.content,
+            chains: &dictionary.chains,
+        }),
+        chain_steps: context.chain_steps,
+    };
+    let shared: &[Tables] = context.dictionary.map_or(&[], |dictionary| &dictionary.tables);
+    let mut writer = BitWriter::new(Vec::with_capacity(input.len() / 2 + 16));
+    let mut uses_dictionary = false;
+    let mut start = context.base.len();
+    loop {
+        let end = (start + BLOCK_BYTES_MAX).min(local.len());
+        let mut sequences = matcher.parse(start, end);
+        if context.canary == Canary::LzDistanceOffByOne {
+            sequences
+                .iter_mut()
+                .filter(|sequence| sequence.distance > 1)
+                .for_each(|sequence| sequence.distance -= 1);
+        }
+        let last = end == local.len();
+        let choice = choose(&local, start, end, &sequences, shared);
+        let kind = match choice {
+            Choice::Stored => BLOCK_STORED,
+            Choice::Inline(_) => BLOCK_INLINE,
+            Choice::Shared(_) => BLOCK_SHARED,
+        };
+        writer.bits(u32::from(last), 1);
+        writer.bits(kind, 2);
+        writer.bits((end - start - 1) as u32, BLOCK_BYTES_BITS);
+        let reaches_prefix = sequences.iter().scan(start, |cursor, sequence| {
+            *cursor += sequence.literals as usize;
+            let reaches = sequence.length > 0 && sequence.distance as usize > *cursor;
+            *cursor += sequence.length as usize;
+            Some(reaches)
+        });
+        match &choice {
+            Choice::Stored => writer.bytes(&local[start..end]),
+            Choice::Inline(tables) => {
+                uses_dictionary |= reaches_prefix.into_iter().any(|reaches| reaches);
+                write_lengths(&mut writer, &tables.literal_lengths.lengths);
+                write_lengths(&mut writer, &tables.distances.lengths);
+                emit(&mut writer, &local, start, &sequences, tables);
+            }
+            Choice::Shared(set) => {
+                uses_dictionary = true;
+                writer.bits(*set as u32, SHARED_SET_BITS as u32);
+                emit(&mut writer, &local, start, &sequences, &shared[*set]);
+            }
+        }
+        start = end;
+        if last {
+            break;
+        }
+    }
+    Compressed {
+        stream: writer.finish(),
+        uses_dictionary,
+    }
+}
+
+fn copy_match(local: &mut Vec<u8>, distance: usize, length: usize, prefix: &[u8]) -> Result<(), DecodeError> {
+    if distance <= local.len() {
+        let start = local.len() - distance;
+        if distance >= length {
+            local.extend_from_within(start..start + length);
+        } else {
+            for index in 0..length {
+                let byte = local[start + index];
+                local.push(byte);
+            }
+        }
+        return Ok(());
+    }
+    let back = distance - local.len();
+    if back > prefix.len() || length > back {
+        return Err(DecodeError::Invalid { what: "match distance" });
+    }
+    let start = prefix.len() - back;
+    local.extend_from_slice(&prefix[start..start + length]);
+    Ok(())
+}
+
+fn decode_symbols(
+    reader: &mut BitReader,
+    tables: &DecodeTables,
+    local: &mut Vec<u8>,
+    end: usize,
+    prefix: &[u8],
+) -> Result<(), DecodeError> {
+    while local.len() < end {
+        let symbol = tables.literal_lengths.symbol(reader)?;
+        if symbol < 256 {
+            local.push(symbol as u8);
+            continue;
+        }
+        let length_symbol = symbol - 256;
+        if length_symbol >= LENGTH_SYMBOLS {
+            return Err(DecodeError::Invalid { what: "length symbol" });
+        }
+        let length = unbucket(length_symbol, reader)? as usize + MATCH_BYTES_MIN;
+        let distance_symbol = tables.distances.symbol(reader)?;
+        if distance_symbol >= DISTANCE_SYMBOLS {
+            return Err(DecodeError::Invalid { what: "distance symbol" });
+        }
+        let distance = unbucket(distance_symbol, reader)? as usize + 1;
+        if length > end - local.len() {
+            return Err(DecodeError::Invalid {
+                what: "match past block end",
+            });
+        }
+        copy_match(local, distance, length, prefix)?;
+    }
+    Ok(())
+}
+
+fn inline_tables(reader: &mut BitReader) -> Result<DecodeTables, DecodeError> {
+    let literal_lengths =
+        Code::from_lengths(read_lengths(reader, LITERAL_LENGTH_SYMBOLS)?).ok_or(DecodeError::Invalid { what: "code lengths" })?;
+    let distances = Code::from_lengths(read_lengths(reader, DISTANCE_SYMBOLS)?).ok_or(DecodeError::Invalid { what: "code lengths" })?;
+    Ok(Tables {
+        literal_lengths,
+        distances,
+    }
+    .decode_tables())
+}
+
+pub fn decompress(stream: &[u8], dictionary: Option<&Dictionary>, base: &[u8], raw_bytes: usize) -> Result<Vec<u8>, DecodeError> {
+    let target = base.len() + raw_bytes;
+    let mut local = Vec::with_capacity(target);
+    local.extend_from_slice(base);
+    let prefix: &[u8] = dictionary.map_or(&[], |dictionary| &dictionary.content);
+    let mut reader = BitReader::new(stream);
+    loop {
+        let last = reader.bits(1)? == 1;
+        let offset = local.len();
+        let kind = reader.bits(2)?;
+        let block = reader.bits(BLOCK_BYTES_BITS)? as usize + 1;
+        if block > target - local.len() {
+            return Err(DecodeError::Length {
+                offset,
+                length: (local.len() + block - base.len()) as u64,
+                length_max: raw_bytes as u64,
+            });
+        }
+        let end = local.len() + block;
+        match kind {
+            BLOCK_STORED => local.extend_from_slice(reader.bytes(block)?),
+            BLOCK_INLINE => {
+                let tables = inline_tables(&mut reader)?;
+                decode_symbols(&mut reader, &tables, &mut local, end, prefix)?;
+            }
+            BLOCK_SHARED => {
+                let sets = &dictionary
+                    .ok_or(DecodeError::Invalid {
+                        what: "shared tables without a dictionary",
+                    })?
+                    .decode;
+                let set = reader.bits(SHARED_SET_BITS as u32)? as usize;
+                let tables = sets.get(set).ok_or(DecodeError::Invalid { what: "shared table set" })?;
+                decode_symbols(&mut reader, tables, &mut local, end, prefix)?;
+            }
+            tag => return Err(DecodeError::Tag { offset, tag: tag as u8 }),
+        }
+        if last {
+            break;
+        }
+    }
+    if local.len() != target {
+        return Err(DecodeError::Invalid {
+            what: "stream shorter than its frame",
+        });
+    }
+    reader.finish()?;
+    if base.is_empty() {
+        return Ok(local);
+    }
+    Ok(local[base.len()..].to_vec())
+}

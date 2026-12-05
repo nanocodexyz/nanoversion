@@ -2,6 +2,7 @@ mod agent;
 mod check;
 mod edit;
 mod fault;
+mod frames;
 mod phases;
 mod prng;
 mod reference;
@@ -39,6 +40,9 @@ fn caught_by(canary: Canary) -> Invariant {
         Canary::SkipListWrongJump | Canary::GenerationIgnoresSecondParent | Canary::LazyTreeSkipsChange => Invariant::Derived,
         Canary::LandReplaysHistory => Invariant::Cost,
         Canary::DiffIgnoresKind => Invariant::Diff,
+        Canary::LzDistanceOffByOne | Canary::FrameSkipsBytesMax | Canary::SegmentSkipsChecksum | Canary::DeltaDepthUnbounded => {
+            Invariant::Frame
+        }
     }
 }
 

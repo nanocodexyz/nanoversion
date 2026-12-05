@@ -1,19 +1,28 @@
 pub mod ancestry;
+pub mod bits;
 pub mod blame;
 pub mod codec;
+pub mod compress;
 pub mod derived;
+pub mod dictionary;
 pub mod diff;
+pub mod frame;
+pub mod framed;
 pub mod hash;
+pub mod huffman;
 pub mod land;
 pub mod lines;
+pub mod lz;
 pub mod model;
 pub mod rebase;
 pub mod repo;
 pub mod scratch;
+pub mod segment;
 pub mod sha256;
 pub mod store;
 pub mod tree;
 
+pub use framed::{FramedConfig, FramedStore};
 pub use hash::Hash;
 pub use model::{Change, Changeset, Kind, Path, PathError};
 pub use repo::{Canary, Config, Conflict, Entry, EntryKind, LandOutcome, Refusal, Repo, Tree};

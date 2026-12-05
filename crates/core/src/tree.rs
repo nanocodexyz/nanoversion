@@ -159,8 +159,10 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     fn put_tree_unless(&self, tree: &Tree, base: Option<&Hash>) -> Result<Hash, Refusal> {
         let bytes = tree.encode();
         let hash = Hash::of(&bytes);
-        if Some(&hash) != base {
-            self.store.put(Namespace::Tree, &hash, &bytes)?;
+        match base {
+            Some(base) if *base == hash => {}
+            Some(base) => self.store.put_delta(Namespace::Tree, &hash, &bytes, base)?,
+            None => self.store.put(Namespace::Tree, &hash, &bytes)?,
         }
         Ok(hash)
     }

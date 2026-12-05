@@ -36,6 +36,13 @@ pub enum StoreError {
 pub trait ObjectStore: Send + Sync {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError>;
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError>;
+    fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
+        assert_ne!(key, base, "an object is not its own delta base");
+        self.put(namespace, key, bytes)
+    }
+    fn get_frame(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.get(namespace, key)?.map(|bytes| crate::frame::raw(&bytes)))
+    }
 }
 
 pub trait RefStore: Send + Sync {
@@ -134,7 +141,9 @@ impl ObjectStore for MemoryStore {
         self.inner.bytes_put.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let mut objects = self.inner.shard(key).write().expect("memory store lock");
         if let Some(existing) = objects.get(&(namespace, *key)) {
-            assert_eq!(&existing[..], bytes, "immutable object rewritten with different bytes");
+            if &existing[..] != bytes {
+                return Err(StoreError::Corrupt { namespace, key: *key });
+            }
             return Ok(());
         }
         objects.insert((namespace, *key), Arc::from(bytes));

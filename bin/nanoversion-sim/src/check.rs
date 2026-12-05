@@ -1,7 +1,7 @@
 use crate::fault::{Counts, FaultRates, FaultStore};
 use crate::prng::Prng;
 use crate::sim::{Checked, Invariant, MAIN, Sim};
-use nanoversion_core::{Change, EntryKind, Hash, MemoryStore, Namespace, ObjectStore, RefStore, Refusal, Repo};
+use nanoversion_core::{Change, EntryKind, FramedStore, Hash, MemoryStore, Namespace, ObjectStore, RefStore, Refusal, Repo};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const FULL_CHECK_STEPS: u64 = 128;
@@ -149,10 +149,10 @@ impl Sim {
     fn check_objects(&mut self) -> Checked<()> {
         let fresh = self.repo.store.log_range(self.objects_checked);
         self.objects_checked += fresh.len();
-        for (namespace, key) in fresh {
-            self.check_object(&self.repo, namespace, &key)?;
+        for (namespace, key) in &fresh {
+            self.check_object(&self.repo, *namespace, key)?;
         }
-        Ok(())
+        self.check_frames(&fresh)
     }
 
     fn check_object(&self, repo: &Repo<FaultStore>, namespace: Namespace, key: &Hash) -> Checked<()> {
@@ -363,7 +363,7 @@ impl Sim {
     }
 
     fn check_fresh(&mut self) -> Checked<()> {
-        let memory = MemoryStore::new();
+        let memory = FramedStore::open(MemoryStore::new(), self.framed.clone()).expect("open framed memory store");
         for (namespace, key) in self.repo.store.keys() {
             if matches!(namespace, Namespace::Blob | Namespace::Changeset) {
                 let bytes = self

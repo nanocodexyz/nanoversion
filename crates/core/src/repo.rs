@@ -54,10 +54,14 @@ pub enum Canary {
     DiffIgnoresKind,
     TreeKeepsEmptyDirectory,
     LazyTreeSkipsChange,
+    LzDistanceOffByOne,
+    FrameSkipsBytesMax,
+    SegmentSkipsChecksum,
+    DeltaDepthUnbounded,
 }
 
 impl Canary {
-    pub const PLANTED: [Canary; 11] = [
+    pub const PLANTED: [Canary; 15] = [
         Canary::TreeSkipsDelete,
         Canary::CommitSkipsBlobCheck,
         Canary::RebaseDropsTheirs,
@@ -69,6 +73,10 @@ impl Canary {
         Canary::DiffIgnoresKind,
         Canary::TreeKeepsEmptyDirectory,
         Canary::LazyTreeSkipsChange,
+        Canary::LzDistanceOffByOne,
+        Canary::FrameSkipsBytesMax,
+        Canary::SegmentSkipsChecksum,
+        Canary::DeltaDepthUnbounded,
     ];
 
     pub fn name(self) -> &'static str {
@@ -85,6 +93,10 @@ impl Canary {
             Canary::DiffIgnoresKind => "diff-ignores-kind",
             Canary::TreeKeepsEmptyDirectory => "tree-keeps-empty-directory",
             Canary::LazyTreeSkipsChange => "lazy-tree-skips-change",
+            Canary::LzDistanceOffByOne => "lz-distance-off-by-one",
+            Canary::FrameSkipsBytesMax => "frame-skips-bytes-max",
+            Canary::SegmentSkipsChecksum => "segment-skips-checksum",
+            Canary::DeltaDepthUnbounded => "delta-depth-unbounded",
         }
     }
 
