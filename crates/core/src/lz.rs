@@ -5,6 +5,7 @@ const HASH_BITS_MIN: u32 = 8;
 const HASH_BITS_MAX: u32 = 16;
 const NONE: u32 = u32::MAX;
 const HASH_MULTIPLIER: u32 = 2_654_435_761;
+pub const MISS_STEP_SHIFT: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sequence {
@@ -158,6 +159,7 @@ impl Matcher<'_> {
         assert!(start <= end && end <= self.local.len());
         let mut sequences = Vec::with_capacity((end - start) / 16 + 1);
         let mut literals = 0u32;
+        let mut misses = 0u32;
         let mut position = start;
         while position < end {
             let limit = (end - position).min(MATCH_BYTES_MAX);
@@ -179,11 +181,14 @@ impl Matcher<'_> {
                     self.chains.insert(self.local, covered);
                 }
                 position += best.0;
+                misses = 0;
                 continue;
             }
             self.chains.insert(self.local, position);
-            literals += 1;
-            position += 1;
+            let step = (1 + (misses >> MISS_STEP_SHIFT) as usize).min(end - position);
+            misses += 1;
+            literals += step as u32;
+            position += step;
         }
         if literals > 0 {
             sequences.push(Sequence {

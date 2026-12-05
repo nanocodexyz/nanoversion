@@ -125,6 +125,7 @@ impl Code {
         Some(total)
     }
 
+    #[inline]
     pub fn put(&self, writer: &mut BitWriter, symbol: usize) {
         let length = u32::from(self.lengths[symbol]);
         assert!(length > 0, "symbol has a code");
@@ -147,6 +148,7 @@ impl Code {
 }
 
 impl Table {
+    #[inline]
     pub fn symbol(&self, reader: &mut BitReader) -> Result<usize, DecodeError> {
         let entry = self.entries[reader.peek(self.bits) as usize];
         let length = u32::from(entry & 15);

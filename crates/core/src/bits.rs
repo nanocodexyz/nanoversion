@@ -13,6 +13,7 @@ impl BitWriter {
         BitWriter { out, buffer: 0, count: 0 }
     }
 
+    #[inline]
     pub fn bits(&mut self, value: u32, count: u32) {
         assert!(count <= BITS_PER_WRITE_MAX);
         assert!(count == 32 || value >> count == 0, "value fits its bit count");
@@ -62,6 +63,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline]
     fn refill(&mut self) {
         if self.position + 8 <= self.bytes.len() {
             let word = u64::from_le_bytes(self.bytes[self.position..self.position + 8].try_into().expect("eight bytes"));
@@ -77,6 +79,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline]
     pub fn peek(&mut self, count: u32) -> u32 {
         assert!(count <= BITS_PER_WRITE_MAX);
         if self.count < count {
@@ -85,6 +88,7 @@ impl<'a> BitReader<'a> {
         (self.buffer & ((1u64 << count) - 1)) as u32
     }
 
+    #[inline]
     pub fn consume(&mut self, count: u32) -> Result<(), DecodeError> {
         if count > self.count {
             return Err(DecodeError::Truncated {
@@ -97,6 +101,7 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn bits(&mut self, count: u32) -> Result<u32, DecodeError> {
         let value = self.peek(count);
         self.consume(count)?;

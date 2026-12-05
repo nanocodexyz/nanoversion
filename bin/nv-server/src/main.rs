@@ -16,7 +16,7 @@ const USAGE: &str = "usage:
     [--workers N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
   nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--workers N]
-  serve also takes [--compress on|off]; cache and daemon take [--verify on|off]";
+  serve also takes [--compress on|off]; cache and daemon take [--verify on|off] (default on for cache, off for daemon)";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -148,7 +148,7 @@ fn tier(args: &[String], on_disk: bool) -> Result<(), String> {
     }
     let upstream = RemoteRepo::connect(required(&flags, "upstream")?, RemoteConfig::standard()).map_err(|error| format!("{error:?}"))?;
     let limits = Limits::standard();
-    let verify = switch(&flags, "verify", true)?;
+    let verify = switch(&flags, "verify", !on_disk)?;
     if on_disk {
         let segment_bytes_max = number(&flags, "segment-bytes-max", SEGMENT_BYTES_MAX_DEFAULT)?;
         if segment_bytes_max == 0 {

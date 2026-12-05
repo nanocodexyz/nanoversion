@@ -173,6 +173,16 @@ impl<S: ObjectStore> ObjectStore for Overlay<'_, S> {
         Ok(())
     }
 
+    fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
+        if let Some(found) = self.objects.lock().expect("overlay lock").get(&(namespace, *key)) {
+            assert_eq!(&found[..], bytes, "immutable object rewritten with different bytes");
+            return Ok(());
+        }
+        self.inner.put_delta(namespace, key, bytes, base)?;
+        self.remember(namespace, key, bytes);
+        Ok(())
+    }
+
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(found) = self.objects.lock().expect("overlay lock").get(&(namespace, *key)) {
             return Ok(Some(found.to_vec()));

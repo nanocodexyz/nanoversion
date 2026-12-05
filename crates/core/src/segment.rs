@@ -7,8 +7,10 @@ pub const RECORD_MAGIC: u32 = 0x6E76_7331;
 pub const RECORD_HEADER_BYTES: usize = 4 + 4 + 2 + 32;
 pub const RECORD_TRAILER_BYTES: usize = 4;
 
-const fn crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+pub const CRC_SLICES: usize = 8;
+
+const fn crc_tables() -> [[u32; 256]; CRC_SLICES] {
+    let mut tables = [[0u32; 256]; CRC_SLICES];
     let mut index = 0;
     while index < 256 {
         let mut value = index as u32;
@@ -17,18 +19,41 @@ const fn crc_table() -> [u32; 256] {
             value = if value & 1 == 1 { 0xEDB8_8320 ^ (value >> 1) } else { value >> 1 };
             bit += 1;
         }
-        table[index] = value;
+        tables[0][index] = value;
         index += 1;
     }
-    table
+    let mut slice = 1;
+    while slice < CRC_SLICES {
+        let mut index = 0;
+        while index < 256 {
+            let previous = tables[slice - 1][index];
+            tables[slice][index] = (previous >> 8) ^ tables[0][(previous & 0xFF) as usize];
+            index += 1;
+        }
+        slice += 1;
+    }
+    tables
 }
 
-const CRC_TABLE: [u32; 256] = crc_table();
+const CRC_TABLES: [[u32; 256]; CRC_SLICES] = crc_tables();
 
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
-    for byte in bytes {
-        crc = CRC_TABLE[((crc ^ u32::from(*byte)) & 0xFF) as usize] ^ (crc >> 8);
+    let (chunks, remainder) = bytes.as_chunks::<CRC_SLICES>();
+    for chunk in chunks {
+        let low = u32::from_le_bytes(chunk[0..4].try_into().expect("four")) ^ crc;
+        let high = u32::from_le_bytes(chunk[4..8].try_into().expect("four"));
+        crc = CRC_TABLES[7][(low & 0xFF) as usize]
+            ^ CRC_TABLES[6][((low >> 8) & 0xFF) as usize]
+            ^ CRC_TABLES[5][((low >> 16) & 0xFF) as usize]
+            ^ CRC_TABLES[4][(low >> 24) as usize]
+            ^ CRC_TABLES[3][(high & 0xFF) as usize]
+            ^ CRC_TABLES[2][((high >> 8) & 0xFF) as usize]
+            ^ CRC_TABLES[1][((high >> 16) & 0xFF) as usize]
+            ^ CRC_TABLES[0][(high >> 24) as usize];
+    }
+    for byte in remainder {
+        crc = CRC_TABLES[0][((crc ^ u32::from(*byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }

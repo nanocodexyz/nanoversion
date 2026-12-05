@@ -29,7 +29,7 @@ impl FramedConfig {
     pub fn standard() -> FramedConfig {
         FramedConfig {
             object_bytes_max: 128 * 1024 * 1024,
-            chain_steps: 8,
+            chain_steps: 4,
             delta_depth_max: 16,
             delta_base_bytes_max: 1024 * 1024,
             decoded_cache_bytes_max: 64 * 1024 * 1024,

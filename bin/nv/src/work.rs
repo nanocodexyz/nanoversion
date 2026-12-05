@@ -134,7 +134,10 @@ impl Work {
             .filter(|(_, hit)| hit.is_none())
             .map(|(want, _)| *want)
             .collect();
-        let mut fetched = self.objects.objects(&missing)?.into_iter();
+        let frames = self.objects.frames(&missing)?;
+        let frame_bytes: usize = frames.iter().flatten().map(Vec::len).sum();
+        self.fetched_bytes += frame_bytes as u64;
+        let mut fetched = self.objects.unframer().decode_many(&self.objects, &missing, frames)?.into_iter();
         for (index, want) in wants.iter().enumerate() {
             if found[index].is_some() {
                 continue;
@@ -147,7 +150,6 @@ impl Work {
                     key: want.1,
                 })?;
             self.fetched_objects += 1;
-            self.fetched_bytes += bytes.len() as u64;
             if cached {
                 self.cache.put(want.0, &want.1, &bytes)?;
             }
