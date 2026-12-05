@@ -363,12 +363,13 @@ fn scale_section(options: &Options, work: &Path) -> Fallible<Vec<Table>> {
         checkpoints: options.scale_checkpoints.clone(),
         ops: options.cost_ops,
         ref_every: options.scale_ref_every,
+        sparse: options.scale_sparse.clone(),
+        directories: scale::store_directories(&store),
     };
     let built = scale::build(&repo, &plan)?;
-    let queries = scale::queries(&repo, &built, &options.scale_sparse)?;
     let usage = repo.store.inner.log_usage();
     let footprint = scale::Footprint {
-        disk_bytes: scale::store_directories(&store).iter().map(|path| scale::disk_bytes(path)).sum(),
+        disk_bytes: plan.directories.iter().map(|path| scale::disk_bytes(path)).sum(),
         objects: usage.objects,
         index_bytes: usage.index_bytes,
         rss_kb: measure::rss_kb("self"),
@@ -378,7 +379,7 @@ fn scale_section(options: &Options, work: &Path) -> Fallible<Vec<Table>> {
         true => format!("FramedStore over {store}"),
         false => store,
     };
-    Ok(scale::tables(&plan, &label, &built, &queries, &footprint))
+    Ok(scale::tables(&plan, &label, &built, &footprint))
 }
 
 fn combiner_label(on: bool) -> &'static str {

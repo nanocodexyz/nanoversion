@@ -26,6 +26,8 @@ pub struct ScalePlan {
     pub checkpoints: Vec<u64>,
     pub ops: u64,
     pub ref_every: u64,
+    pub sparse: String,
+    pub directories: Vec<std::path::PathBuf>,
 }
 
 pub struct ScaleSynth {
@@ -190,13 +192,11 @@ fn measure_cost(
 }
 
 pub struct Built {
-    pub first: Hash,
-    pub head: Hash,
     pub changesets: u64,
     pub import_seconds: f64,
     pub history_seconds: f64,
     pub costs: Vec<CostAt>,
-    pub synth: ScaleSynth,
+    pub queries: Vec<(u64, Vec<Query>)>,
 }
 
 fn import(repo: &ScaleRepo, plan: &ScalePlan) -> Fallible<(Hash, Hash, u64)> {
@@ -237,6 +237,7 @@ pub fn build(repo: &ScaleRepo, plan: &ScalePlan) -> Fallible<Built> {
     let mut synth = ScaleSynth::new(plan.seed, plan.files, plan.hot);
     let mut moved = head;
     let mut costs = Vec::new();
+    let mut queried = Vec::new();
     let mut op_step = OP_STEP_FIRST;
     for step in 0..plan.history {
         let edits = synth.step(step);
@@ -268,6 +269,13 @@ pub fn build(repo: &ScaleRepo, plan: &ScalePlan) -> Fallible<Built> {
             head = landed;
             moved = landed;
             costs.push(cost);
+            let disk: u64 = plan.directories.iter().map(|directory| disk_bytes(directory)).sum();
+            eprintln!(
+                "scale: queries at depth {depth}, {changesets} changesets, {} on disk, {:?}",
+                measure::bytes(disk),
+                repo.store.inner.log_usage()
+            );
+            queried.push((depth, queries(repo, first, head, &synth, &plan.sparse)?));
         }
         if depth.is_multiple_of(PROGRESS_STEPS) {
             eprintln!(
@@ -281,13 +289,11 @@ pub fn build(repo: &ScaleRepo, plan: &ScalePlan) -> Fallible<Built> {
         move_main(repo, Some(moved), head)?;
     }
     Ok(Built {
-        first,
-        head,
         changesets,
         import_seconds,
         history_seconds: started.elapsed().as_secs_f64() - import_seconds,
         costs,
-        synth,
+        queries: queried,
     })
 }
 
@@ -360,16 +366,14 @@ fn side_commit(repo: &ScaleRepo, parent: Hash, name: &str, time_ms: u64) -> Fall
     commit(repo, Some(parent), format!("side change {name}"), time_ms, vec![change])
 }
 
-pub fn queries(repo: &ScaleRepo, built: &Built, sparse_directory: &str) -> Fallible<Vec<Query>> {
-    let head = built.head;
-    let hot_text = built.synth.hot_path(0);
+pub fn queries(repo: &ScaleRepo, first: Hash, head: Hash, synth: &ScaleSynth, sparse_directory: &str) -> Fallible<Vec<Query>> {
+    let hot_text = synth.hot_path(0);
     let hot = path_of(&hot_text)?;
     let parent = repo.ancestry(&head).map_err(refused)?.first_parent().ok_or("head has no parent")?;
-    let side = side_commit(repo, built.first, "branch", TIME_BASE_MS + 5)?;
+    let side = side_commit(repo, first, "branch", TIME_BASE_MS + 5)?;
     let ci = side_commit(repo, parent, "ci", TIME_BASE_MS + 6)?;
-    let cold = path_of(&path(built.synth.seed, built.synth.files - 1))?;
+    let cold = path_of(&path(synth.seed, synth.files - 1))?;
     let history_max = repo.config.history_entries_max;
-    let first = built.first;
     Ok(vec![
         query(
             repo,
@@ -453,7 +457,7 @@ pub fn disk_bytes(path: &std::path::Path) -> u64 {
     total
 }
 
-pub fn tables(plan: &ScalePlan, store: &str, built: &Built, queries: &[Query], footprint: &Footprint) -> Vec<Table> {
+pub fn tables(plan: &ScalePlan, store: &str, built: &Built, footprint: &Footprint) -> Vec<Table> {
     let mut build = Table::new(
         "8. Scale: building a large repository through Repo::commit",
         &[
@@ -527,22 +531,35 @@ pub fn tables(plan: &ScalePlan, store: &str, built: &Built, queries: &[Query], f
         "{} commit+land operations per row on the head of main, in-process over {store} with durable writes (each land fsyncs the segment and the ref).",
         plan.ops
     ));
+    vec![build, cost, query_table(store, built)]
+}
+
+fn query_table(store: &str, built: &Built) -> Table {
     let mut table = Table::new(
-        "10. Scale: queries over the full history",
-        &["query", "first run", "repeat (median of 5)", "store gets (first run)", "result"],
+        "10. Scale: queries over the whole history at each checkpoint",
+        &[
+            "history depth",
+            "query",
+            "first run",
+            "repeat (median of 5)",
+            "store gets (first run)",
+            "result",
+        ],
     );
-    for query in queries {
-        table.row(vec![
-            query.name.clone(),
-            measure::ms(query.first_ms),
-            measure::ms(query.repeat_ms),
-            measure::count(query.gets),
-            query.result.clone(),
-        ]);
+    for (depth, queries) in &built.queries {
+        for query in queries {
+            table.row(vec![
+                measure::count(*depth),
+                query.name.clone(),
+                measure::ms(query.first_ms),
+                measure::ms(query.repeat_ms),
+                measure::count(query.gets),
+                query.result.clone(),
+            ]);
+        }
     }
     table.note(format!(
-        "In-process over {store} after the build, on main at {} changesets.",
-        measure::count(built.changesets)
+        "In-process over {store}, right after the commit+land row at the same depth, on the head of main."
     ));
-    vec![build, cost, table]
+    table
 }
