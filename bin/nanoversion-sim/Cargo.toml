@@ -1,0 +1,10 @@
+[package]
+name = "nanoversion-sim"
+description = "Deterministic simulator for nanoversion: seeded agent swarms over a faulty store, checked against a reference model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nanoversion-core = { path = "../../crates/core" }

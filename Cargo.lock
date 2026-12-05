@@ -19,6 +19,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanoversion-sim"
+version = "0.1.0"
+dependencies = [
+ "nanoversion-core",
+]
+
+[[package]]
 name = "nanoversion-stores"
 version = "0.1.0"
 dependencies = [
