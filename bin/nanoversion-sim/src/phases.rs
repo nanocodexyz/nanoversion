@@ -45,7 +45,11 @@ impl Sim {
             time_ms: work.time_ms,
             changes: work.layers[index].changes.clone(),
         };
-        let (result, counts) = self.op(|repo| repo.commit(changeset.clone()));
+        let lazy = work.lazy;
+        let (result, counts) = self.op(|repo| match lazy {
+            true => repo.commit_for_land(changeset.clone()),
+            false => repo.commit(changeset.clone()),
+        });
         self.event(format!("commit '{}': {result:?}", changeset.message));
         let id = match result {
             Ok(id) => id,
@@ -60,7 +64,7 @@ impl Sim {
             Err(Refusal::Store(_)) => return self.retry(work, "commit"),
             Err(other) => return Err(self.violation(Invariant::Model, format!("commit of '{}' refused: {other:?}", changeset.message))),
         };
-        if work.invalid {
+        if work.invalid && !lazy {
             return Err(self.violation(Invariant::Model, format!("commit {id:?} accepted a file/directory replacement")));
         }
         if let Some(missing) = work.missing_blob {
@@ -84,7 +88,13 @@ impl Sim {
             .unwrap_or(1);
         self.check_cost("commit", counts, Cost::change(layer.changes.len() as u64, depth, 1))?;
         let (files, changes) = (layer.files.clone(), layer.changes.clone());
-        self.check_committed(&id, &changeset, &files, Some(&changes))?;
+        if lazy {
+            let generation = self.expect(self.repo.generation(&id), Invariant::Derived, "generation")?;
+            self.check_generation(&id, &changeset.parents, generation)?;
+            self.record_commit(id, changeset.parents.clone());
+        } else {
+            self.check_committed(&id, &changeset, &files, Some(&changes))?;
+        }
         self.stats.commits += 1;
         work.committed.push(id);
         work.attempts = 0;
@@ -213,7 +223,7 @@ impl Sim {
     }
 
     pub fn land(&mut self, work: Work) -> Checked<Option<Work>> {
-        if !work.merge && self.prng.chance(self.batch_per_mille) {
+        if work.lazy || (!work.merge && self.prng.chance(self.batch_per_mille)) {
             return self.land_batched(work);
         }
         let landing = work.landing.expect("committed before land");
@@ -242,6 +252,18 @@ impl Sim {
     pub fn land_result(&mut self, work: Work, result: Result<LandOutcome, Refusal>, mains: Vec<Hash>) -> Checked<Option<Work>> {
         let before = mains[0];
         let message = work.message.clone();
+        if work.invalid {
+            match result {
+                Err(Refusal::Invalid { .. } | Refusal::Conflict(_)) => {
+                    self.stats.invalid += 1;
+                    return Ok(None);
+                }
+                Ok(_) | Err(Refusal::AlreadyPresent { .. }) => {
+                    return Err(self.violation(Invariant::Model, format!("land of invalid '{message}' gave {result:?}")));
+                }
+                _ => {}
+            }
+        }
         match result {
             Ok(LandOutcome::Landed { changeset, previous, .. }) => {
                 self.claims.push(Claim::Landed {

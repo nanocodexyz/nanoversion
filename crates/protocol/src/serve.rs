@@ -251,7 +251,10 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
             time_ms: request.time_ms,
             changes: changes.into_values().collect(),
         };
-        let id = self.repo.commit(changeset)?;
+        let id = match (&request.land, &self.combiner) {
+            (Some(_), Some(_)) => self.repo.commit_for_land(changeset)?,
+            _ => self.repo.commit(changeset)?,
+        };
         let landed = match &request.land {
             Some(name) => Some(self.land(name, &id)?),
             None => None,

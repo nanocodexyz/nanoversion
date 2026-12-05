@@ -181,6 +181,7 @@ fn config(prng: &mut Prng, canary: Canary) -> Config {
     let land_log_heads_max = [1, 2, 64][prng.index(3)];
     let land_walk_changesets_max = [0, 1, 64][prng.index(3)];
     let land_overlay_objects_max = [0, 1 << 16][prng.index(2)];
+    let land_tree_cache_entries_max = [0, 8, 1 << 14][prng.index(3)];
     Config {
         author_bytes_max: 256,
         message_bytes_max: 1024,
@@ -192,6 +193,7 @@ fn config(prng: &mut Prng, canary: Canary) -> Config {
         land_log_heads_max,
         land_walk_changesets_max,
         land_overlay_objects_max,
+        land_tree_cache_entries_max,
         merge_lines_max: 1 << 20,
         history_entries_max: 1 << 20,
         canary,

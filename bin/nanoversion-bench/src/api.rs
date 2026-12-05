@@ -156,7 +156,7 @@ impl<S: RefStore> RefStore for Counting<S> {
     }
 }
 
-fn commit_step<S: ObjectStore + RefStore>(repo: &Repo<S>, parent: Option<Hash>, step: &Step) -> Fallible<Hash> {
+fn commit_step<S: ObjectStore + RefStore>(repo: &Repo<S>, parent: Option<Hash>, step: &Step, lazy: bool) -> Fallible<Hash> {
     let mut changes = Vec::with_capacity(step.files.len());
     for (path, bytes) in &step.files {
         let blob = repo.put_blob(bytes).map_err(refused)?;
@@ -174,7 +174,10 @@ fn commit_step<S: ObjectStore + RefStore>(repo: &Repo<S>, parent: Option<Hash>, 
         time_ms: step.time_ms,
         changes,
     };
-    repo.commit(changeset).map_err(refused)
+    match lazy {
+        true => repo.commit_for_land(changeset).map_err(refused),
+        false => repo.commit(changeset).map_err(refused),
+    }
 }
 
 pub struct Combined<S> {
@@ -194,7 +197,7 @@ impl<S: ObjectStore + RefStore + 'static> Api for Combined<S> {
         self.repo.head()
     }
     fn write(&self, parent: Option<Hash>, step: &Step, land: bool) -> Fallible<Written> {
-        let id = commit_step(&self.repo, parent, step)?;
+        let id = commit_step(&self.repo, parent, step, land)?;
         if !land {
             return Ok(Written::Committed(id));
         }
@@ -214,7 +217,7 @@ impl<S: ObjectStore + RefStore> Api for Repo<S> {
     }
 
     fn write(&self, parent: Option<Hash>, step: &Step, land: bool) -> Fallible<Written> {
-        let id = commit_step(self, parent, step)?;
+        let id = commit_step(self, parent, step, false)?;
         if !land {
             return Ok(Written::Committed(id));
         }

@@ -1,4 +1,4 @@
-use nanoversion_core::{Hash, LandLog, LandOutcome, ObjectStore, Prepare, Prepared, RefStore, Refusal, Repo, StoreError};
+use nanoversion_core::{Hash, HistoryJob, LandLog, LandOutcome, ObjectStore, Prepare, Prepared, RefStore, Refusal, Repo, StoreError};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 pub struct CombinerConfig {
     pub lanes_max: u64,
     pub mailbox_lands_max: u64,
+    pub history_jobs_max: u64,
 }
 
 impl CombinerConfig {
@@ -14,6 +15,7 @@ impl CombinerConfig {
         CombinerConfig {
             lanes_max: 1024,
             mailbox_lands_max: 4096,
+            history_jobs_max: 64,
         }
     }
 }
@@ -33,7 +35,7 @@ pub struct Combiner<S> {
 
 impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
     pub fn new(repo: Arc<Repo<S>>, config: CombinerConfig) -> Combiner<S> {
-        assert!(config.lanes_max > 0 && config.mailbox_lands_max > 0);
+        assert!(config.lanes_max > 0 && config.mailbox_lands_max > 0 && config.history_jobs_max > 0);
         Combiner {
             repo,
             lanes: Mutex::new(BTreeMap::new()),
@@ -73,22 +75,34 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
             });
         }
         let (sender, receiver) = sync_channel::<Job>(self.config.mailbox_lands_max as usize);
+        let (history, jobs) = sync_channel::<HistoryJob>(self.config.history_jobs_max as usize);
         let repo = Arc::clone(&self.repo);
         let name = ref_name.to_string();
-        std::thread::Builder::new()
-            .name(format!("land {ref_name}"))
-            .spawn(move || run_lane(&repo, &name, &receiver))
-            .map_err(|error| {
-                Refusal::Store(StoreError::Unavailable {
-                    what: format!("spawn land lane: {error}"),
-                })
-            })?;
+        spawn(format!("history {ref_name}"), {
+            let repo = Arc::clone(&self.repo);
+            move || run_history(&repo, &jobs)
+        })?;
+        spawn(format!("land {ref_name}"), move || run_lane(&repo, &name, &receiver, &history))?;
         lanes.insert(ref_name.to_string(), sender.clone());
         Ok(sender)
     }
 }
 
-fn run_lane<S: ObjectStore + RefStore>(repo: &Repo<S>, ref_name: &str, receiver: &Receiver<Job>) {
+fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<(), Refusal> {
+    std::thread::Builder::new().name(name).spawn(body).map(|_| ()).map_err(|error| {
+        Refusal::Store(StoreError::Unavailable {
+            what: format!("spawn land lane: {error}"),
+        })
+    })
+}
+
+fn run_history<S: ObjectStore + RefStore>(repo: &Repo<S>, jobs: &Receiver<HistoryJob>) {
+    while let Ok(job) = jobs.recv() {
+        let _ = repo.derive_history(&job);
+    }
+}
+
+fn run_lane<S: ObjectStore + RefStore>(repo: &Repo<S>, ref_name: &str, receiver: &Receiver<Job>, history: &SyncSender<HistoryJob>) {
     let batch_max = repo.config.land_batch_max as usize;
     assert!(batch_max > 0);
     let mut log = LandLog::new();
@@ -109,6 +123,9 @@ fn run_lane<S: ObjectStore + RefStore>(repo: &Repo<S>, ref_name: &str, receiver:
         let round = repo.land_round(ref_name, std::mem::take(&mut waiting), &mut log);
         for (reply, result) in round.finished {
             let _ = reply.send(result);
+        }
+        if let Some(job) = round.history {
+            history.send(job).expect("the history thread outlives its lane");
         }
         waiting = round.deferred;
     }

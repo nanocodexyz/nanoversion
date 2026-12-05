@@ -48,6 +48,7 @@ pub struct Work {
     pub merge: bool,
     pub rebase_first: bool,
     pub race: bool,
+    pub lazy: bool,
     pub waits: u32,
 }
 
@@ -183,6 +184,7 @@ impl Sim {
             .max()
             .unwrap_or(1);
         let message = format!("{author} change {}", self.token);
+        let lazy = !merge && self.prng.chance(self.batch_per_mille / 2);
         if !invalid && missing_blob.is_none() && !total.is_empty() {
             let pending = Pending {
                 base,
@@ -214,8 +216,9 @@ impl Sim {
             attempts: 0,
             invalid,
             merge,
-            rebase_first: !merge && self.prng.chance(200),
-            race: !merge && self.prng.chance(100),
+            rebase_first: !merge && !lazy && self.prng.chance(200),
+            race: !merge && !lazy && self.prng.chance(100),
+            lazy,
             waits: 0,
         }))
     }

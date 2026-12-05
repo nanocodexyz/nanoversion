@@ -21,6 +21,11 @@ pub enum PathError {
 
 impl Path {
     pub fn new(text: &str) -> Result<Path, PathError> {
+        Path::check(text)?;
+        Ok(Path(text.to_string()))
+    }
+
+    pub fn check(text: &str) -> Result<(), PathError> {
         if text.is_empty() {
             return Err(PathError::Empty);
         }
@@ -44,7 +49,7 @@ impl Path {
                 return Err(PathError::ComponentDot { index });
             }
         }
-        Ok(Path(text.to_string()))
+        Ok(())
     }
     pub fn as_str(&self) -> &str {
         &self.0

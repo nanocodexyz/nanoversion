@@ -4,6 +4,7 @@ use crate::model::{Change, Kind, PATH_COMPONENT_BYTES_MAX, Path};
 use crate::repo::{Canary, Entry, EntryKind, Refusal, Repo, Tree};
 use crate::store::{Namespace, ObjectStore, RefStore};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const TREE_VERSION: u8 = 1;
 const DIRECTORY_TAG: u8 = 0;
@@ -51,7 +52,7 @@ impl Tree {
                 EntryKind::File(Kind::from_tag(tag)?)
             };
             let name = reader.str(PATH_COMPONENT_BYTES_MAX as u64).ok()?;
-            if name.contains('/') || Path::new(name).is_err() {
+            if name.contains('/') || Path::check(name).is_err() {
                 return None;
             }
             let hash = reader.hash().ok()?;
@@ -120,13 +121,13 @@ impl<'a> Edit<'a> {
 
 #[derive(Default)]
 pub struct Trees {
-    loaded: BTreeMap<Hash, Tree>,
+    loaded: BTreeMap<Hash, Arc<Tree>>,
 }
 
 impl Trees {
     pub fn load<S: ObjectStore + RefStore>(&mut self, repo: &Repo<S>, hash: &Hash) -> Result<&Tree, Refusal> {
         if !self.loaded.contains_key(hash) {
-            let tree = repo.tree(hash)?;
+            let tree = repo.tree_shared(hash)?;
             self.loaded.insert(*hash, tree);
         }
         Ok(self.loaded.get(hash).expect("tree loaded"))
@@ -135,6 +136,22 @@ impl Trees {
 
 impl<S: ObjectStore + RefStore> Repo<S> {
     pub fn tree(&self, hash: &Hash) -> Result<Tree, Refusal> {
+        match self.tree_cache.get(hash) {
+            Some(found) => Ok(Tree::clone(&found)),
+            None => self.tree_read(hash),
+        }
+    }
+
+    pub fn tree_shared(&self, hash: &Hash) -> Result<Arc<Tree>, Refusal> {
+        if let Some(found) = self.tree_cache.get(hash) {
+            return Ok(found);
+        }
+        let tree = Arc::new(self.tree_read(hash)?);
+        self.tree_cache.insert(*hash, Arc::clone(&tree));
+        Ok(tree)
+    }
+
+    fn tree_read(&self, hash: &Hash) -> Result<Tree, Refusal> {
         let bytes = self
             .store
             .get(Namespace::Tree, hash)?
@@ -158,7 +175,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         Ok(hash)
     }
 
-    fn put_tree_unless(&self, tree: &Tree, base: Option<&Hash>) -> Result<Hash, Refusal> {
+    fn put_tree_unless(&self, tree: Tree, base: Option<&Hash>) -> Result<Hash, Refusal> {
         let bytes = tree.encode();
         let hash = Hash::of(&bytes);
         match base {
@@ -166,6 +183,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             Some(base) => self.store.put_delta(Namespace::Tree, &hash, &bytes, base)?,
             None => self.store.put(Namespace::Tree, &hash, &bytes)?,
         }
+        self.tree_cache.insert(hash, Arc::new(tree));
         Ok(hash)
     }
 
@@ -204,20 +222,20 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     pub fn rewrite_root_edits(&self, base: &Hash, edits: &[Edit], flavor: Flavor) -> Result<Hash, Refusal> {
         let refs: Vec<&Edit> = edits.iter().collect();
         let tree = self.rewrite_directory(Some(base), &refs, 0, flavor)?;
-        self.put_tree_unless(&tree, Some(base))
+        self.put_tree_unless(tree, Some(base))
     }
 
     fn rewrite_directory(&self, base: Option<&Hash>, edits: &[&Edit], depth: usize, flavor: Flavor) -> Result<Tree, Refusal> {
         let base_tree = match base {
-            Some(hash) => self.tree(hash)?,
-            None => Tree::empty(),
+            Some(hash) => self.tree_shared(hash)?,
+            None => Arc::new(Tree::empty()),
         };
         let mut groups: BTreeMap<&str, Vec<&Edit>> = BTreeMap::new();
         for edit in edits {
             groups.entry(edit.parts[depth]).or_default().push(edit);
         }
         let mut entries: Vec<Entry> = Vec::with_capacity(base_tree.entries.len() + groups.len());
-        let mut existing = base_tree.entries.into_iter().peekable();
+        let mut existing = base_tree.entries.iter().cloned().peekable();
         for (name, group) in groups {
             while let Some(entry) = existing.next_if(|entry| entry.name.as_str() < name) {
                 entries.push(entry);
@@ -315,12 +333,13 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         if tree.entries.is_empty() && self.config.canary != Canary::TreeKeepsEmptyDirectory {
             return Ok(None);
         }
-        let hash = self.put_tree_unless(&tree, base)?;
+        let bytes = tree.bytes_total();
+        let hash = self.put_tree_unless(tree, base)?;
         Ok(Some(Entry {
             name: name.to_string(),
             kind: EntryKind::Directory,
             hash,
-            bytes: tree.bytes_total(),
+            bytes,
         }))
     }
 }

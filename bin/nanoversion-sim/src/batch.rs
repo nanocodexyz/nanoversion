@@ -89,6 +89,19 @@ impl Sim {
             self.agents[agent].work = next;
         }
         self.queue.splice(0..0, round.deferred);
+        if let Some(job) = round.history
+            && self.prng.chance(700)
+        {
+            let depth = job
+                .changes
+                .iter()
+                .map(|(change, _)| change.path().components().count() as u64)
+                .max()
+                .unwrap_or(1);
+            let (result, counts) = self.op(|repo| repo.derive_history(&job));
+            self.event(format!("derive history of {:?}: {result:?}", job.top));
+            self.check_cost("derive history", counts, Cost::change(job.changes.len() as u64, depth, 1))?;
+        }
         Ok(())
     }
 }

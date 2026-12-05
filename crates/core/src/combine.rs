@@ -1,3 +1,4 @@
+use crate::cache::TreeCache;
 use crate::derived::{DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
 use crate::hash::Hash;
 use crate::model::{Change, Changeset, Path};
@@ -66,9 +67,10 @@ pub enum Prepare {
     Done(Result<LandOutcome, Refusal>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct LandLog {
     heads: VecDeque<(Hash, Touched)>,
+    trees: Option<Arc<TreeCache>>,
 }
 
 impl LandLog {
@@ -108,6 +110,14 @@ impl LandLog {
 pub struct Round<T> {
     pub finished: Vec<(T, Result<LandOutcome, Refusal>)>,
     pub deferred: Vec<(T, Prepared)>,
+    pub history: Option<HistoryJob>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryJob {
+    pub head: Hash,
+    pub top: Hash,
+    pub changes: Vec<(Change, Hash)>,
 }
 
 struct Stacked<T> {
@@ -120,6 +130,7 @@ struct Stacked<T> {
 struct Pending<T> {
     finished: Vec<(T, Result<LandOutcome, Refusal>)>,
     deferred: Vec<(usize, T, Prepared)>,
+    history: Option<HistoryJob>,
 }
 
 enum Valid {
@@ -155,6 +166,9 @@ impl<'a, S> Overlay<'a, S> {
     }
 
     fn remember(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) {
+        if namespace == Namespace::Tree {
+            return;
+        }
         let mut objects = self.objects.lock().expect("overlay lock");
         if (objects.len() as u64) < self.objects_max {
             objects.entry((namespace, *key)).or_insert_with(|| Arc::from(bytes));
@@ -257,16 +271,22 @@ impl<S: ObjectStore + RefStore> Repo<S> {
 
     pub fn land_round<T>(&self, ref_name: &str, items: Vec<(T, Prepared)>, log: &mut LandLog) -> Round<T> {
         assert!(items.len() as u64 <= self.config.land_batch_max);
-        let scoped = Repo::new(Overlay::new(&self.store, self.config.land_overlay_objects_max), self.config.clone());
+        let trees = log
+            .trees
+            .get_or_insert_with(|| Arc::new(TreeCache::new(self.config.land_tree_cache_entries_max)));
+        let overlay = Overlay::new(&self.store, self.config.land_overlay_objects_max);
+        let scoped = Repo::sharing_cache(overlay, self.config.clone(), Arc::clone(trees));
         let mut pending = Pending {
             finished: Vec::new(),
             deferred: Vec::new(),
+            history: None,
         };
         scoped.round(ref_name, items, log, &mut pending);
         pending.deferred.sort_by_key(|(order, _, _)| *order);
         Round {
             finished: pending.finished,
             deferred: pending.deferred.into_iter().map(|(_, tag, prepared)| (tag, prepared)).collect(),
+            history: pending.history,
         }
     }
 
@@ -285,18 +305,18 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         if stack.is_empty() {
             return;
         }
-        let stack = match self.stack_trees(head, &stack) {
-            Ok(()) => stack,
+        let (stack, history) = match self.stack_trees(head, &stack) {
+            Ok(history) => (stack, history),
             Err(Refusal::Store(error)) => {
                 for stacked in stack {
                     self.retry_later(pending, stacked.order, stacked.tag, stacked.prepared, Some(error.clone()));
                 }
                 return;
             }
-            Err(_) => self.stack_eagerly(head, stack, pending),
+            Err(_) => (self.stack_eagerly(head, stack, pending), None),
         };
-        if !stack.is_empty() {
-            self.publish(ref_name, head, stack, touched, log, pending);
+        if !stack.is_empty() && self.publish(ref_name, head, stack, touched, log, pending) {
+            pending.history = history;
         }
     }
 
@@ -455,18 +475,23 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         Ok(id)
     }
 
-    fn stack_trees<T>(&self, head: Option<Hash>, stack: &[Stacked<T>]) -> Result<(), Refusal> {
+    fn stack_trees<T>(&self, head: Option<Hash>, stack: &[Stacked<T>]) -> Result<Option<HistoryJob>, Refusal> {
         let top = stack.last().expect("stack is not empty").id;
         if self.config.canary == Canary::CombinerReplaysStack {
             for stacked in stack {
                 self.files_from_scratch(&stacked.id)?;
             }
         }
-        if stack.len() == 1 && top == stack[0].prepared.candidate {
-            return Ok(());
+        let alone = stack.len() == 1 && top == stack[0].prepared.candidate;
+        if alone && self.derived_hash(DERIVED_ROOT_TREE, &top)?.is_some() {
+            return Ok(None);
         }
-        let head = head.expect("a stack of more than the candidate itself has a head");
-        let (root, history) = (self.root_tree(&head)?, self.history_tree(&head)?);
+        let Some(head) = head else {
+            self.root_tree(&top)?;
+            self.history_tree(&top)?;
+            return Ok(None);
+        };
+        let root = self.root_tree(&head)?;
         let edits: Vec<Edit> = stack
             .iter()
             .flat_map(|stacked| {
@@ -478,10 +503,30 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             })
             .collect();
         let root = self.rewrite_root_edits(&root, &edits, Flavor::Content)?;
-        let history = self.rewrite_root_edits(&history, &edits, Flavor::History { changeset: top })?;
         self.put_derived_hash(DERIVED_ROOT_TREE, &top, &root)?;
-        self.put_derived_hash(DERIVED_HISTORY_TREE, &top, &history)?;
-        Ok(())
+        let changes = stack
+            .iter()
+            .flat_map(|stacked| stacked.prepared.changes.iter().map(|change| (change.clone(), stacked.id)))
+            .collect();
+        Ok(Some(HistoryJob { head, top, changes }))
+    }
+
+    pub fn derive_history(&self, job: &HistoryJob) -> Result<(), Refusal> {
+        if self.derived_hash(DERIVED_HISTORY_TREE, &job.top)?.is_some() {
+            return Ok(());
+        }
+        let base = self.history_tree(&job.head)?;
+        let edits: Vec<Edit> = job
+            .changes
+            .iter()
+            .map(|(change, changeset)| Edit {
+                parts: change.path().components().collect(),
+                change,
+                changeset: Some(*changeset),
+            })
+            .collect();
+        let history = self.rewrite_root_edits(&base, &edits, Flavor::History { changeset: job.top })?;
+        self.put_derived_hash(DERIVED_HISTORY_TREE, &job.top, &history)
     }
 
     fn stack_eagerly<T>(&self, head: Option<Hash>, stack: Vec<Stacked<T>>, pending: &mut Pending<T>) -> Vec<Stacked<T>> {
@@ -489,7 +534,9 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         for stacked in stack {
             let onto = rebuilt.last().map(|previous| previous.id).or(head);
             let id = if rebuilt.is_empty() && stacked.id == stacked.prepared.candidate {
-                Ok(stacked.id)
+                self.root_tree(&stacked.id)
+                    .and_then(|_| self.history_tree(&stacked.id))
+                    .map(|_| stacked.id)
             } else {
                 self.store_changeset(&Changeset {
                     parents: onto.into_iter().collect(),
@@ -516,7 +563,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         touched: Touched,
         log: &mut LandLog,
         pending: &mut Pending<T>,
-    ) {
+    ) -> bool {
         let top = stack.last().expect("stack is not empty").id;
         let (swapped, error) = match self.store.compare_and_swap(ref_name, head, top) {
             Ok(swapped) => (swapped, None),
@@ -530,7 +577,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                     for stacked in stack {
                         pending.finished.push((stacked.tag, Err(refusal.clone())));
                     }
-                    return;
+                    return false;
                 }
             },
         };
@@ -538,7 +585,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             for stacked in stack {
                 self.retry_later(pending, stacked.order, stacked.tag, stacked.prepared, error.clone());
             }
-            return;
+            return false;
         }
         if log.last() != head {
             log.reset(head);
@@ -555,5 +602,6 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             pending.finished.push((stacked.tag, Ok(outcome)));
             previous = Some(stacked.id);
         }
+        true
     }
 }

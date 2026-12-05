@@ -169,6 +169,9 @@ fn land_all<H: Host>(repo: &Repo<Overlay<H>>, name: &str, candidates: Vec<Candid
         }
         let rest = ready.split_off(ready.len().min(repo.config.land_batch_max as usize));
         let round = repo.land_round(name, ready, &mut log);
+        if let Some(job) = &round.history {
+            let _ = repo.derive_history(job);
+        }
         done.extend(round.finished);
         ready = round.deferred;
         ready.extend(rest);

@@ -1,7 +1,9 @@
+use crate::cache::TreeCache;
 use crate::hash::Hash;
 use crate::model::{Change, Changeset, ChangesetLimits, PARENTS_MAX};
 use crate::store::{Namespace, ObjectStore, RefStore, StoreError};
 use crate::tree::Flavor;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -15,6 +17,7 @@ pub struct Config {
     pub land_log_heads_max: u64,
     pub land_walk_changesets_max: u64,
     pub land_overlay_objects_max: u64,
+    pub land_tree_cache_entries_max: u64,
     pub merge_lines_max: u64,
     pub history_entries_max: u64,
     pub canary: Canary,
@@ -33,6 +36,7 @@ impl Config {
             land_log_heads_max: 1024,
             land_walk_changesets_max: 256,
             land_overlay_objects_max: 1 << 16,
+            land_tree_cache_entries_max: 1 << 16,
             merge_lines_max: 200_000,
             history_entries_max: 10_000,
             canary: Canary::None,
@@ -185,11 +189,17 @@ pub enum LandOutcome {
 pub struct Repo<S> {
     pub store: S,
     pub config: Config,
+    pub tree_cache: Arc<TreeCache>,
 }
 
 impl<S: ObjectStore + RefStore> Repo<S> {
     pub fn new(store: S, config: Config) -> Self {
-        Self { store, config }
+        let tree_cache = Arc::new(TreeCache::new(0));
+        Self { store, config, tree_cache }
+    }
+
+    pub fn sharing_cache(store: S, config: Config, tree_cache: Arc<TreeCache>) -> Self {
+        Self { store, config, tree_cache }
     }
 
     pub fn put_blob(&self, bytes: &[u8]) -> Result<Hash, Refusal> {
@@ -233,7 +243,21 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     }
 
     pub fn commit(&self, changeset: Changeset) -> Result<Hash, Refusal> {
-        self.check_limits(&changeset)?;
+        self.check_commit(&changeset)?;
+        self.store_changeset(&changeset)
+    }
+
+    pub fn commit_for_land(&self, changeset: Changeset) -> Result<Hash, Refusal> {
+        self.check_commit(&changeset)?;
+        let bytes = changeset.encode();
+        let id = Hash::of(&bytes);
+        self.store.put(Namespace::Changeset, &id, &bytes)?;
+        self.ancestry(&id)?;
+        Ok(id)
+    }
+
+    fn check_commit(&self, changeset: &Changeset) -> Result<(), Refusal> {
+        self.check_limits(changeset)?;
         for parent in &changeset.parents {
             self.changeset(parent)?;
         }
@@ -249,7 +273,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 }
             }
         }
-        self.store_changeset(&changeset)
+        Ok(())
     }
 
     pub(crate) fn check_limits(&self, changeset: &Changeset) -> Result<(), Refusal> {
