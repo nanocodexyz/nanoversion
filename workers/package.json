@@ -1,0 +1,17 @@
+{
+  "name": "nanoversion-workers",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "sh build.sh",
+    "bench": "sh build.sh && esbuild bench/lands.ts --bundle --platform=node --format=esm --outfile=build/lands.mjs && node build/lands.mjs",
+    "check": "tsc --noEmit",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261203.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.171.0"
+  }
+}

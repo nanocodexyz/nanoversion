@@ -1,0 +1,142 @@
+import { decodeOutcome, decodeText, encodeCall, encodeRefs, namespaceName, sameBytes, toHex, type Outcome } from "./codec";
+import { type Counters, type ObjectCache, type Pending } from "./objects";
+import { type RefOverlay } from "./refs";
+
+const HOST_UNKNOWN = -1n;
+const HOST_ABSENT = -2n;
+const HOST_NO_REFS = -1;
+const HASH_BYTES = 32;
+
+export interface Context {
+  repo: string;
+  cache: ObjectCache;
+  fetched: Map<string, Uint8Array>;
+  absent: Set<string>;
+  pending: Map<string, Pending>;
+  refs: RefOverlay | null;
+  counters: Counters;
+}
+
+interface Exports {
+  memory: WebAssembly.Memory;
+  nv_alloc(bytes: number): number;
+  nv_free(pointer: number, bytes: number): void;
+  nv_step(pointer: number, bytes: number): number;
+  nv_unavailable(pointer: number, bytes: number): number;
+}
+
+export class Engine {
+  private exports: Exports;
+  private context: Context | null = null;
+  private staged: Uint8Array | null = null;
+
+  constructor(module: WebAssembly.Module) {
+    const instance = new WebAssembly.Instance(module, { nv: this.imports() });
+    this.exports = instance.exports as unknown as Exports;
+  }
+
+  step(context: Context, round: number, method: string, target: string, body: Uint8Array): Outcome {
+    if (this.context !== null) throw new Error("engine re-entered");
+    this.context = context;
+    try {
+      context.counters.steps++;
+      return decodeOutcome(this.call("nv_step", encodeCall(round, method, target, body)));
+    } finally {
+      this.context = null;
+      this.staged = null;
+    }
+  }
+
+  unavailable(message: string): Outcome {
+    return decodeOutcome(this.call("nv_unavailable", new TextEncoder().encode(message)));
+  }
+
+  private call(name: "nv_step" | "nv_unavailable", input: Uint8Array): Uint8Array {
+    const pointer = this.exports.nv_alloc(input.length);
+    this.memory().set(input, pointer);
+    const out = this.exports[name](pointer, input.length);
+    this.exports.nv_free(pointer, input.length);
+    const length = new DataView(this.exports.memory.buffer).getUint32(out, true);
+    const bytes = this.memory().slice(out + 4, out + 4 + length);
+    this.exports.nv_free(out, 4 + length);
+    return bytes;
+  }
+
+  private memory(): Uint8Array {
+    return new Uint8Array(this.exports.memory.buffer);
+  }
+
+  private current(): Context {
+    if (this.context === null) throw new Error("host call outside a step");
+    return this.context;
+  }
+
+  private id(namespace: number, key: number): string {
+    return namespaceName(namespace) + "/" + toHex(this.memory().subarray(key, key + HASH_BYTES));
+  }
+
+  private text(pointer: number, length: number): string {
+    return decodeText(this.memory().slice(pointer, pointer + length));
+  }
+
+  private lookup(context: Context, id: string): Uint8Array | undefined {
+    return context.pending.get(id)?.bytes ?? context.fetched.get(id) ?? context.cache.get(id);
+  }
+
+  private imports(): WebAssembly.ModuleImports {
+    return {
+      object_get: (namespace: number, key: number): bigint => {
+        const context = this.current();
+        const id = this.id(namespace, key);
+        const found = this.lookup(context, id);
+        if (found !== undefined) {
+          this.staged = found;
+          return BigInt(found.length);
+        }
+        return context.absent.has(id) ? HOST_ABSENT : HOST_UNKNOWN;
+      },
+      object_take: (out: number): void => {
+        if (this.staged === null) throw new Error("object_take without object_get");
+        this.memory().set(this.staged, out);
+        this.staged = null;
+      },
+      object_put: (namespace: number, key: number, bytes: number, length: number): number => {
+        const context = this.current();
+        const id = this.id(namespace, key);
+        const copy = this.memory().slice(bytes, bytes + length);
+        const existing = this.lookup(context, id);
+        if (existing !== undefined) return sameBytes(existing, copy) ? 0 : 1;
+        context.pending.set(id, { id, bytes: copy });
+        context.absent.delete(id);
+        return 0;
+      },
+      object_fresh: (namespace: number, key: number): number => (this.current().pending.has(this.id(namespace, key)) ? 1 : 0),
+      ref_get: (name: number, length: number, out: number): number => {
+        const refs = this.current().refs;
+        if (refs === null) return HOST_NO_REFS;
+        const found = refs.get(this.text(name, length));
+        if (found === undefined) return 0;
+        this.memory().set(found, out);
+        return 1;
+      },
+      ref_cas: (name: number, length: number, expected: number, next: number): number => {
+        const refs = this.current().refs;
+        if (refs === null) return HOST_NO_REFS;
+        const memory = this.memory();
+        const expectedHash = expected === 0 ? null : memory.slice(expected, expected + HASH_BYTES);
+        return refs.cas(this.text(name, length), expectedHash, memory.slice(next, next + HASH_BYTES)) ? 1 : 0;
+      },
+      ref_list: (prefix: number, length: number): bigint => {
+        const refs = this.current().refs;
+        if (refs === null) return BigInt(HOST_NO_REFS);
+        this.staged = encodeRefs(refs.list(this.text(prefix, length)));
+        return BigInt(this.staged.length);
+      },
+      ref_take: (out: number): void => {
+        if (this.staged === null) throw new Error("ref_take without ref_list");
+        this.memory().set(this.staged, out);
+        this.staged = null;
+      },
+    };
+  }
+}

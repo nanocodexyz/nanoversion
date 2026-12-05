@@ -1,0 +1,28 @@
+name = "nanoversion"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+
+[build]
+command = "sh build.sh"
+watch_dir = ["src", "../crates"]
+
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
+fallthrough = false
+
+[[r2_buckets]]
+binding = "OBJECTS"
+bucket_name = "nanoversion-objects"
+
+[[durable_objects.bindings]]
+name = "REPOS"
+class_name = "RepoObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RepoObject"]
+
+[vars]
+CACHE_BYTES_MAX = "33554432"
+REPO_CACHE_BYTES_MAX = "67108864"
