@@ -1,0 +1,243 @@
+use crate::address::PostgresAddress;
+use crate::wire::{Connection, Outcome, Param, PostgresError};
+use crate::{Config, check_ref_name};
+use nanoversion_core::{Hash, Namespace, ObjectStore, RefStore, StoreError};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS nv_object (namespace text NOT NULL, key bytea NOT NULL, bytes bytea NOT NULL, \
+     PRIMARY KEY (namespace, key)); CREATE TABLE IF NOT EXISTS nv_ref (name text PRIMARY KEY, hash bytea NOT NULL)";
+const SCHEMA_ATTEMPTS_MAX: u32 = 3;
+const CODE_UNIQUE_VIOLATION: &str = "23505";
+const CODE_DUPLICATE_TABLE: &str = "42P07";
+const PUT_SQL: &str = "INSERT INTO nv_object (namespace, key, bytes) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
+const GET_SQL: &str = "SELECT bytes FROM nv_object WHERE namespace = $1 AND key = $2";
+const REF_SQL: &str = "SELECT hash FROM nv_ref WHERE name = $1";
+const CREATE_SQL: &str = "INSERT INTO nv_ref (name, hash) VALUES ($1, $2) ON CONFLICT DO NOTHING";
+const UPDATE_SQL: &str = "UPDATE nv_ref SET hash = $3 WHERE name = $1 AND hash = $2";
+const LIST_SQL: &str = "SELECT name, hash FROM nv_ref WHERE starts_with(name, $1) ORDER BY name COLLATE \"C\" LIMIT $2";
+
+pub struct PostgresStore {
+    address: PostgresAddress,
+    config: Config,
+    pool: Mutex<Pool>,
+    available: Condvar,
+}
+
+struct Pool {
+    idle: Vec<Connection>,
+    open: u32,
+}
+
+struct Lease<'a> {
+    store: &'a PostgresStore,
+    connection: Option<Connection>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let connection = self.connection.take().expect("lease holds a connection until drop");
+        let mut pool = self.store.pool.lock().expect("postgres pool lock");
+        if connection.broken {
+            pool.open -= 1;
+        } else {
+            pool.idle.push(connection);
+        }
+        self.store.available.notify_one();
+    }
+}
+
+impl Lease<'_> {
+    fn query(&mut self, sql: &str, params: &[Param], rows_max: u64) -> Result<Outcome, StoreError> {
+        let connection = self.connection.as_mut().expect("lease holds a connection until drop");
+        connection.query(sql, params, rows_max).map_err(store_error)
+    }
+}
+
+impl PostgresStore {
+    pub fn open(address: PostgresAddress, config: Config) -> Result<PostgresStore, PostgresError> {
+        assert!(config.pool_connections_max > 0, "pool_connections_max must be positive");
+        let mut connection = Connection::connect(&address, &config)?;
+        for attempt in 1..=SCHEMA_ATTEMPTS_MAX {
+            match connection.simple(SCHEMA) {
+                Ok(()) => break,
+                Err(PostgresError::Server { code, .. })
+                    if attempt < SCHEMA_ATTEMPTS_MAX && (code == CODE_UNIQUE_VIOLATION || code == CODE_DUPLICATE_TABLE) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(PostgresStore {
+            address,
+            config,
+            pool: Mutex::new(Pool {
+                idle: vec![connection],
+                open: 1,
+            }),
+            available: Condvar::new(),
+        })
+    }
+
+    fn acquire(&self) -> Result<Lease<'_>, StoreError> {
+        let deadline = Instant::now() + Duration::from_millis(self.config.pool_wait_ms);
+        let mut pool = self.pool.lock().expect("postgres pool lock");
+        loop {
+            if let Some(connection) = pool.idle.pop() {
+                return Ok(Lease {
+                    store: self,
+                    connection: Some(connection),
+                });
+            }
+            if pool.open < self.config.pool_connections_max {
+                pool.open += 1;
+                drop(pool);
+                return match Connection::connect(&self.address, &self.config) {
+                    Ok(connection) => Ok(Lease {
+                        store: self,
+                        connection: Some(connection),
+                    }),
+                    Err(error) => {
+                        self.pool.lock().expect("postgres pool lock").open -= 1;
+                        self.available.notify_one();
+                        Err(store_error(error))
+                    }
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(StoreError::Timeout {
+                    what: format!(
+                        "postgres pool of pool_connections_max {} busy past pool_wait_ms {}",
+                        self.config.pool_connections_max, self.config.pool_wait_ms
+                    ),
+                });
+            }
+            pool = self.available.wait_timeout(pool, deadline - now).expect("postgres pool lock").0;
+        }
+    }
+
+    fn read_object(&self, lease: &mut Lease, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        let prefix = namespace.prefix();
+        let outcome = lease.query(GET_SQL, &[Param::Text(&prefix), Param::Bytes(&key.0)], 1)?;
+        let Some(row) = outcome.rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let bytes = column(row, 0)?;
+        if bytes.len() as u64 > self.config.object_bytes_max {
+            return Err(StoreError::Protocol {
+                what: format!(
+                    "object of {} bytes over object_bytes_max {}",
+                    bytes.len(),
+                    self.config.object_bytes_max
+                ),
+            });
+        }
+        Ok(Some(bytes))
+    }
+}
+
+impl ObjectStore for PostgresStore {
+    fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+        let mut lease = self.acquire()?;
+        let prefix = namespace.prefix();
+        let outcome = lease.query(PUT_SQL, &[Param::Text(&prefix), Param::Bytes(&key.0), Param::Bytes(bytes)], 0)?;
+        if outcome.affected == 1 {
+            return Ok(());
+        }
+        match self.read_object(&mut lease, namespace, key)? {
+            Some(existing) if existing == bytes => Ok(()),
+            _ => Err(StoreError::Corrupt { namespace, key: *key }),
+        }
+    }
+    fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut lease = self.acquire()?;
+        self.read_object(&mut lease, namespace, key)
+    }
+}
+
+impl RefStore for PostgresStore {
+    fn get_ref(&self, name: &str) -> Result<Option<Hash>, StoreError> {
+        check_ref_name(name, &self.config)?;
+        let mut lease = self.acquire()?;
+        let outcome = lease.query(REF_SQL, &[Param::Text(name)], 1)?;
+        match outcome.rows.into_iter().next() {
+            None => Ok(None),
+            Some(row) => Ok(Some(hash_column(row, 0)?)),
+        }
+    }
+    fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
+        check_ref_name(name, &self.config)?;
+        let mut lease = self.acquire()?;
+        let outcome = match expected {
+            None => lease.query(CREATE_SQL, &[Param::Text(name), Param::Bytes(&new.0)], 0)?,
+            Some(expected) => lease.query(UPDATE_SQL, &[Param::Text(name), Param::Bytes(&expected.0), Param::Bytes(&new.0)], 0)?,
+        };
+        assert!(outcome.affected <= 1, "a ref name is a primary key");
+        Ok(outcome.affected == 1)
+    }
+    fn list_refs(&self, prefix: &str) -> Result<Vec<(String, Hash)>, StoreError> {
+        let mut lease = self.acquire()?;
+        let limit = i64::try_from(self.config.refs_listed_max + 1).expect("refs_listed_max fits i64");
+        let outcome = lease.query(
+            LIST_SQL,
+            &[Param::Text(prefix), Param::Int8(limit)],
+            self.config.refs_listed_max + 1,
+        )?;
+        if outcome.rows.len() as u64 > self.config.refs_listed_max {
+            return Err(StoreError::Protocol {
+                what: format!("refs under {prefix:?} over refs_listed_max {}", self.config.refs_listed_max),
+            });
+        }
+        let mut refs = Vec::with_capacity(outcome.rows.len());
+        for row in outcome.rows {
+            let name = String::from_utf8(column(row.clone(), 0)?).map_err(|_| protocol("ref name is not utf-8"))?;
+            refs.push((name, hash_column(row, 1)?));
+        }
+        assert!(refs.is_sorted_by(|left, right| left.0 < right.0), "refs listed in byte order");
+        Ok(refs)
+    }
+}
+
+fn column(row: Vec<Option<Vec<u8>>>, index: usize) -> Result<Vec<u8>, StoreError> {
+    row.into_iter().nth(index).flatten().ok_or_else(|| protocol("missing column"))
+}
+
+fn hash_column(row: Vec<Option<Vec<u8>>>, index: usize) -> Result<Hash, StoreError> {
+    let bytes = column(row, index)?;
+    let hash: [u8; 32] = bytes.try_into().map_err(|_| protocol("ref hash is not 32 bytes"))?;
+    Ok(Hash(hash))
+}
+
+fn protocol(what: &str) -> StoreError {
+    StoreError::Protocol { what: what.to_string() }
+}
+
+fn store_error(error: PostgresError) -> StoreError {
+    match error {
+        PostgresError::Io {
+            kind: std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock,
+            what,
+        } => StoreError::Timeout {
+            what: format!("postgres {what}"),
+        },
+        PostgresError::Io { what, .. } => StoreError::Unavailable {
+            what: format!("postgres {what}"),
+        },
+        PostgresError::Server { code, message, .. } if code.starts_with("08") || code.starts_with("57P") || code == "53300" => {
+            StoreError::Unavailable {
+                what: format!("postgres {code}: {message}"),
+            }
+        }
+        PostgresError::Server { severity, code, message } => StoreError::Protocol {
+            what: format!("postgres {severity} {code}: {message}"),
+        },
+        PostgresError::Protocol { what } => StoreError::Protocol {
+            what: format!("postgres {what}"),
+        },
+        PostgresError::Unsupported { what } => StoreError::Protocol {
+            what: format!("postgres unsupported: {what}"),
+        },
+        PostgresError::Authentication { what } => StoreError::Protocol {
+            what: format!("postgres authentication: {what}"),
+        },
+    }
+}

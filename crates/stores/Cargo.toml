@@ -1,0 +1,10 @@
+[package]
+name = "nanoversion-stores"
+description = "Directory, S3 and Postgres backends for the nanoversion object and ref store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nanoversion-core = { path = "../core" }

@@ -1,0 +1,419 @@
+use crate::Config;
+use crate::address::{Endpoint, PostgresAddress};
+use crate::crypto;
+use crate::scram::{MECHANISM, ScramClient, ScramError};
+use std::io::{BufReader, ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+pub const PROTOCOL_VERSION: i32 = 196_608;
+pub const OID_TEXT: i32 = 25;
+pub const OID_BYTEA: i32 = 17;
+pub const OID_INT8: i32 = 20;
+pub const FORMAT_BINARY: i16 = 1;
+const SCRAM_NONCE_BYTES: usize = 18;
+const HEADER_BYTES: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostgresError {
+    Io { kind: ErrorKind, what: String },
+    Server { severity: String, code: String, message: String },
+    Protocol { what: String },
+    Unsupported { what: String },
+    Authentication { what: String },
+}
+
+pub enum Param<'a> {
+    Text(&'a str),
+    Bytes(&'a [u8]),
+    Int8(i64),
+}
+
+pub type Row = Vec<Option<Vec<u8>>>;
+
+pub struct Outcome {
+    pub rows: Vec<Row>,
+    pub affected: u64,
+}
+
+enum Stream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Tcp(stream) => stream.read(buffer),
+            Stream::Unix(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Tcp(stream) => stream.write(buffer),
+            Stream::Unix(stream) => stream.write(buffer),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Stream::Tcp(stream) => stream.flush(),
+            Stream::Unix(stream) => stream.flush(),
+        }
+    }
+}
+
+pub struct Connection {
+    stream: BufReader<Stream>,
+    message_bytes_max: u64,
+    pub broken: bool,
+}
+
+fn io(what: &str, error: std::io::Error) -> PostgresError {
+    PostgresError::Io {
+        kind: error.kind(),
+        what: format!("{what}: {error}"),
+    }
+}
+
+fn protocol(what: impl Into<String>) -> PostgresError {
+    PostgresError::Protocol { what: what.into() }
+}
+
+fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_BYTES + body.len());
+    out.push(tag);
+    out.extend_from_slice(&length_prefix(body.len()));
+    out.extend_from_slice(body);
+    out
+}
+
+fn length_prefix(body_bytes: usize) -> [u8; 4] {
+    i32::try_from(body_bytes + 4).expect("postgres message fits i32").to_be_bytes()
+}
+
+fn connect_stream(endpoint: &Endpoint, timeout: Duration) -> Result<Stream, PostgresError> {
+    match endpoint {
+        Endpoint::Tcp { host, port } => {
+            let stream = TcpStream::connect((host.as_str(), *port)).map_err(|error| io("connect", error))?;
+            stream.set_nodelay(true).map_err(|error| io("nodelay", error))?;
+            stream.set_read_timeout(Some(timeout)).map_err(|error| io("timeout", error))?;
+            stream.set_write_timeout(Some(timeout)).map_err(|error| io("timeout", error))?;
+            Ok(Stream::Tcp(stream))
+        }
+        Endpoint::Unix { socket } => {
+            let stream = UnixStream::connect(socket).map_err(|error| io("connect", error))?;
+            stream.set_read_timeout(Some(timeout)).map_err(|error| io("timeout", error))?;
+            stream.set_write_timeout(Some(timeout)).map_err(|error| io("timeout", error))?;
+            Ok(Stream::Unix(stream))
+        }
+    }
+}
+
+impl Connection {
+    pub fn connect(address: &PostgresAddress, config: &Config) -> Result<Connection, PostgresError> {
+        assert!(config.io_timeout_ms > 0, "io_timeout_ms must be positive");
+        let stream = connect_stream(&address.endpoint, Duration::from_millis(config.io_timeout_ms))?;
+        let mut connection = Connection {
+            stream: BufReader::new(stream),
+            message_bytes_max: config.message_bytes_max,
+            broken: false,
+        };
+        let mut body = PROTOCOL_VERSION.to_be_bytes().to_vec();
+        for (key, value) in [
+            ("user", address.user.as_str()),
+            ("database", &address.database),
+            ("client_encoding", "UTF8"),
+        ] {
+            body.extend_from_slice(key.as_bytes());
+            body.push(0);
+            body.extend_from_slice(value.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        let mut startup = length_prefix(body.len()).to_vec();
+        startup.extend_from_slice(&body);
+        connection.send(&startup)?;
+        connection.authenticate(address.password.as_deref(), config.scram_iterations_max)?;
+        connection.wait_ready()?;
+        Ok(connection)
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> Result<(), PostgresError> {
+        let result = self.stream.get_mut().write_all(bytes);
+        result.map_err(|error| {
+            self.broken = true;
+            io("write", error)
+        })
+    }
+
+    fn receive(&mut self) -> Result<(u8, Vec<u8>), PostgresError> {
+        let result = self.receive_unchecked();
+        if result.is_err() {
+            self.broken = true;
+        }
+        result
+    }
+
+    fn receive_unchecked(&mut self) -> Result<(u8, Vec<u8>), PostgresError> {
+        let mut header = [0u8; HEADER_BYTES];
+        self.stream.read_exact(&mut header).map_err(|error| io("read", error))?;
+        let length = i32::from_be_bytes(header[1..].try_into().expect("four bytes"));
+        if length < 4 {
+            return Err(protocol(format!("message length {length} under 4")));
+        }
+        let body_bytes = length as u64 - 4;
+        if body_bytes > self.message_bytes_max {
+            return Err(protocol(format!(
+                "message of {body_bytes} bytes over message_bytes_max {}",
+                self.message_bytes_max
+            )));
+        }
+        let mut body = vec![0u8; body_bytes as usize];
+        self.stream.read_exact(&mut body).map_err(|error| io("read", error))?;
+        Ok((header[0], body))
+    }
+
+    fn authenticate(&mut self, password: Option<&str>, iterations_max: u32) -> Result<(), PostgresError> {
+        loop {
+            let (tag, body) = self.receive()?;
+            match tag {
+                b'R' => {}
+                b'E' => return Err(server_error(&body)),
+                b'N' => continue,
+                _ => return Err(protocol(format!("unexpected message {:?} during authentication", tag as char))),
+            }
+            let code = read_i32(&body, 0)?;
+            match code {
+                0 => return Ok(()),
+                3 => {
+                    let password = password.ok_or_else(|| authentication("server asked for a password and none was given"))?;
+                    let mut body = password.as_bytes().to_vec();
+                    body.push(0);
+                    self.send(&message(b'p', &body))?;
+                }
+                5 => {
+                    return Err(PostgresError::Unsupported {
+                        what: "md5 authentication".to_string(),
+                    });
+                }
+                10 => {
+                    let password = password.ok_or_else(|| authentication("server asked for a password and none was given"))?;
+                    self.scram(&body[4..], password, iterations_max)?;
+                }
+                _ => {
+                    return Err(PostgresError::Unsupported {
+                        what: format!("authentication method {code}"),
+                    });
+                }
+            }
+        }
+    }
+
+    fn scram(&mut self, mechanisms: &[u8], password: &str, iterations_max: u32) -> Result<(), PostgresError> {
+        let offered = mechanisms.split(|byte| *byte == 0).any(|name| name == MECHANISM.as_bytes());
+        if !offered {
+            return Err(PostgresError::Unsupported {
+                what: "sasl without SCRAM-SHA-256".to_string(),
+            });
+        }
+        let mut nonce = [0u8; SCRAM_NONCE_BYTES];
+        crypto::random_bytes(&mut nonce).map_err(|error| io("read /dev/urandom", error))?;
+        let client = ScramClient::new(&nonce);
+        let first = client.client_first();
+        let mut body = MECHANISM.as_bytes().to_vec();
+        body.push(0);
+        body.extend_from_slice(&i32::try_from(first.len()).expect("scram message fits i32").to_be_bytes());
+        body.extend_from_slice(first.as_bytes());
+        self.send(&message(b'p', &body))?;
+        let server_first = self.sasl_step(11)?;
+        let last = client
+            .client_final(password.as_bytes(), &server_first, iterations_max)
+            .map_err(scram_error)?;
+        self.send(&message(b'p', last.message.as_bytes()))?;
+        let server_final = self.sasl_step(12)?;
+        last.verify(&server_final).map_err(scram_error)
+    }
+
+    fn sasl_step(&mut self, code_expected: i32) -> Result<String, PostgresError> {
+        let (tag, body) = self.receive()?;
+        if tag == b'E' {
+            return Err(server_error(&body));
+        }
+        if tag != b'R' || read_i32(&body, 0)? != code_expected {
+            return Err(protocol(format!("expected sasl step {code_expected}")));
+        }
+        String::from_utf8(body[4..].to_vec()).map_err(|_| protocol("sasl message is not utf-8"))
+    }
+
+    fn wait_ready(&mut self) -> Result<(), PostgresError> {
+        let mut failure = None;
+        loop {
+            let (tag, body) = self.receive()?;
+            match tag {
+                b'Z' => return failure.map_or(Ok(()), Err),
+                b'E' => failure = failure.or(Some(server_error(&body))),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn simple(&mut self, sql: &str) -> Result<(), PostgresError> {
+        let mut body = sql.as_bytes().to_vec();
+        body.push(0);
+        self.send(&message(b'Q', &body))?;
+        self.wait_ready()
+    }
+
+    pub fn query(&mut self, sql: &str, params: &[Param], rows_max: u64) -> Result<Outcome, PostgresError> {
+        let result = self.query_unchecked(sql, params, rows_max);
+        if matches!(&result, Err(error) if !matches!(error, PostgresError::Server { .. })) {
+            self.broken = true;
+        }
+        result
+    }
+
+    fn query_unchecked(&mut self, sql: &str, params: &[Param], rows_max: u64) -> Result<Outcome, PostgresError> {
+        let mut request = parse_message(sql, params);
+        request.extend_from_slice(&bind_message(params));
+        request.extend_from_slice(&message(b'E', &[0, 0, 0, 0, 0]));
+        request.extend_from_slice(&message(b'S', &[]));
+        self.send(&request)?;
+        let mut outcome = Outcome {
+            rows: Vec::new(),
+            affected: 0,
+        };
+        let mut failure = None;
+        loop {
+            let (tag, body) = self.receive()?;
+            match tag {
+                b'D' if failure.is_none() => {
+                    if outcome.rows.len() as u64 >= rows_max {
+                        failure = Some(protocol(format!("rows over rows_max {rows_max}")));
+                        continue;
+                    }
+                    outcome.rows.push(parse_row(&body)?);
+                }
+                b'C' => outcome.affected = parse_affected(&body)?,
+                b'E' => failure = failure.or(Some(server_error(&body))),
+                b'Z' => return failure.map_or(Ok(outcome), Err),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn parse_message(sql: &str, params: &[Param]) -> Vec<u8> {
+    let mut body = vec![0u8];
+    body.extend_from_slice(sql.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&i16::try_from(params.len()).expect("params fit i16").to_be_bytes());
+    for param in params {
+        let oid = match param {
+            Param::Text(_) => OID_TEXT,
+            Param::Bytes(_) => OID_BYTEA,
+            Param::Int8(_) => OID_INT8,
+        };
+        body.extend_from_slice(&oid.to_be_bytes());
+    }
+    message(b'P', &body)
+}
+
+fn bind_message(params: &[Param]) -> Vec<u8> {
+    let mut body = vec![0u8, 0u8];
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&FORMAT_BINARY.to_be_bytes());
+    body.extend_from_slice(&i16::try_from(params.len()).expect("params fit i16").to_be_bytes());
+    for param in params {
+        let int8;
+        let bytes = match param {
+            Param::Text(text) => text.as_bytes(),
+            Param::Bytes(bytes) => bytes,
+            Param::Int8(value) => {
+                int8 = value.to_be_bytes();
+                &int8[..]
+            }
+        };
+        body.extend_from_slice(&i32::try_from(bytes.len()).expect("param fits i32").to_be_bytes());
+        body.extend_from_slice(bytes);
+    }
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&FORMAT_BINARY.to_be_bytes());
+    message(b'B', &body)
+}
+
+fn read_i32(body: &[u8], offset: usize) -> Result<i32, PostgresError> {
+    let bytes = body.get(offset..offset + 4).ok_or_else(|| protocol("truncated int32"))?;
+    Ok(i32::from_be_bytes(bytes.try_into().expect("four bytes")))
+}
+
+fn parse_row(body: &[u8]) -> Result<Row, PostgresError> {
+    let count = body.get(..2).ok_or_else(|| protocol("truncated data row"))?;
+    let count = i16::from_be_bytes(count.try_into().expect("two bytes"));
+    let mut offset = 2;
+    let mut row = Vec::with_capacity(count.max(0) as usize);
+    for _ in 0..count {
+        let length = read_i32(body, offset)?;
+        offset += 4;
+        if length < 0 {
+            row.push(None);
+            continue;
+        }
+        let value = body
+            .get(offset..offset + length as usize)
+            .ok_or_else(|| protocol("truncated column"))?;
+        row.push(Some(value.to_vec()));
+        offset += length as usize;
+    }
+    Ok(row)
+}
+
+fn parse_affected(body: &[u8]) -> Result<u64, PostgresError> {
+    let tag = std::str::from_utf8(body).map_err(|_| protocol("command tag is not utf-8"))?;
+    let tag = tag.trim_end_matches('\0');
+    match tag.rsplit(' ').next().map(str::parse::<u64>) {
+        Some(Ok(rows)) => Ok(rows),
+        _ => Ok(0),
+    }
+}
+
+fn server_error(body: &[u8]) -> PostgresError {
+    let mut severity = String::new();
+    let mut code = String::new();
+    let mut text = String::new();
+    for field in body.split(|byte| *byte == 0).filter(|field| !field.is_empty()) {
+        let value = String::from_utf8_lossy(&field[1..]).into_owned();
+        match field[0] {
+            b'S' => severity = value,
+            b'C' => code = value,
+            b'M' => text = value,
+            _ => {}
+        }
+    }
+    PostgresError::Server {
+        severity,
+        code,
+        message: text,
+    }
+}
+
+fn authentication(what: &str) -> PostgresError {
+    PostgresError::Authentication { what: what.to_string() }
+}
+
+fn scram_error(error: ScramError) -> PostgresError {
+    match error {
+        ScramError::Iterations {
+            iterations,
+            iterations_max,
+        } => PostgresError::Protocol {
+            what: format!("scram iterations {iterations} over scram_iterations_max {iterations_max}"),
+        },
+        other => PostgresError::Authentication {
+            what: format!("scram: {other:?}"),
+        },
+    }
+}

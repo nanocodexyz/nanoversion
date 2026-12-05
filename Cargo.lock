@@ -9,3 +9,10 @@ version = "0.1.0"
 [[package]]
 name = "nanoversion-http"
 version = "0.1.0"
+
+[[package]]
+name = "nanoversion-stores"
+version = "0.1.0"
+dependencies = [
+ "nanoversion-core",
+]
