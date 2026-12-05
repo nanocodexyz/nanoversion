@@ -1,0 +1,108 @@
+@font-face {
+  font-display: swap;
+  font-family: "CommitMono";
+  font-style: normal;
+  font-weight: 200 700;
+  src: url("./fonts/CommitMono-VF.woff2") format("woff2");
+}
+
+:root {
+  color-scheme: light dark;
+
+  /* Surface & ink (nanocode family: warm paper / near black) */
+  --nv-bg: light-dark(#f1efe8, #0c0c0d);
+  --nv-surface: light-dark(#e7e4db, #151517);
+  --nv-surface-raised: light-dark(#eceae2, #1b1b1e);
+  --nv-text: light-dark(#141414, #e8e6e1);
+  --nv-middle: light-dark(#6f6c64, #8b8882);
+  --nv-rule: light-dark(#cdc9bd, #2b2a2e);
+  --nv-rule-strong: light-dark(#a8a395, #434248);
+
+  /* Brand & semantic VCS palette */
+  --nv-accent: light-dark(#0b7a4b, #2ee59d);
+  --nv-on-accent: light-dark(#ffffff, #0c0c0d);
+  --nv-accent-soft: color-mix(in srgb, var(--nv-accent) 14%, transparent);
+
+  --nv-ref: light-dark(#d44d0a, #ff6b2b);
+  --nv-on-ref: #ffffff;
+  --nv-ref-soft: color-mix(in srgb, var(--nv-ref) 14%, transparent);
+
+  --nv-tier: light-dark(#0a7c8c, #3fd7e8);
+  --nv-on-tier: light-dark(#ffffff, #0c0c0d);
+  --nv-tier-soft: color-mix(in srgb, var(--nv-tier) 14%, transparent);
+
+  --nv-danger: light-dark(#bf2626, #f25f5c);
+  --nv-danger-soft: color-mix(in srgb, var(--nv-danger) 14%, transparent);
+
+  --nv-warn: light-dark(#9a5f00, #f0b429);
+  --nv-warn-soft: color-mix(in srgb, var(--nv-warn) 14%, transparent);
+
+  --nv-backdrop: color-mix(in srgb, var(--nv-bg) 86%, transparent);
+  --nv-wash: color-mix(in srgb, var(--nv-bg) 60%, transparent);
+
+  /* Typography */
+  --nv-font-mono: "CommitMono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --nv-font-features: "ss01", "ss03", "ss04", "ss05";
+
+  --nv-text-xs: 0.75rem;
+  --nv-leading-xs: 1rem;
+  --nv-text-ui: 0.8125rem;
+  --nv-leading-ui: 1.0625rem;
+  --nv-text-body: 0.8125rem;
+  --nv-leading-body: 1.25rem;
+  --nv-text-sub: 0.9375rem;
+  --nv-leading-sub: 1.375rem;
+  --nv-text-title: 1.5rem;
+  --nv-leading-title: 2rem;
+  --nv-text-hero: 2rem;
+  --nv-leading-hero: 2.5rem;
+
+  /* Opacity */
+  --nv-opacity-dim: 0.72;
+  --nv-opacity-faint: 0.52;
+  --nv-opacity-muted: 0.35;
+
+  /* Spacing & measure (ch horizontal grid, rem vertical scale) */
+  --nv-space-0: 0;
+  --nv-space-2xs: 0.125rem;
+  --nv-space-xs: 0.25rem;
+  --nv-space-sm: 0.5rem;
+  --nv-space-md: 1rem;
+  --nv-space-lg: 2rem;
+  --nv-space-xl: 3rem;
+  --nv-space-2xl: 4rem;
+
+  --nv-cell: 1ch;
+  --nv-indent: 2ch;
+  --nv-gutter: 4ch;
+  --nv-sidebar: 24ch;
+  --nv-card: 28ch;
+  --nv-prose: 62ch;
+  --nv-column: 82ch;
+  --nv-page: 112ch;
+  --nv-nav: 3.25rem;
+
+  /* Radii */
+  --nv-radius-none: 0px;
+  --nv-radius-xs: 2px;
+  --nv-radius-pill: 999px;
+
+  /* Motion */
+  --nv-dur-flicker: 50ms;
+  --nv-dur-fast: 120ms;
+  --nv-dur-base: 180ms;
+  --nv-ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@keyframes nv-flicker {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}

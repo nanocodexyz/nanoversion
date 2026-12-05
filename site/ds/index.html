@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Design System — nanoversion</title>
+  <meta name="description" content="Plain HTML/CSS tokens and components derived from the nanocode design system (nds), with nanoversion's own emerald accent, inline SVG mark, and version-control visual language. Zero frameworks, zero runtime npm dependencies, zero external CDNs.">
+  <script>try{var t=localStorage.getItem("nv-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
+  <link rel="stylesheet" href="/ds/tokens.css">
+  <link rel="stylesheet" href="/ds/components.css">
+</head>
+<body>
+  <header class="nv-header">
+    <div class="nv-header-left">
+      <a class="nv-brand" href="/"><svg class="nv-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <rect x="4" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="4" y="10" width="4" height="4" fill="currentColor"/>
+  <rect class="nv-mark-accent" x="4" y="3" width="4" height="4" fill="var(--nv-accent)"/>
+  <line x1="6" y1="7" x2="6" y2="17" stroke="currentColor" stroke-width="2"/>
+  <path class="nv-mark-accent" d="M18 19V14L8 12" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <path class="nv-mark-accent" d="M18 11V7L8 5" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="16" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="16" y="9" width="4" height="4" fill="currentColor"/>
+</svg><span>nanoversion</span></a>
+      <nav class="nv-nav" aria-label="Site">
+        <a class="nv-nav-link" href="/"><span class="nv-ordinal">01 </span>Home</a>
+        <a class="nv-nav-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a>
+        <a class="nv-nav-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a>
+        <a class="nv-nav-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a>
+        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a>
+        <a class="nv-nav-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a>
+        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a>
+        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a>
+        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a>
+        <a class="nv-nav-link" href="/ds/" aria-current="page"><span class="nv-ordinal">10 </span>DS</a>
+      </nav>
+    </div>
+    <div class="nv-header-actions">
+      <button class="nv-theme-btn" type="button" data-nv-theme aria-label="Switch color theme"><span class="nv-theme-prefix">Theme: </span><span data-nv-theme-mode>auto</span></button>
+    </div>
+  </header>
+  <div class="nv-shell"><aside class="nv-sidebar" aria-label="Documentation"><div class="nv-sidebar-group"><div class="nv-sidebar-heading">Documentation</div><ul class="nv-sidebar-list"><li><a class="nv-sidebar-link" href="/"><span class="nv-ordinal">01 </span>Home</a></li>
+          <li><a class="nv-sidebar-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a></li>
+          <li><a class="nv-sidebar-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a></li>
+          <li><a class="nv-sidebar-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a></li>
+          <li><a class="nv-sidebar-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a></li>
+          <li><a class="nv-sidebar-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a></li>
+          <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a></li>
+          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a></li>
+          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a></li>
+          <li><a class="nv-sidebar-link" href="/ds/" aria-current="page"><span class="nv-ordinal">10 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#identity-mark">Identity &amp; mark</a></li><li><a class="nv-toc-link" href="#color-tokens">Color tokens</a></li><li><a class="nv-toc-link" href="#typography-spacing-radii-motion">Typography, spacing, radii &amp; motion</a></li><li><a class="nv-toc-link" href="#vcs-visual-language">VCS visual language</a></li><li><a class="nv-toc-link" href="#code-block-cli-transcript">Code block &amp; CLI transcript</a></li><li><a class="nv-toc-link" href="#api-endpoint-card">API endpoint card</a></li><li><a class="nv-toc-link" href="#metrics-benchmark-table">Metrics &amp; benchmark table</a></li><li><a class="nv-toc-link" href="#callouts">Callouts</a></li><li><a class="nv-toc-link" href="#interactive-tabs-keyboard-hints">Interactive tabs &amp; keyboard hints</a></li><li><a class="nv-toc-link" href="#zoomable-diagram-frame">Zoomable diagram frame</a></li><li><a class="nv-toc-link" href="#cards">Cards</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">10 · System · site/ds/</div><h1 class="nv-title">Design System<span class="nv-dot">.</span></h1><p class="nv-lead">Plain HTML/CSS tokens and components derived from the nanocode design system (nds), with nanoversion's own emerald accent, inline SVG mark, and version-control visual language. Zero frameworks, zero runtime npm dependencies, zero external CDNs.</p><h2 id="identity-mark">Identity &amp; mark</h2>
+<p>nanoversion shares the <strong>nanocode</strong> family architecture—local variable <strong>Commit Mono</strong> (<code>ss01</code>, <code>ss03</code>, <code>ss04</code>, <code>ss05</code>), warm paper (<code>#f1efe8</code>) and near-black (<code>#0c0c0d</code>) canvases, hairline <code>1px</code> rules, <code>ch</code>-unit layout grid, numbered top navigation, inverted active states, and <code>50ms</code> focus flicker—while establishing its own identity through a <strong>signal emerald</strong> accent (<code>#0b7a4b</code> light / <code>#2ee59d</code> dark) and a geometric changeset-landing mark.</p>
+<div class="nv-theme-compare">
+  <div class="nv-theme-pane" data-preview="light">
+    <div class="nv-eyebrow">Light · warm paper (#f1efe8)</div>
+    <div style="display:flex;align-items:center;gap:2ch;margin-bottom:1rem;">
+      <svg style="width:40px;height:40px;display:block;" viewBox="0 0 24 24" fill="none" aria-label="nanoversion mark light">
+        <rect x="4" y="17" width="4" height="4" fill="currentColor"/>
+        <rect x="4" y="10" width="4" height="4" fill="currentColor"/>
+        <rect x="4" y="3" width="4" height="4" fill="var(--nv-accent)"/>
+        <line x1="6" y1="7" x2="6" y2="17" stroke="currentColor" stroke-width="2"/>
+        <path d="M18 19V14L8 12" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square"/>
+        <path d="M18 11V7L8 5" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square"/>
+        <rect x="16" y="17" width="4" height="4" fill="currentColor"/>
+        <rect x="16" y="9" width="4" height="4" fill="currentColor"/>
+      </svg>
+      <div>
+        <div style="font-size:1.25rem;font-variation-settings:'wght' 700;">nanoversion<span class="nv-dot">.</span></div>
+        <div style="color:var(--nv-middle);font-size:0.75rem;">Accent #0b7a4b · Ref #d44d0a · Tier #0a7c8c</div>
+      </div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:1ch;">
+      <span class="nv-cs-glyph"><span class="nv-cs-hex">9f4c8b1e</span><span class="nv-cs-delta-put">+3</span><span class="nv-cs-delta-del">-1</span></span>
+      <span class="nv-ref-badge">ref: main</span>
+      <span class="nv-tier-badge">tier: daemon</span>
+    </div>
+  </div>
+  <div class="nv-theme-pane" data-preview="dark">
+    <div class="nv-eyebrow">Dark · near black (#0c0c0d)</div>
+    <div style="display:flex;align-items:center;gap:2ch;margin-bottom:1rem;">
+      <svg style="width:40px;height:40px;display:block;" viewBox="0 0 24 24" fill="none" aria-label="nanoversion mark dark">
+        <rect x="4" y="17" width="4" height="4" fill="currentColor"/>
+        <rect x="4" y="10" width="4" height="4" fill="currentColor"/>
+        <rect x="4" y="3" width="4" height="4" fill="var(--nv-accent)"/>
+        <line x1="6" y1="7" x2="6" y2="17" stroke="currentColor" stroke-width="2"/>
+        <path d="M18 19V14L8 12" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square"/>
+        <path d="M18 11V7L8 5" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square"/>
+        <rect x="16" y="17" width="4" height="4" fill="currentColor"/>
+        <rect x="16" y="9" width="4" height="4" fill="currentColor"/>
+      </svg>
+      <div>
+        <div style="font-size:1.25rem;font-variation-settings:'wght' 700;">nanoversion<span class="nv-dot">.</span></div>
+        <div style="color:var(--nv-middle);font-size:0.75rem;">Accent #2ee59d · Ref #ff6b2b · Tier #3fd7e8</div>
+      </div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:1ch;">
+      <span class="nv-cs-glyph"><span class="nv-cs-hex">9f4c8b1e</span><span class="nv-cs-delta-put">+3</span><span class="nv-cs-delta-del">-1</span></span>
+      <span class="nv-ref-badge">ref: main</span>
+      <span class="nv-tier-badge">tier: daemon</span>
+    </div>
+  </div>
+</div>
+<h2 id="color-tokens">Color tokens</h2>
+<p>Defined in <code>site/ds/tokens.css</code> with CSS <code>light-dark()</code> and <code>color-mix()</code>. Toggle the theme button in the header to test live switching across the page.</p>
+<div class="nv-swatches">
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-bg)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-bg</div><div class="nv-swatch-val">#f1efe8 / #0c0c0d</div></div></div>
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-surface)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-surface</div><div class="nv-swatch-val">#e7e4db / #151517</div></div></div>
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-rule)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-rule</div><div class="nv-swatch-val">#cdc9bd / #2b2a2e</div></div></div>
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-middle)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-middle</div><div class="nv-swatch-val">#6f6c64 / #8b8882</div></div></div>
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-text)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-text</div><div class="nv-swatch-val">#141414 / #e8e6e1</div></div></div>
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-accent)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-accent (land/put)</div><div class="nv-swatch-val">#0b7a4b / #2ee59d</div></div></div>
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-ref)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-ref (refs/CAS)</div><div class="nv-swatch-val">#d44d0a / #ff6b2b</div></div></div>
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-tier)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-tier (tiers/derived)</div><div class="nv-swatch-val">#0a7c8c / #3fd7e8</div></div></div>
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-warn)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-warn (retry/stale)</div><div class="nv-swatch-val">#9a5f00 / #f0b429</div></div></div>
+  <div class="nv-swatch"><div class="nv-swatch-chip" style="background:var(--nv-danger)"></div><div class="nv-swatch-meta"><div class="nv-swatch-name">--nv-danger (conflict/del)</div><div class="nv-swatch-val">#bf2626 / #f25f5c</div></div></div>
+</div>
+<h2 id="typography-spacing-radii-motion">Typography, spacing, radii &amp; motion</h2>
+<p>All copy and code use bundled <strong>Commit Mono</strong> (<code>site/ds/fonts/CommitMono-VF.woff2</code>, OFL 1.1) with stylistic sets <code>ss01</code>, <code>ss03</code>, <code>ss04</code>, and <code>ss05</code>.</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Token</th><th>Value</th><th>Role</th></tr></thead><tbody><tr><td><code>--nv-text-hero</code> / <code>--nv-leading-hero</code></td><td><code>2rem</code> / <code>2.5rem</code></td><td>Home display title</td></tr>
+<tr><td><code>--nv-text-title</code> / <code>--nv-leading-title</code></td><td><code>1.5rem</code> / <code>2rem</code></td><td>Page H1 title (exact <code>nds</code> title)</td></tr>
+<tr><td><code>--nv-text-sub</code> / <code>--nv-leading-sub</code></td><td><code>0.9375rem</code> / <code>1.375rem</code></td><td>Page lead paragraph</td></tr>
+<tr><td><code>--nv-text-body</code> / <code>--nv-leading-body</code></td><td><code>0.8125rem</code> / <code>1.25rem</code></td><td>Long-form documentation prose</td></tr>
+<tr><td><code>--nv-text-ui</code> / <code>--nv-leading-ui</code></td><td><code>0.8125rem</code> / <code>1.0625rem</code></td><td>Nav, tables, code, CLI transcripts (exact <code>nds</code> 13px/17px)</td></tr>
+<tr><td><code>--nv-text-xs</code> / <code>--nv-leading-xs</code></td><td><code>0.75rem</code> / <code>1rem</code></td><td>Labels, eyebrows, badges, captions</td></tr>
+<tr><td><code>--nv-radius-none</code> / <code>-xs</code> / <code>-pill</code></td><td><code>0px</code> / <code>2px</code> / <code>999px</code></td><td>Hairline sharp surfaces by default; <code>2px</code> on <code>kbd</code></td></tr>
+<tr><td><code>--nv-dur-flicker</code> / <code>-fast</code> / <code>-base</code></td><td><code>50ms</code> / <code>120ms</code> / <code>180ms</code></td><td>Focus flicker &amp; transitions; disabled under <code>prefers-reduced-motion</code></td></tr></tbody></table></div>
+<div class="nv-space-bars">
+  <div class="nv-space-row"><span>--nv-space-xs</span><span>0.25rem</span><div class="nv-space-bar" style="width:0.25rem"></div></div>
+  <div class="nv-space-row"><span>--nv-space-sm</span><span>0.5rem</span><div class="nv-space-bar" style="width:0.5rem"></div></div>
+  <div class="nv-space-row"><span>--nv-space-md</span><span>1rem</span><div class="nv-space-bar" style="width:1rem"></div></div>
+  <div class="nv-space-row"><span>--nv-space-lg</span><span>2rem</span><div class="nv-space-bar" style="width:2rem"></div></div>
+  <div class="nv-space-row"><span>--nv-space-xl</span><span>3rem</span><div class="nv-space-bar" style="width:3rem"></div></div>
+  <div class="nv-space-row"><span>--nv-cell / indent</span><span>1ch / 2ch</span><div class="nv-space-bar" style="width:2ch"></div></div>
+  <div class="nv-space-row"><span>--nv-gutter</span><span>4ch</span><div class="nv-space-bar" style="width:4ch"></div></div>
+  <div class="nv-space-row"><span>--nv-sidebar</span><span>24ch</span><div class="nv-space-bar" style="width:24ch"></div></div>
+</div>
+<h2 id="vcs-visual-language">VCS visual language</h2>
+<p>Dedicated primitives for changesets, Merkle trees, refs, tiers, and server-side land timelines.</p>
+<div class="nv-changeset-card">
+  <div class="nv-changeset-top">
+    <span class="nv-cs-glyph">
+      <span class="nv-cs-hex">c8b1024a9f01</span>
+      <span class="nv-cs-gen">gen 10,043</span>
+      <span class="nv-cs-delta-put">+1 Put</span>
+      <span class="nv-cs-delta-del">-0 Del</span>
+    </span>
+    <span class="nv-ref-badge">ref: main</span>
+    <span class="nv-tier-badge">rebased: true</span>
+  </div>
+  <div class="nv-changeset-rows">
+    <span class="nv-changeset-k">parent</span><span>9f4c8b1e2a10</span>
+    <span class="nv-changeset-k">author</span><span>swarm-07</span>
+    <span class="nv-changeset-k">change</span><span>+ Put(crates/core/src/land.rs, File, 44aa..81, 3104 B)</span>
+  </div>
+</div>
+
+<div class="nv-tree">
+  <div class="nv-tree-title">Merkle tree component (.nv-tree)</div>
+  <div class="nv-tree-row" data-state="rewritten"><span class="nv-tree-branch"></span><span class="nv-tree-dir">/</span><span class="nv-tree-hash">tree 88a1..f0 (rewritten)</span></div>
+  <div class="nv-tree-row" data-state="rewritten"><span class="nv-tree-branch">├── </span><span class="nv-tree-dir">crates/core/</span><span class="nv-tree-hash">tree c019..8e (rewritten)</span></div>
+  <div class="nv-tree-row" data-state="shared"><span class="nv-tree-branch">└── </span><span class="nv-tree-dir">crates/stores/</span><span class="nv-tree-hash">tree 55ab..19 (shared)</span></div>
+</div>
+
+<div class="nv-timeline">
+  <div class="nv-timeline-head">
+    <strong>Land / Rebase timeline (.nv-timeline)</strong>
+    <span class="nv-cs-gen">states: landed · rebase · cas · retry · conflict</span>
+  </div>
+  <div class="nv-timeline-steps">
+    <div class="nv-timeline-step" data-status="rebase"><span class="nv-timeline-time">0.12 ms</span><span class="nv-timeline-actor">rebase</span><span>3-way merge over 10,000 upstream changesets</span></div>
+    <div class="nv-timeline-step" data-status="retry"><span class="nv-timeline-time">0.18 ms</span><span class="nv-timeline-actor">cas lost</span><span>main moved concurrently -> attempt 2 of 16</span></div>
+    <div class="nv-timeline-step" data-status="cas"><span class="nv-timeline-time">0.29 ms</span><span class="nv-timeline-actor">cas won</span><span>atomic ref swap on main</span></div>
+    <div class="nv-timeline-step" data-status="landed"><span class="nv-timeline-time">0.30 ms</span><span class="nv-timeline-actor">landed</span><span>returned LandOutcome::Landed (rebased true, attempts 2)</span></div>
+    <div class="nv-timeline-step" data-status="conflict"><span class="nv-timeline-time">alt</span><span class="nv-timeline-actor">conflict</span><span>HTTP 409 tag 6 naming overlapping paths</span></div>
+  </div>
+</div>
+<h2 id="code-block-cli-transcript">Code block &amp; CLI transcript</h2>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">crates/core/src/store.rs</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>pub trait RefStore: Send + Sync {
+    fn get_ref(&amp;self, name: &amp;str) -&gt; Result&lt;Option&lt;Hash&gt;, StoreError&gt;;
+    fn compare_and_swap(&amp;self, name: &amp;str, expected: Option&lt;Hash&gt;, new: Hash) -&gt; Result&lt;bool, StoreError&gt;;
+    fn list_refs(&amp;self, prefix: &amp;str) -&gt; Result&lt;Vec&lt;(String, Hash)&gt;, StoreError&gt;;
+}</code></pre>
+</div>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">CLI transcript (.nv-cli) — copy extracts only $ commands</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line nv-cli-comment"># Sparse clone through local daemon and land a change</span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv clone http://127.0.0.1:7400 ./work --objects http://127.0.0.1:7402 --sparse crates/core</span></span>
+<span class="nv-cli-line nv-cli-out">cloned main at 9f4c8b1e...: 16 files, fetched 19 objects (42110 bytes)</span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">cd work &amp;&amp; nv commit -m &quot;chore: update&quot; &amp;&amp; nv land</span></span>
+<span class="nv-cli-line nv-cli-ok">landed c8b1024a... on main (rebased false, attempts 1)</span>
+<span class="nv-cli-line nv-cli-err">nv: conflict in 1 paths: shared.txt</span></div>
+</div>
+<h2 id="api-endpoint-card">API endpoint card</h2>
+<section class="nv-endpoint">
+  <div class="nv-endpoint-head">
+    <span class="nv-method nv-method-post">POST</span>
+    <code class="nv-endpoint-path">/v1/land/{ref}/{changeset}</code>
+    <span class="nv-endpoint-tier">serve only</span>
+  </div>
+  <div class="nv-endpoint-body">
+    <p class="nv-endpoint-desc">Rebase {changeset} onto the current head of {ref} when needed and advance {ref} with a single compare-and-swap.</p>
+    <dl class="nv-endpoint-grid">
+      <dt class="nv-endpoint-k">Request</dt>
+      <dd class="nv-endpoint-v">Empty body</dd>
+      <dt class="nv-endpoint-k">Response</dt>
+      <dd class="nv-endpoint-v">encode_land: u8(1) + changeset: Hash + previous: Option&lt;Hash&gt; + rebased: u8 + attempts: u32</dd>
+      <dt class="nv-endpoint-k">Refusals</dt>
+      <dd class="nv-endpoint-v"><div class="nv-refusal-list"><span class="nv-refusal-badge"><span class="nv-refusal-status">400</span> Invalid</span><span class="nv-refusal-badge"><span class="nv-refusal-status">404</span> Missing</span><span class="nv-refusal-badge"><span class="nv-refusal-status">409</span> Conflict</span><span class="nv-refusal-badge"><span class="nv-refusal-status">409</span> AlreadyPresent</span><span class="nv-refusal-badge"><span class="nv-refusal-status">429</span> Contended</span><span class="nv-refusal-badge"><span class="nv-refusal-status">503</span> Store</span></div></dd>
+    </dl>
+  </div>
+</section>
+<h2 id="metrics-benchmark-table">Metrics &amp; benchmark table</h2>
+<div class="nv-metrics">
+  <div class="nv-metric"><span class="nv-metric-label">Rebase (HTTP)</span><span class="nv-metric-value">137 µs</span><span class="nv-metric-note">Flat over 10,000 upstream changes</span></div>
+  <div class="nv-metric"><span class="nv-metric-label">Daemon Hit Rate</span><span class="nv-metric-value">99.97%</span><span class="nv-metric-note">Per-node warm tier across 12 rounds</span></div>
+  <div class="nv-metric"><span class="nv-metric-label">Canaries Caught</span><span class="nv-metric-value">15 / 15</span><span class="nv-metric-note">Verified on every scripts/check run</span></div>
+</div>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Operation</th><th class="nv-num">p50</th><th class="nv-num">p99</th><th class="nv-num">Store gets</th></tr></thead><tbody><tr><td>Commit + land (10k files)</td><td class="nv-num">97 µs</td><td class="nv-num">209 µs</td><td class="nv-num">49.7</td></tr>
+<tr><td>Commit + land (100k files)</td><td class="nv-num">113 µs</td><td class="nv-num">185 µs</td><td class="nv-num">49.9</td></tr>
+<tr><td>Commit + land (1M files)</td><td class="nv-num">234 µs</td><td class="nv-num">435 µs</td><td class="nv-num">49.9</td></tr></tbody></table></div>
+<h2 id="callouts">Callouts</h2>
+<aside class="nv-callout" data-tone="note" aria-label="Note">
+  <span class="nv-callout-label">Note</span>
+  <div class="nv-callout-content"><p><strong>Note tone:</strong> neutral informational context using <code>--nv-tier</code> cyan border.</p></div>
+</aside>
+<aside class="nv-callout" data-tone="tip" aria-label="Tip">
+  <span class="nv-callout-label">Tip</span>
+  <div class="nv-callout-content"><p><strong>Tip tone:</strong> recommended workflow guidance using <code>--nv-accent</code> emerald border.</p></div>
+</aside>
+<aside class="nv-callout" data-tone="important" aria-label="Important">
+  <span class="nv-callout-label">Important</span>
+  <div class="nv-callout-content"><p><strong>Important tone:</strong> architectural constraint or CAS invariant using <code>--nv-ref</code> orange border.</p></div>
+</aside>
+<aside class="nv-callout" data-tone="warning" aria-label="Warning">
+  <span class="nv-callout-label">Warning</span>
+  <div class="nv-callout-content"><p><strong>Warning tone:</strong> operational caveat (e.g. plain HTTP stores or conntrack limits) using <code>--nv-warn</code> amber border.</p></div>
+</aside>
+<aside class="nv-callout" data-tone="caution" aria-label="Caution">
+  <span class="nv-callout-label">Caution</span>
+  <div class="nv-callout-content"><p><strong>Caution tone:</strong> refusal or destructive boundary using <code>--nv-danger</code> red border.</p></div>
+</aside>
+<h2 id="interactive-tabs-keyboard-hints">Interactive tabs &amp; keyboard hints</h2>
+<p>Use &lt;kbd class=&quot;nv-kbd&quot;&gt;←&lt;/kbd&gt; and &lt;kbd class=&quot;nv-kbd&quot;&gt;→&lt;/kbd&gt; (plus &lt;kbd class=&quot;nv-kbd&quot;&gt;Home&lt;/kbd&gt; / &lt;kbd class=&quot;nv-kbd&quot;&gt;End&lt;/kbd&gt;) to switch tabs with the keyboard.</p>
+<div class="nv-tabs" data-nv-tabs>
+  <div class="nv-tablist" role="tablist" aria-label="Options"><button class="nv-tab" role="tab" type="button" id="nv-tabs-1-t0" aria-controls="nv-tabs-1-p0" aria-selected="true" tabindex="0">Serve</button><button class="nv-tab" role="tab" type="button" id="nv-tabs-1-t1" aria-controls="nv-tabs-1-p1" aria-selected="false" tabindex="-1">Cache</button><button class="nv-tab" role="tab" type="button" id="nv-tabs-1-t2" aria-controls="nv-tabs-1-p2" aria-selected="false" tabindex="-1">Daemon</button></div>
+  <div class="nv-tabpanel" role="tabpanel" id="nv-tabs-1-p0" aria-labelledby="nv-tabs-1-t0"><p>Runs authoritative mutations, queries, and lazy derivation over any <code>ObjectStore + RefStore</code>.</p></div>
+<div class="nv-tabpanel" role="tabpanel" id="nv-tabs-1-p1" aria-labelledby="nv-tabs-1-t1" hidden><p>Regional in-memory LRU tier serving <code>/v1/object</code> and <code>/v1/objects</code> with in-flight miss coalescing.</p></div>
+<div class="nv-tabpanel" role="tabpanel" id="nv-tabs-1-p2" aria-labelledby="nv-tabs-1-t2" hidden><p>Per-node on-disk LRU tier rebuilding its index on restart and achieving 99.97% warm hit rates.</p></div>
+</div>
+<h2 id="zoomable-diagram-frame">Zoomable diagram frame</h2>
+<p>Click the diagram below to open the full-screen <code>&lt;dialog&gt;</code> viewer with zoom in, zoom out, reset, and &lt;kbd class=&quot;nv-kbd&quot;&gt;Esc&lt;/kbd&gt; close.</p>
+<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Lock-free server-side land path">
+  <div class="nv-diagram-bar">
+    <span class="nv-diagram-title">Lock-free server-side land path</span>
+    <span class="nv-diagram-title">Click to zoom</span>
+  </div>
+  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Lock-free server-side land path">
+    <svg class="nv-svg" viewBox="0 0 820 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Server-side land and compare-and-swap retry loop diagram">
+  <defs>
+    <marker id="lp-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/></marker>
+    <marker id="lp-ref" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-ref)"/></marker>
+    <marker id="lp-dan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-danger)"/></marker>
+    <marker id="lp-mut" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-middle)"/></marker>
+  </defs>
+  <rect x="16" y="28" width="144" height="72" class="s-box"/>
+  <text x="28" y="50" font-size="11" font-weight="700">1. Request</text>
+  <text x="28" y="68" font-size="10" class="s-muted">POST /v1/land</text>
+  <text x="28" y="84" font-size="10" class="s-muted">ref + changeset id</text>
+  <rect x="192" y="28" width="166" height="72" class="s-box-surface"/>
+  <text x="204" y="50" font-size="11" font-weight="700">2. Read Ref Head</text>
+  <text x="204" y="68" font-size="10" class="s-muted">head = get_ref(ref)</text>
+  <text x="204" y="84" font-size="10" class="s-muted">attempt = 1..16</text>
+  <rect x="390" y="28" width="196" height="72" class="s-box-tier"/>
+  <text x="402" y="50" font-size="11" font-weight="700" class="s-tier">3. Rebase if Stale</text>
+  <text x="402" y="68" font-size="10">head == first_parent?</text>
+  <text x="402" y="84" font-size="10" class="s-muted">else 3-way path + diff3</text>
+  <rect x="618" y="28" width="186" height="72" class="s-box-ref"/>
+  <text x="630" y="50" font-size="11" font-weight="700" class="s-ref">4. RefStore CAS</text>
+  <text x="630" y="68" font-size="10">CAS(ref, head, new)</text>
+  <text x="630" y="84" font-size="10" class="s-muted">atomic single-row / ETag</text>
+  <line x1="160" y1="64" x2="188" y2="64" class="s-line-accent" marker-end="url(#lp-acc)"/>
+  <line x1="358" y1="64" x2="386" y2="64" class="s-line-accent" marker-end="url(#lp-acc)"/>
+  <line x1="586" y1="64" x2="614" y2="64" class="s-line-ref" marker-end="url(#lp-ref)"/>
+  <path d="M711,100 L711,144 L275,144 L275,104" class="s-line-dash" marker-end="url(#lp-mut)"/>
+  <text x="415" y="138" font-size="10" class="s-warn">CAS lost (head moved concurrently) -> retry attempt + 1</text>
+  <rect x="618" y="196" width="186" height="114" class="s-box-accent"/>
+  <text x="630" y="218" font-size="12" font-weight="700" class="s-accent">200 Landed</text>
+  <text x="630" y="238" font-size="10">changeset: Hash</text>
+  <text x="630" y="254" font-size="10" class="s-muted">previous: Option&lt;Hash&gt;</text>
+  <text x="630" y="270" font-size="10" class="s-muted">rebased: bool</text>
+  <text x="630" y="286" font-size="10" class="s-muted">attempts: u32</text>
+  <text x="630" y="302" font-size="10" class="s-accent">CAS succeeded</text>
+  <rect x="390" y="196" width="196" height="114" class="s-box-danger"/>
+  <text x="402" y="218" font-size="12" font-weight="700" class="s-danger">409 Conflict (tag 6)</text>
+  <text x="402" y="238" font-size="10">paths: Vec&lt;Path&gt;</text>
+  <text x="402" y="256" font-size="10" class="s-muted">Same line edited, binary</text>
+  <text x="402" y="272" font-size="10" class="s-muted">collision, or file/dir</text>
+  <text x="402" y="288" font-size="10" class="s-muted">clash without delete</text>
+  <rect x="192" y="196" width="166" height="114" class="s-box"/>
+  <text x="204" y="218" font-size="12" font-weight="700" class="s-tier">409 AlreadyPresent</text>
+  <text x="204" y="238" font-size="10">tag 8 · onto: Hash</text>
+  <text x="204" y="256" font-size="10" class="s-muted">All changes already</text>
+  <text x="204" y="272" font-size="10" class="s-muted">in upstream head.</text>
+  <text x="204" y="288" font-size="10" class="s-muted">nv advances base.</text>
+  <rect x="16" y="196" width="144" height="114" class="s-box"/>
+  <text x="28" y="218" font-size="12" font-weight="700" class="s-warn">429 Contended</text>
+  <text x="28" y="238" font-size="10">tag 7 · attempts</text>
+  <text x="28" y="256" font-size="10" class="s-muted">Exhausted retries</text>
+  <text x="28" y="272" font-size="10" class="s-muted">(default 16).</text>
+  <text x="28" y="288" font-size="10" class="s-muted">Safe to retry.</text>
+  <line x1="756" y1="100" x2="756" y2="192" class="s-line-accent" marker-end="url(#lp-acc)"/>
+  <text x="762" y="172" font-size="10" class="s-accent">win</text>
+  <line x1="488" y1="100" x2="488" y2="192" class="s-line-dash" marker-end="url(#lp-dan)"/>
+  <text x="494" y="172" font-size="10" class="s-danger">clash</text>
+  <path d="M430,100 L430,164 L275,164 L275,192" class="s-line-dash" marker-end="url(#lp-mut)"/>
+  <text x="284" y="178" font-size="10" class="s-tier">no-op</text>
+  <path d="M230,100 L230,164 L88,164 L88,192" class="s-line-dash" marker-end="url(#lp-mut)"/>
+  <text x="98" y="182" font-size="10" class="s-warn">&gt;16 tries</text>
+</svg>
+  </button>
+  <figcaption class="nv-diagram-caption">Agents commit against a possibly stale base. On land, nv-server reads the ref, rebases in O(changes x depth) when the ref moved, and advances the ref with a single compare-and-swap. A lost CAS retries up to land_attempts_max (16).</figcaption>
+</figure>
+<h2 id="cards">Cards</h2>
+<div class="nv-cards">
+  <a class="nv-card" href="/quickstart/">
+    <span class="nv-card-title">Quickstart →</span>
+    <span class="nv-card-desc">Start a local server and land your first changeset.</span>
+  </a>
+  <a class="nv-card" href="/architecture/">
+    <span class="nv-card-title">Architecture →</span>
+    <span class="nv-card-desc">Inspect the tier chain, land loop, and data model diagrams.</span>
+  </a>
+</div><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
+  <script src="/ds/nv.js" defer></script>
+</body>
+</html>
