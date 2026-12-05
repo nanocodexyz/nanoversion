@@ -64,7 +64,7 @@ Lands to one hot ref by many agents at once would each rebase, lose the compare-
 - `POST /v1/write` with a ref to land, through the combiner, commits with `Repo::commit_for_land`: the same checks as `commit` (limits, parents, blobs), but it stores only the changeset and its ancestry. The candidate's own trees would be thrown away when it is rebased, and the round's root rewrite validates its shape before the ref moves.
 - Each lane keeps a cache of decoded trees (`TreeCache`, two generations of `land_tree_cache_entries_max / 2` entries each) that the round reads and writes through, so the directories near the root that every round rewrites are decoded once, not once per round.
 - One compare-and-swap moves the ref from the head to the top. Each caller gets its own landed changeset and the one before it on the ref. A lost compare-and-swap keeps the stack's resolved changes for the next round, checked against the paths the new head changed; an outcome-unknown one is resolved by ancestry, as in `land`. A candidate that loses `land_attempts_max` rounds is `Refusal::Contended`.
-- A round reads and writes through an overlay of the objects it touched, up to `land_overlay_objects_max`, so the trees and ancestry of the head it stacks on are read once.
+- A round reads and writes through an overlay backed by the lane's cache of objects it has read or written (two generations of `land_overlay_objects_max / 2`, trees aside), so the ancestry and derived hashes of the heads it stacks on are read, and decoded by a framed store, once per lane rather than once per round.
 
 ## Object frames and compression
 

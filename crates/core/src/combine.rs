@@ -1,4 +1,4 @@
-use crate::cache::TreeCache;
+use crate::cache::{ObjectCache, TreeCache};
 use crate::derived::{DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
 use crate::hash::Hash;
 use crate::model::{Change, Changeset, Path};
@@ -6,7 +6,7 @@ use crate::repo::{Canary, LandOutcome, Refusal, Repo};
 use crate::store::{Namespace, ObjectStore, RefStore, StoreError};
 use crate::tree::{Edit, Flavor, Trees};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Touched {
@@ -71,6 +71,7 @@ pub enum Prepare {
 pub struct LandLog {
     heads: VecDeque<(Hash, Touched)>,
     trees: Option<Arc<TreeCache>>,
+    objects: Option<ObjectCache>,
 }
 
 impl LandLog {
@@ -148,38 +149,34 @@ fn landed(changeset: Hash, previous: Option<Hash>, rebased: bool, attempts: u32)
     }
 }
 
-type OverlayMap = BTreeMap<(Namespace, Hash), Arc<[u8]>>;
-
 pub struct Overlay<'a, S> {
     inner: &'a S,
-    objects: Mutex<OverlayMap>,
-    objects_max: u64,
+    objects: &'a ObjectCache,
 }
 
 impl<'a, S> Overlay<'a, S> {
-    pub fn new(inner: &'a S, objects_max: u64) -> Overlay<'a, S> {
-        Overlay {
-            inner,
-            objects: Mutex::new(BTreeMap::new()),
-            objects_max,
-        }
+    pub fn new(inner: &'a S, objects: &'a ObjectCache) -> Overlay<'a, S> {
+        Overlay { inner, objects }
     }
 
     fn remember(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) {
-        if namespace == Namespace::Tree {
-            return;
+        if namespace != Namespace::Tree {
+            self.objects.insert((namespace, *key), Arc::from(bytes));
         }
-        let mut objects = self.objects.lock().expect("overlay lock");
-        if (objects.len() as u64) < self.objects_max {
-            objects.entry((namespace, *key)).or_insert_with(|| Arc::from(bytes));
-        }
+    }
+
+    fn known(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> bool {
+        let Some(found) = self.objects.get(&(namespace, *key)) else {
+            return false;
+        };
+        assert_eq!(&found[..], bytes, "immutable object rewritten with different bytes");
+        true
     }
 }
 
 impl<S: ObjectStore> ObjectStore for Overlay<'_, S> {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
-        if let Some(found) = self.objects.lock().expect("overlay lock").get(&(namespace, *key)) {
-            assert_eq!(&found[..], bytes, "immutable object rewritten with different bytes");
+        if self.known(namespace, key, bytes) {
             return Ok(());
         }
         self.inner.put(namespace, key, bytes)?;
@@ -188,8 +185,7 @@ impl<S: ObjectStore> ObjectStore for Overlay<'_, S> {
     }
 
     fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
-        if let Some(found) = self.objects.lock().expect("overlay lock").get(&(namespace, *key)) {
-            assert_eq!(&found[..], bytes, "immutable object rewritten with different bytes");
+        if self.known(namespace, key, bytes) {
             return Ok(());
         }
         self.inner.put_delta(namespace, key, bytes, base)?;
@@ -198,7 +194,7 @@ impl<S: ObjectStore> ObjectStore for Overlay<'_, S> {
     }
 
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        if let Some(found) = self.objects.lock().expect("overlay lock").get(&(namespace, *key)) {
+        if let Some(found) = self.objects.get(&(namespace, *key)) {
             return Ok(Some(found.to_vec()));
         }
         let found = self.inner.get(namespace, key)?;
@@ -271,17 +267,23 @@ impl<S: ObjectStore + RefStore> Repo<S> {
 
     pub fn land_round<T>(&self, ref_name: &str, items: Vec<(T, Prepared)>, log: &mut LandLog) -> Round<T> {
         assert!(items.len() as u64 <= self.config.land_batch_max);
-        let trees = log
-            .trees
-            .get_or_insert_with(|| Arc::new(TreeCache::new(self.config.land_tree_cache_entries_max)));
-        let overlay = Overlay::new(&self.store, self.config.land_overlay_objects_max);
-        let scoped = Repo::sharing_cache(overlay, self.config.clone(), Arc::clone(trees));
+        let trees = Arc::clone(
+            log.trees
+                .get_or_insert_with(|| Arc::new(TreeCache::new(self.config.land_tree_cache_entries_max))),
+        );
+        let objects = log
+            .objects
+            .take()
+            .unwrap_or_else(|| ObjectCache::new(self.config.land_overlay_objects_max));
+        let scoped = Repo::sharing_cache(Overlay::new(&self.store, &objects), self.config.clone(), trees);
         let mut pending = Pending {
             finished: Vec::new(),
             deferred: Vec::new(),
             history: None,
         };
         scoped.round(ref_name, items, log, &mut pending);
+        drop(scoped);
+        log.objects = Some(objects);
         pending.deferred.sort_by_key(|(order, _, _)| *order);
         Round {
             finished: pending.finished,
