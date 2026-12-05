@@ -17,6 +17,7 @@ impl Table {
 
     pub fn row(&mut self, cells: Vec<String>) {
         assert_eq!(cells.len(), self.columns.len(), "{}: one cell per column", self.title);
+        eprintln!("row of {}: {}", self.title, cells.join(" | "));
         self.rows.push(cells);
     }
 

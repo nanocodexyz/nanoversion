@@ -833,7 +833,9 @@ fn run(args: &[String]) -> Fallible<()> {
             work: &work,
         })?);
     }
-    tables.entry(1).or_default().push(build);
+    if !build.rows.is_empty() {
+        tables.entry(1).or_default().push(build);
+    }
     if !land_table.rows.is_empty() {
         land_table.note(format!(
             "Each agent loops for {} s: read 1 to 3 random files at its previous base (always stale by at least its own last land), rewrite one line in each, then commit and land in one call; the server rebases onto main and compare-and-swaps. Lands/day extrapolates the measured rate over 86,400 s. CPU is the whole bench process in-process, and nv-server serve over HTTP.",

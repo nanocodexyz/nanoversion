@@ -214,6 +214,13 @@ fn import(repo: &ScaleRepo, plan: &ScalePlan) -> Fallible<(Hash, Hash, u64)> {
         if (batch + 1).is_multiple_of(100) {
             eprintln!("scale: imported {high} files in {:.1} s", start.elapsed().as_secs_f64());
         }
+        if (batch + 1) == batches {
+            eprintln!(
+                "scale: import of {} files done in {:.1} s",
+                plan.files,
+                start.elapsed().as_secs_f64()
+            );
+        }
     }
     let head = head.ok_or("scale: no files to import")?;
     move_main(repo, None, head)?;
@@ -251,7 +258,12 @@ pub fn build(repo: &ScaleRepo, plan: &ScalePlan) -> Fallible<Built> {
         if checkpoint {
             let (landed, mut cost) = measure_cost(repo, &mut synth, plan, head, depth, &mut op_step)?;
             cost.changesets = changesets;
-            eprintln!("scale: depth {depth}: {:?}", cost.counts);
+            eprintln!(
+                "scale: depth {depth}: commit+land p50 {} p99 {}, {:?}",
+                measure::ms(measure::percentile(&cost.latencies_ms, 0.5)),
+                measure::ms(measure::percentile(&cost.latencies_ms, 0.99)),
+                cost.counts
+            );
             changesets += plan.ops;
             head = landed;
             moved = landed;
@@ -302,14 +314,18 @@ fn query<T>(repo: &ScaleRepo, name: &str, run: &dyn Fn() -> Fallible<T>, describ
         repeats.push(begin.elapsed().as_secs_f64() * 1000.0);
     }
     let repeats = measure::sorted(repeats);
-    eprintln!("scale: {name}: first {first_ms:.3} ms, {gets} gets");
-    Ok(Query {
+    let query = Query {
         name: name.to_string(),
         first_ms,
         repeat_ms: measure::percentile(&repeats, 0.5),
         gets,
         result: describe(&value),
-    })
+    };
+    eprintln!(
+        "scale: {name}: first {first_ms:.3} ms, repeat {:.3} ms, {gets} gets, {}",
+        query.repeat_ms, query.result
+    );
+    Ok(query)
 }
 
 fn path_of(text: &str) -> Fallible<Path> {
