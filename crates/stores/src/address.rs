@@ -10,6 +10,7 @@ pub const POSTGRES_SOCKET_DIRECTORY_DEFAULT: &str = "/var/run/postgresql";
 pub enum Address {
     Memory,
     Directory { root: PathBuf },
+    Log { root: PathBuf },
     S3(S3Address),
     Postgres(PostgresAddress),
 }
@@ -112,6 +113,14 @@ pub fn parse(text: &str, credentials: &Credentials) -> Result<Address, AddressEr
             return Err(AddressError::Missing { what: "directory path" });
         }
         return Ok(Address::Directory { root: PathBuf::from(root) });
+    }
+    if let Some(root) = text.strip_prefix("log:") {
+        if root.is_empty() {
+            return Err(AddressError::Missing {
+                what: "log directory path",
+            });
+        }
+        return Ok(Address::Log { root: PathBuf::from(root) });
     }
     if let Some(rest) = text.strip_prefix("s3://") {
         return parse_s3(split(rest)?, credentials).map(Address::S3);

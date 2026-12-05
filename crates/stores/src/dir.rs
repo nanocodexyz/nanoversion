@@ -237,7 +237,7 @@ fn unavailable(operation: &str, path: &Path, error: &std::io::Error) -> StoreErr
     }
 }
 
-fn escape(name: &str) -> String {
+pub(crate) fn escape(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
@@ -249,7 +249,7 @@ fn escape(name: &str) -> String {
     out
 }
 
-fn unescape(file_name: &str) -> Option<String> {
+pub(crate) fn unescape(file_name: &str) -> Option<String> {
     let bytes = file_name.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

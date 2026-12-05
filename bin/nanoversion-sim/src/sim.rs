@@ -23,6 +23,9 @@ pub enum Invariant {
     Cost,
     Diff,
     Determinism,
+    StoreObjects,
+    StoreRecovery,
+    StoreRefs,
 }
 
 #[derive(Debug)]
