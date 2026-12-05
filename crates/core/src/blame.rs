@@ -23,7 +23,12 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         while let Some(at) = current
             && (out.len() as u64) < limit
         {
-            let Some(last) = self.last_change(&at, path, &mut trees)? else {
+            let found = if out.is_empty() {
+                self.last_change(&at, path, &mut trees)?
+            } else {
+                self.earlier_change(&at, path, &mut trees)?
+            };
+            let Some(last) = found else {
                 break;
             };
             out.push(last);
@@ -40,6 +45,14 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             }),
             Slot::Present(entry) => Ok(Some(entry.hash)),
             Slot::Absent | Slot::UnderFile => Ok(None),
+        }
+    }
+
+    fn earlier_change(&self, changeset: &Hash, path: &Path, trees: &mut Trees) -> Result<Option<Hash>, Refusal> {
+        let root = self.history_tree(changeset)?;
+        match self.slot(&root, path, trees)? {
+            Slot::Present(entry) if entry.kind != EntryKind::Directory => Ok(Some(entry.hash)),
+            _ => Ok(None),
         }
     }
 
@@ -68,7 +81,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             let Some(parent) = self.ancestry(&current)?.first_parent() else {
                 break;
             };
-            match self.last_change(&parent, path, &mut trees)? {
+            match self.earlier_change(&parent, path, &mut trees)? {
                 Some(earlier) => current = earlier,
                 None => break,
             }
