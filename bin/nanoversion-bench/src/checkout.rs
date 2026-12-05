@@ -30,7 +30,7 @@ pub const COLUMNS: [&str; 10] = [
     "files",
     "objects to client",
     "bytes to client",
-    "upstream traffic",
+    "upstream traffic and CPU per tier",
     "server-side CPU",
     "client CPU",
     "server peak RSS",
@@ -110,7 +110,7 @@ pub fn nv_clone(nv: &Path, tiers: &Tiers, objects_url: &str, directory: &Path, s
         .iter()
         .map(|url| served(url))
         .collect::<Fallible<_>>()?;
-    let cpu_before = cpu_total(&tiers.all());
+    let cpu_before: Vec<u64> = tiers.all().iter().map(|process| process.cpu_ms()).collect();
     let client_before = self_cpu();
     let mut command = Command::new(nv);
     command
@@ -126,7 +126,13 @@ pub fn nv_clone(nv: &Path, tiers: &Tiers, objects_url: &str, directory: &Path, s
     let output = run(&mut command, "nv clone")?;
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
     let client_cpu_ms = self_cpu() - client_before;
-    let server_cpu_ms = cpu_total(&tiers.all()) - cpu_before;
+    let cpu: Vec<u64> = tiers
+        .all()
+        .iter()
+        .zip(&cpu_before)
+        .map(|(process, before)| process.cpu_ms() - before)
+        .collect();
+    let server_cpu_ms = cpu.iter().sum();
     let after: Vec<(u64, u64)> = [&tiers.server.url, &tiers.cache.url, &tiers.daemon.url]
         .iter()
         .map(|url| served(url))
@@ -142,9 +148,12 @@ pub fn nv_clone(nv: &Path, tiers: &Tiers, objects_url: &str, directory: &Path, s
         client_cpu_ms,
         peak_rss_kb: tiers.all().iter().map(|process| process.peak_rss_kb()).max().unwrap_or(0),
         upstream: format!(
-            "cache→daemon {}, server→cache {}",
+            "cache→daemon {}, server→cache {}; CPU serve {}, cache {}, daemon {}",
             measure::bytes(delta(1)),
-            measure::bytes(delta(0))
+            measure::bytes(delta(0)),
+            measure::ms(cpu[0] as f64),
+            measure::ms(cpu[1] as f64),
+            measure::ms(cpu[2] as f64)
         ),
     })
 }
