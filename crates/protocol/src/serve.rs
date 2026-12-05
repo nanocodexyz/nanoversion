@@ -1,3 +1,4 @@
+use crate::combiner::{Combiner, CombinerConfig};
 use crate::refusal::refusal_response;
 use crate::source::serve_objects;
 use crate::url::{percent_decode, query_param};
@@ -6,18 +7,20 @@ use crate::wire::{
     encode_hashes, encode_land, encode_option_hash, encode_refs,
 };
 use nanoversion_core::codec::DecodeError;
-use nanoversion_core::{Change, Changeset, Hash, ObjectStore, Path, RefStore, Refusal, Repo};
+use nanoversion_core::{Change, Changeset, Hash, LandOutcome, ObjectStore, Path, RefStore, Refusal, Repo};
 use nanoversion_http::{Handler, Request, Response};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub struct RepoService<S> {
-    pub repo: Repo<S>,
+    pub repo: Arc<Repo<S>>,
     pub limits: Limits,
+    pub combiner: Option<Combiner<S>>,
 }
 
 impl<S: ObjectStore + RefStore + 'static> Handler for RepoService<S> {
     fn handle(&self, request: Request) -> Response {
-        if let Some(response) = serve_objects(&self.repo, &request, &self.limits) {
+        if let Some(response) = serve_objects(&*self.repo, &request, &self.limits) {
             return response;
         }
         let result = if request.method == "POST" {
@@ -101,9 +104,25 @@ fn split(request: &Request) -> Result<(&str, &str), Refusal> {
     Ok(path.split_once('/').unwrap_or((path, "")))
 }
 
-impl<S: ObjectStore + RefStore> RepoService<S> {
+impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     pub fn new(repo: Repo<S>, limits: Limits) -> Self {
-        Self { repo, limits }
+        Self {
+            repo: Arc::new(repo),
+            limits,
+            combiner: None,
+        }
+    }
+
+    pub fn with_combiner(mut self, config: CombinerConfig) -> Self {
+        self.combiner = Some(Combiner::new(Arc::clone(&self.repo), config));
+        self
+    }
+
+    fn land(&self, name: &str, changeset: &Hash) -> Result<LandOutcome, Refusal> {
+        match &self.combiner {
+            Some(combiner) => combiner.land(name, changeset),
+            None => self.repo.land(name, changeset),
+        }
     }
 
     fn route_get(&self, request: &Request) -> Result<Vec<u8>, Refusal> {
@@ -189,7 +208,7 @@ impl<S: ObjectStore + RefStore> RepoService<S> {
                 let (name, changeset) = rest.rsplit_once('/').ok_or_else(|| Refusal::Invalid {
                     what: format!("land {rest:?}"),
                 })?;
-                Ok(encode_land(&repo.land(&ref_arg(name)?, &hash_arg(changeset)?)?))
+                Ok(encode_land(&self.land(&ref_arg(name)?, &hash_arg(changeset)?)?))
             }
             "ref" => {
                 let name = ref_arg(rest)?;
@@ -234,7 +253,7 @@ impl<S: ObjectStore + RefStore> RepoService<S> {
         };
         let id = self.repo.commit(changeset)?;
         let landed = match &request.land {
-            Some(name) => Some(self.repo.land(name, &id)?),
+            Some(name) => Some(self.land(name, &id)?),
             None => None,
         };
         Ok(WriteResponse { changeset: id, landed }.encode())

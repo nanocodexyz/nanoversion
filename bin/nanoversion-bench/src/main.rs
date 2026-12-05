@@ -24,6 +24,7 @@ use procs::Process;
 use report::Table;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Fallible<T> = Result<T, String>;
@@ -37,7 +38,7 @@ const USAGE: &str = "usage: nanoversion-bench [--markdown] [--framed] [--section
   [--seconds 5] [--threads 1,8,32,128] [--server-workers 64]
   [--rebase-over 1,100,1000,10000] [--runs 5]
   [--depths 1000,10000,100000] [--sizes 10000,100000] [--cost-depth 1000] [--cost-ops 200]
-  [--store memory|dir:PATH] [--server-store memory|dir:PATH] [--no-http] [--no-git]
+  [--store memory|dir:PATH] [--server-store memory|dir:PATH] [--no-http] [--no-git] [--land-combiner on|off]
   [--nodes 8] [--rounds 12] [--round-lands 5] [--agents 8] [--agent-changes 10]
   [--scale-files 1000000] [--scale-history 100000] [--scale-store log:WORK/scale-repo] [--scale-hot 16]
   [--scale-threads 2] [--scale-checkpoints 1000,10000,100000] [--scale-ref-every 1000] [--scale-sparse t00/a0/b0]
@@ -62,6 +63,7 @@ struct Options {
     cost_ops: u64,
     store: String,
     server_store: String,
+    land_combiner: bool,
     http: bool,
     git: bool,
     nodes: u64,
@@ -120,6 +122,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
         cost_ops: 200,
         store: "memory".to_string(),
         server_store: "memory".to_string(),
+        land_combiner: true,
         http: true,
         git: true,
         nodes: 8,
@@ -172,6 +175,13 @@ fn parse(args: &[String]) -> Fallible<Options> {
                     "--cost-ops" => options.cost_ops = number(value)?,
                     "--store" => options.store = value.clone(),
                     "--server-store" => options.server_store = value.clone(),
+                    "--land-combiner" => {
+                        options.land_combiner = match value.as_str() {
+                            "on" => true,
+                            "off" => false,
+                            _ => return Err(format!("--land-combiner takes on or off\n{USAGE}")),
+                        }
+                    }
                     "--nodes" => options.nodes = number(value)?,
                     "--rounds" => options.rounds = number(value)?,
                     "--round-lands" => options.round_lands = number(value)?,
@@ -371,6 +381,10 @@ fn scale_section(options: &Options, work: &Path) -> Fallible<Vec<Table>> {
     Ok(scale::tables(&plan, &label, &built, &queries, &footprint))
 }
 
+fn combiner_label(on: bool) -> &'static str {
+    if on { ", combiner" } else { "" }
+}
+
 fn next_run(runs: &mut u64) -> u64 {
     *runs += 1;
     *runs
@@ -467,8 +481,8 @@ fn run(args: &[String]) -> Fallible<()> {
     }
 
     if options.has("lands") || options.has("rebase") {
-        let repo = Repo::new(Counting::new(open_store(&options.store)?), Config::standard());
-        let built = api::build(&repo, &plan, "in-process")?;
+        let repo = Arc::new(Repo::new(Counting::new(open_store(&options.store)?), Config::standard()));
+        let built = api::build(&*repo, &plan, "in-process")?;
         let counts = repo.store.counts();
         build.row(vec![
             "nanoversion in-process".to_string(),
@@ -480,22 +494,26 @@ fn run(args: &[String]) -> Fallible<()> {
             format!("{} objects, {}", measure::count(counts.puts), measure::bytes(counts.bytes_put)),
         ]);
         if options.has("rebase") {
-            rebases.in_process = Some(rebase::nanoversion(&repo, &built, options.runs)?);
+            rebases.in_process = Some(rebase::nanoversion(&*repo, &built, options.runs)?);
         }
         if options.has("lands") {
+            let combined = api::Combined::new(Arc::clone(&repo));
             for &threads in &options.threads {
-                let run = lands::run(
-                    &|| Ok(&repo),
-                    &lands::LandPlan {
-                        seed: options.seed,
-                        files: options.files,
-                        threads,
-                        run: next_run(&mut land_runs),
-                        duration: Duration::from_secs(options.seconds),
-                    },
-                    &|| measure::cpu_ms("self").unwrap_or(0),
-                )?;
-                land_table.row(run.cells(&format!("in-process {}", options.store), measure::rss_kb("self")));
+                let plan = lands::LandPlan {
+                    seed: options.seed,
+                    files: options.files,
+                    threads,
+                    run: next_run(&mut land_runs),
+                    duration: Duration::from_secs(options.seconds),
+                };
+                let cpu = || measure::cpu_ms("self").unwrap_or(0);
+                let run = if options.land_combiner {
+                    lands::run(&|| Ok(&combined), &plan, &cpu)?
+                } else {
+                    lands::run(&|| Ok(&*repo), &plan, &cpu)?
+                };
+                let label = format!("in-process {}{}", options.store, combiner_label(options.land_combiner));
+                land_table.row(run.cells(&label, measure::rss_kb("self")));
             }
         }
     }
@@ -513,6 +531,8 @@ fn run(args: &[String]) -> Fallible<()> {
                 options.server_store.clone(),
                 "--workers".to_string(),
                 options.server_workers.to_string(),
+                "--land-combiner".to_string(),
+                if options.land_combiner { "on" } else { "off" }.to_string(),
             ],
             &work,
         )?;
@@ -548,7 +568,8 @@ fn run(args: &[String]) -> Fallible<()> {
                     },
                     &|| server.cpu_ms(),
                 )?;
-                land_table.row(run.cells(&format!("HTTP, {} workers", options.server_workers), server.peak_rss_kb()));
+                let label = format!("HTTP, {} workers{}", options.server_workers, combiner_label(options.land_combiner));
+                land_table.row(run.cells(&label, server.peak_rss_kb()));
                 if threads == 8 || options.threads.len() == 1 {
                     resources.row(vec![
                         format!("1,000 lands over HTTP ({threads} agents)"),

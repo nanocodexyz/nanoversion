@@ -1,3 +1,4 @@
+mod combiner;
 mod refusal;
 mod remote;
 mod serve;
@@ -5,6 +6,7 @@ mod source;
 mod url;
 pub mod wire;
 
+pub use combiner::{Combiner, CombinerConfig};
 pub use refusal::{decode_refusal, encode_refusal, refusal_response, status_of};
 pub use remote::{RemoteConfig, RemoteRepo};
 pub use serve::{RepoService, ref_name_check};

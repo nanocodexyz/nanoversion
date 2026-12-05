@@ -1,7 +1,8 @@
 use crate::Fallible;
 use crate::plan::{Event, Plan, Step};
 use nanoversion_core::{Change, Changeset, Hash, Kind, LandOutcome, Namespace, ObjectStore, Path, RefStore, Refusal, Repo, StoreError};
-use nanoversion_protocol::{Edit, RemoteRepo, WriteRequest};
+use nanoversion_protocol::{Combiner, CombinerConfig, Edit, RemoteRepo, WriteRequest};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -155,30 +156,65 @@ impl<S: RefStore> RefStore for Counting<S> {
     }
 }
 
+fn commit_step<S: ObjectStore + RefStore>(repo: &Repo<S>, parent: Option<Hash>, step: &Step) -> Fallible<Hash> {
+    let mut changes = Vec::with_capacity(step.files.len());
+    for (path, bytes) in &step.files {
+        let blob = repo.put_blob(bytes).map_err(refused)?;
+        changes.push(Change::Put {
+            path: path_of(path)?,
+            kind: Kind::File,
+            blob,
+            bytes: bytes.len() as u64,
+        });
+    }
+    let changeset = Changeset {
+        parents: parent.into_iter().collect(),
+        author: AUTHOR.to_string(),
+        message: step.message.clone(),
+        time_ms: step.time_ms,
+        changes,
+    };
+    repo.commit(changeset).map_err(refused)
+}
+
+pub struct Combined<S> {
+    pub repo: Arc<Repo<S>>,
+    pub combiner: Combiner<S>,
+}
+
+impl<S: ObjectStore + RefStore + 'static> Combined<S> {
+    pub fn new(repo: Arc<Repo<S>>) -> Combined<S> {
+        let combiner = Combiner::new(Arc::clone(&repo), CombinerConfig::standard());
+        Combined { repo, combiner }
+    }
+}
+
+impl<S: ObjectStore + RefStore + 'static> Api for Combined<S> {
+    fn head(&self) -> Fallible<Option<Hash>> {
+        self.repo.head()
+    }
+    fn write(&self, parent: Option<Hash>, step: &Step, land: bool) -> Fallible<Written> {
+        let id = commit_step(&self.repo, parent, step)?;
+        if !land {
+            return Ok(Written::Committed(id));
+        }
+        written(self.combiner.land(REF_MAIN, &id))
+    }
+    fn read(&self, at: &Hash, path: &str) -> Fallible<Vec<u8>> {
+        self.repo.read(at, path)
+    }
+    fn rebase(&self, changeset: &Hash, onto: &Hash) -> Fallible<Hash> {
+        Api::rebase(&*self.repo, changeset, onto)
+    }
+}
+
 impl<S: ObjectStore + RefStore> Api for Repo<S> {
     fn head(&self) -> Fallible<Option<Hash>> {
         self.store.get_ref(REF_MAIN).map_err(|error| format!("{error:?}"))
     }
 
     fn write(&self, parent: Option<Hash>, step: &Step, land: bool) -> Fallible<Written> {
-        let mut changes = Vec::with_capacity(step.files.len());
-        for (path, bytes) in &step.files {
-            let blob = self.put_blob(bytes).map_err(refused)?;
-            changes.push(Change::Put {
-                path: path_of(path)?,
-                kind: Kind::File,
-                blob,
-                bytes: bytes.len() as u64,
-            });
-        }
-        let changeset = Changeset {
-            parents: parent.into_iter().collect(),
-            author: AUTHOR.to_string(),
-            message: step.message.clone(),
-            time_ms: step.time_ms,
-            changes,
-        };
-        let id = self.commit(changeset).map_err(refused)?;
+        let id = commit_step(self, parent, step)?;
         if !land {
             return Ok(Written::Committed(id));
         }

@@ -2,7 +2,7 @@ mod tier;
 
 use nanoversion_core::{Config, Hash, Namespace, Refusal, Repo, StoreError};
 use nanoversion_http::{Handler, Request, Response, Server, ServerConfig};
-use nanoversion_protocol::{Limits, ObjectSource, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects};
+use nanoversion_protocol::{CombinerConfig, Limits, ObjectSource, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects};
 use nanoversion_stores::AnyStore;
 use nanoversion_stores::address::Credentials;
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use tier::{Cache, Counters, DiskCache, MemoryCache, Tier};
 
 const USAGE: &str = "usage:
   nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
-    [--workers N] [--sync-writes 1|0] [--log-index-entries-max N]
+    [--workers N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
   nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--workers N]";
 
@@ -101,8 +101,19 @@ fn serve(args: &[String]) -> Result<(), String> {
         usage.objects, usage.segments, usage.index_bytes
     );
     let limits = Limits::standard();
+    let mut service = RepoService::new(Repo::new(store, Config::standard()), limits);
+    let mut combiner = CombinerConfig::standard();
+    combiner.mailbox_lands_max = number(&flags, "land-mailbox", combiner.mailbox_lands_max)?;
+    if combiner.mailbox_lands_max == 0 {
+        return Err("--land-mailbox must be at least 1".to_string());
+    }
+    match flags.get("land-combiner").map(String::as_str) {
+        None | Some("on") => service = service.with_combiner(combiner),
+        Some("off") => {}
+        Some(other) => return Err(format!("--land-combiner {other:?} is not on or off")),
+    }
     let handler = ServeHandler {
-        service: RepoService::new(Repo::new(store, Config::standard()), limits),
+        service,
         counters: Counters::default(),
         limits,
     };
@@ -177,7 +188,7 @@ store_refreshes {}
             ));
         }
         let counted = Counted {
-            inner: &self.service.repo,
+            inner: &*self.service.repo,
             counters: &self.counters,
         };
         if let Some(response) = serve_objects(&counted, &request, &self.limits) {
