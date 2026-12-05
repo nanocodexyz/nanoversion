@@ -48,13 +48,11 @@ impl Sha256 {
                 return;
             }
             let block = self.block;
-            compress(&mut self.state, &block);
+            compress_blocks(&mut self.state, &[block]);
             self.block_bytes = 0;
         }
         let (blocks, rest) = data.as_chunks::<BLOCK_BYTES>();
-        for block in blocks {
-            compress(&mut self.state, block);
-        }
+        compress_blocks(&mut self.state, blocks);
         self.block[..rest.len()].copy_from_slice(rest);
         self.block_bytes = rest.len();
     }
@@ -84,6 +82,63 @@ impl Sha256 {
         let mut hasher = Self::new();
         hasher.update(data);
         hasher.finish()
+    }
+}
+
+fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; BLOCK_BYTES]]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("ssse3") {
+        unsafe { compress_sha_extensions(state, blocks) };
+        return;
+    }
+    for block in blocks {
+        compress(state, block);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn compress_sha_extensions(state: &mut [u32; 8], blocks: &[[u8; BLOCK_BYTES]]) {
+    use std::arch::x86_64::*;
+    let mask = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+    let (dcba, efgh) = unsafe {
+        (
+            _mm_loadu_si128(state.as_ptr() as *const __m128i),
+            _mm_loadu_si128(state.as_ptr().add(4) as *const __m128i),
+        )
+    };
+    let cdab = _mm_shuffle_epi32(dcba, 0xb1);
+    let efgh = _mm_shuffle_epi32(efgh, 0x1b);
+    let mut abef = _mm_alignr_epi8(cdab, efgh, 8);
+    let mut cdgh = _mm_blend_epi16(efgh, cdab, 0xf0);
+    for block in blocks {
+        let (abef_saved, cdgh_saved) = (abef, cdgh);
+        let mut words = [_mm_setzero_si128(); 4];
+        for group in 0..16 {
+            let slot = group % 4;
+            words[slot] = if group < 4 {
+                let loaded = unsafe { _mm_loadu_si128(block.as_ptr().add(group * 16) as *const __m128i) };
+                _mm_shuffle_epi8(loaded, mask)
+            } else {
+                let first = _mm_sha256msg1_epu32(words[slot], words[(slot + 1) % 4]);
+                let shifted = _mm_alignr_epi8(words[(slot + 3) % 4], words[(slot + 2) % 4], 4);
+                _mm_sha256msg2_epu32(_mm_add_epi32(first, shifted), words[(slot + 3) % 4])
+            };
+            let constants = unsafe { _mm_loadu_si128(ROUND_CONSTANTS.as_ptr().add(group * 4) as *const __m128i) };
+            let sum = _mm_add_epi32(words[slot], constants);
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, sum);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(sum, 0x0e));
+        }
+        abef = _mm_add_epi32(abef, abef_saved);
+        cdgh = _mm_add_epi32(cdgh, cdgh_saved);
+    }
+    let feba = _mm_shuffle_epi32(abef, 0x1b);
+    let dchg = _mm_shuffle_epi32(cdgh, 0xb1);
+    let dcba = _mm_blend_epi16(feba, dchg, 0xf0);
+    let hgef = _mm_alignr_epi8(dchg, feba, 8);
+    unsafe {
+        _mm_storeu_si128(state.as_mut_ptr() as *mut __m128i, dcba);
+        _mm_storeu_si128(state.as_mut_ptr().add(4) as *mut __m128i, hgef);
     }
 }
 
