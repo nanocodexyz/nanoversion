@@ -70,10 +70,11 @@ pub enum Canary {
     CombinerSkipsRebase,
     CombinerMisreportsPrevious,
     CombinerReplaysStack,
+    StepAnswersOnMiss,
 }
 
 impl Canary {
-    pub const PLANTED: [Canary; 19] = [
+    pub const PLANTED: [Canary; 20] = [
         Canary::TreeSkipsDelete,
         Canary::CommitSkipsBlobCheck,
         Canary::RebaseDropsTheirs,
@@ -93,6 +94,7 @@ impl Canary {
         Canary::CombinerSkipsRebase,
         Canary::CombinerMisreportsPrevious,
         Canary::CombinerReplaysStack,
+        Canary::StepAnswersOnMiss,
     ];
 
     pub fn name(self) -> &'static str {
@@ -117,6 +119,7 @@ impl Canary {
             Canary::CombinerSkipsRebase => "combiner-skips-rebase",
             Canary::CombinerMisreportsPrevious => "combiner-misreports-previous",
             Canary::CombinerReplaysStack => "combiner-replays-stack",
+            Canary::StepAnswersOnMiss => "step-answers-on-miss",
         }
     }
 

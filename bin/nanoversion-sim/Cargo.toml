@@ -9,3 +9,5 @@ repository.workspace = true
 [dependencies]
 nanoversion-core = { path = "../../crates/core" }
 nanoversion-stores = { path = "../../crates/stores" }
+nanoversion-protocol = { path = "../../crates/protocol" }
+nanoversion-wasm = { path = "../../crates/wasm" }

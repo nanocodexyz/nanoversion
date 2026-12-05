@@ -28,6 +28,7 @@ pub enum Invariant {
     StoreRecovery,
     StoreRefs,
     Frame,
+    Edge,
 }
 
 #[derive(Debug)]
@@ -89,6 +90,7 @@ pub struct Stats {
     pub faults: u64,
     pub landed_faults: u64,
     pub operations_max: u64,
+    pub edge_lands: u64,
     pub rounds: u64,
     pub batched: u64,
     pub stacked_max: u64,
@@ -112,6 +114,7 @@ impl Stats {
         self.faults += other.faults;
         self.landed_faults += other.landed_faults;
         self.operations_max = self.operations_max.max(other.operations_max);
+        self.edge_lands += other.edge_lands;
         self.rounds += other.rounds;
         self.batched += other.batched;
         self.stacked_max = self.stacked_max.max(other.stacked_max);
@@ -124,6 +127,7 @@ pub struct Sim {
     pub config: Config,
     pub framed: FramedConfig,
     pub repo: Repo<FaultStore>,
+    pub edge: std::sync::Arc<crate::edge::Edge>,
     pub agents: Vec<crate::agent::Agent>,
     pub heads: Vec<Hash>,
     pub snapshots: BTreeMap<Hash, Snapshot>,
@@ -241,6 +245,7 @@ impl Sim {
             steps,
             prng,
             repo: Repo::new(store, config.clone()),
+            edge: std::sync::Arc::new(crate::edge::Edge::new(seed, config.clone())),
             config,
             framed,
             agents,

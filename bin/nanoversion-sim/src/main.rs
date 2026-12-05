@@ -1,6 +1,7 @@
 mod agent;
 mod batch;
 mod check;
+mod edge;
 mod edit;
 mod fault;
 mod frames;
@@ -48,6 +49,7 @@ fn caught_by(canary: Canary) -> Invariant {
         Canary::LzDistanceOffByOne | Canary::FrameSkipsBytesMax | Canary::SegmentSkipsChecksum | Canary::DeltaDepthUnbounded => {
             Invariant::Frame
         }
+        Canary::StepAnswersOnMiss => Invariant::Edge,
     }
 }
 

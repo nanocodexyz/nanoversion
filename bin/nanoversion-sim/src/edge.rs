@@ -1,0 +1,193 @@
+use crate::fault::FaultStore;
+use crate::prng::Prng;
+use nanoversion_core::{Config, Hash, LandOutcome, Namespace, ObjectStore, RefStore, Refusal, StoreError};
+use nanoversion_protocol::wire::decode_land;
+use nanoversion_protocol::{decode_refusal, percent_encode};
+use nanoversion_wasm::{
+    Call, DERIVED_KEYED_BY_CHANGESET, Host, Lookup, Outcome, StepConfig, decode_call, decode_outcome, encode_call, encode_outcome, step,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+pub const EDGE_LAND_PER_MILLE: u64 = 250;
+pub const EDGE_CACHE_CLEAR_PER_MILLE: u64 = 100;
+pub const EDGE_CACHE_OBJECTS_MAX: usize = 4096;
+const EDGE_SEED_MIX: u64 = 0xed6e_0000_0000_0001;
+
+#[derive(Default)]
+struct HostState {
+    cache: BTreeMap<(Namespace, Hash), Vec<u8>>,
+    absent: BTreeSet<(Namespace, Hash)>,
+    fresh: BTreeSet<(Namespace, Hash)>,
+    unknowns: BTreeSet<(Namespace, Hash)>,
+}
+
+impl HostState {
+    fn excused(&self, namespace: Namespace, key: &Hash) -> bool {
+        matches!(namespace, Namespace::Derived(kind) if DERIVED_KEYED_BY_CHANGESET.contains(&kind))
+            && self.fresh.contains(&(Namespace::Changeset, *key))
+    }
+}
+
+struct EdgeHost {
+    store: FaultStore,
+    state: Arc<Mutex<HostState>>,
+}
+
+impl EdgeHost {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HostState> {
+        self.state.lock().expect("edge host lock")
+    }
+}
+
+impl Host for EdgeHost {
+    fn object_get(&self, namespace: Namespace, key: &Hash) -> Lookup {
+        let mut state = self.lock();
+        if let Some(bytes) = state.cache.get(&(namespace, *key)) {
+            return Lookup::Found(bytes.clone());
+        }
+        if state.absent.contains(&(namespace, *key)) {
+            return Lookup::Absent;
+        }
+        state.unknowns.insert((namespace, *key));
+        Lookup::Unknown
+    }
+    fn object_put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+        if let Some(existing) = self.lock().cache.get(&(namespace, *key)) {
+            if existing != bytes {
+                return Err(StoreError::Corrupt { namespace, key: *key });
+            }
+            return Ok(());
+        }
+        self.store.put(namespace, key, bytes)?;
+        let mut state = self.lock();
+        state.absent.remove(&(namespace, *key));
+        state.fresh.insert((namespace, *key));
+        state.cache.insert((namespace, *key), bytes.to_vec());
+        Ok(())
+    }
+    fn object_fresh(&self, namespace: Namespace, key: &Hash) -> bool {
+        self.lock().fresh.contains(&(namespace, *key))
+    }
+    fn ref_get(&self, name: &str) -> Result<Option<Hash>, StoreError> {
+        self.store.get_ref(name)
+    }
+    fn ref_cas(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
+        self.store.compare_and_swap(name, expected, new)
+    }
+    fn ref_list(&self, prefix: &str) -> Result<Vec<(String, Hash)>, StoreError> {
+        self.store.list_refs(prefix)
+    }
+}
+
+pub struct Edge {
+    prng: Mutex<Prng>,
+    config: StepConfig,
+    state: Arc<Mutex<HostState>>,
+}
+
+pub type EdgeLand = Result<Result<LandOutcome, Refusal>, String>;
+
+impl Edge {
+    pub fn new(seed: u64, config: Config) -> Edge {
+        Edge {
+            prng: Mutex::new(Prng::new(seed ^ EDGE_SEED_MIX)),
+            config: StepConfig {
+                repo: config,
+                ..StepConfig::standard()
+            },
+            state: Arc::new(Mutex::new(HostState::default())),
+        }
+    }
+
+    fn chance(&self, per_mille: u64) -> bool {
+        self.prng.lock().expect("edge prng lock").chance(per_mille)
+    }
+
+    pub fn chosen(&self) -> bool {
+        self.chance(EDGE_LAND_PER_MILLE)
+    }
+
+    pub fn land(&self, store: &FaultStore, ref_name: &str, changeset: &Hash) -> EdgeLand {
+        let clear = self.chance(EDGE_CACHE_CLEAR_PER_MILLE);
+        {
+            let mut state = self.state.lock().expect("edge host lock");
+            if clear || state.cache.len() > EDGE_CACHE_OBJECTS_MAX {
+                state.cache.clear();
+            }
+            state.absent.clear();
+            state.fresh.clear();
+        }
+        let target = format!("/v1/land/{}/{}", percent_encode(ref_name, true), changeset.to_hex());
+        self.drive(store, &target)
+    }
+
+    fn drive(&self, store: &FaultStore, target: &str) -> EdgeLand {
+        for round in 0..=self.config.rounds_max {
+            let call = Call {
+                round,
+                probe: false,
+                method: "POST".to_string(),
+                target: target.to_string(),
+                body: Vec::new(),
+            };
+            let call = decode_call(&encode_call(&call), &self.config.limits).map_err(|error| format!("call codec: {error:?}"))?;
+            self.state.lock().expect("edge host lock").unknowns.clear();
+            let host = EdgeHost {
+                store: store.clone(),
+                state: Arc::clone(&self.state),
+            };
+            let encoded = encode_outcome(&step(host, &self.config, call));
+            let outcome = decode_outcome(&encoded, &self.config.limits).map_err(|error| format!("outcome codec: {error:?}"))?;
+            let needs = match outcome {
+                Outcome::Response(response) => {
+                    self.answered_from_given(response.status)?;
+                    return Ok(answer(&response.body, response.status, &self.config));
+                }
+                Outcome::Need(needs) => needs,
+            };
+            if needs.is_empty() {
+                return Err(format!("round {round} needs nothing yet does not answer"));
+            }
+            for (namespace, key) in needs {
+                let found = match store.get(namespace, &key) {
+                    Ok(found) => found,
+                    Err(error) => return Ok(Err(Refusal::Store(error))),
+                };
+                let mut state = self.state.lock().expect("edge host lock");
+                match found {
+                    Some(bytes) => state.cache.insert((namespace, key), bytes),
+                    None => state.absent.insert((namespace, key)).then_some(Vec::new()),
+                };
+            }
+        }
+        Err(format!("no answer within rounds_max {}", self.config.rounds_max))
+    }
+
+    fn answered_from_given(&self, status: u16) -> Result<(), String> {
+        let state = self.state.lock().expect("edge host lock");
+        let unexcused: Vec<_> = state
+            .unknowns
+            .iter()
+            .filter(|(namespace, key)| !state.excused(*namespace, key))
+            .collect();
+        if let Some((namespace, key)) = unexcused.first() {
+            return Err(format!(
+                "step answered {status} after reading {} objects it was never given, first {namespace:?} {key:?}",
+                unexcused.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn answer(body: &[u8], status: u16, config: &StepConfig) -> Result<LandOutcome, Refusal> {
+    let protocol = |what: String| Refusal::Store(StoreError::Protocol { what });
+    if status == 200 {
+        return decode_land(body).map_err(|error| protocol(format!("land: {error:?}")));
+    }
+    match decode_refusal(body, &config.limits) {
+        Ok(refusal) => Err(refusal),
+        Err(error) => Err(protocol(format!("refusal: {error:?}"))),
+    }
+}

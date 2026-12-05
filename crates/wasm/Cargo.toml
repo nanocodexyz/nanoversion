@@ -1,0 +1,15 @@
+[package]
+name = "nanoversion-wasm"
+description = "The nanoversion server as a resumable step machine for wasm32 hosts such as Cloudflare Workers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nanoversion-core = { path = "../core" }
+nanoversion-http = { path = "../http" }
+nanoversion-protocol = { path = "../protocol" }

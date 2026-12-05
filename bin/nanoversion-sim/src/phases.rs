@@ -218,7 +218,15 @@ impl Sim {
         }
         let landing = work.landing.expect("committed before land");
         let before = self.head();
-        let (result, counts) = self.op(|repo| repo.land(MAIN, &landing));
+        let (result, counts) = if self.edge.chosen() {
+            self.stats.edge_lands += 1;
+            let edge = std::sync::Arc::clone(&self.edge);
+            let (answered, counts) = self.op(|repo| edge.land(&repo.store, MAIN, &landing));
+            self.event(format!("land '{}' through the edge step machine", work.message));
+            (answered.map_err(|detail| self.violation(Invariant::Edge, detail))?, counts)
+        } else {
+            self.op(|repo| repo.land(MAIN, &landing))
+        };
         self.event(format!("land '{}': {result:?}", work.message));
         let mut mains = vec![before];
         mains.extend(self.fired.iter().map(|race| race.to));

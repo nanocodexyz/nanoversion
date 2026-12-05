@@ -33,7 +33,9 @@ name = "nanoversion-sim"
 version = "0.1.0"
 dependencies = [
  "nanoversion-core",
+ "nanoversion-protocol",
  "nanoversion-stores",
+ "nanoversion-wasm",
 ]
 
 [[package]]
@@ -42,6 +44,15 @@ version = "0.1.0"
 dependencies = [
  "nanoversion-core",
  "nanoversion-http",
+]
+
+[[package]]
+name = "nanoversion-wasm"
+version = "0.1.0"
+dependencies = [
+ "nanoversion-core",
+ "nanoversion-http",
+ "nanoversion-protocol",
 ]
 
 [[package]]
