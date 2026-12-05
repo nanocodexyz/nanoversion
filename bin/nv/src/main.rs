@@ -271,14 +271,22 @@ fn land(ref_name: Option<&str>) -> Result<(), NvError> {
     let local = work.scan()?;
     let mut tip = head;
     for pending in work.state.pending.clone() {
-        let LandOutcome::Landed {
-            changeset,
-            rebased,
-            attempts,
-            ..
-        } = work.server.land(&ref_name, &pending)?;
-        println!("landed {changeset} on {ref_name} (rebased {rebased}, attempts {attempts})");
-        tip = changeset;
+        match work.server.land(&ref_name, &pending) {
+            Ok(LandOutcome::Landed {
+                changeset,
+                rebased,
+                attempts,
+                ..
+            }) => {
+                println!("landed {changeset} on {ref_name} (rebased {rebased}, attempts {attempts})");
+                tip = changeset;
+            }
+            Err(nanoversion_core::Refusal::AlreadyPresent { onto }) => {
+                println!("{pending} already present upstream at {onto}");
+                tip = onto;
+            }
+            Err(refusal) => return Err(refusal.into()),
+        }
     }
     work.state.pending.clear();
     work.state.base = Some(head);
