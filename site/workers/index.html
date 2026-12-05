@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cloudflare Workers — nanoversion</title>
+  <meta name="description" content="Run nanoversion at the edge with zero servers to operate: the same Rust core compiled to wasm32, immutable objects in R2, one SQLite-backed Durable Object per repository as the land combiner, and Cloudflare's Cache API as the global CDN tier.">
+  <script>try{var t=localStorage.getItem("nv-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
+  <link rel="stylesheet" href="/ds/tokens.css">
+  <link rel="stylesheet" href="/ds/components.css">
+</head>
+<body>
+  <header class="nv-header">
+    <div class="nv-header-left">
+      <a class="nv-brand" href="/"><svg class="nv-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <rect x="4" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="4" y="10" width="4" height="4" fill="currentColor"/>
+  <rect class="nv-mark-accent" x="4" y="3" width="4" height="4" fill="var(--nv-accent)"/>
+  <line x1="6" y1="7" x2="6" y2="17" stroke="currentColor" stroke-width="2"/>
+  <path class="nv-mark-accent" d="M18 19V14L8 12" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <path class="nv-mark-accent" d="M18 11V7L8 5" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="16" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="16" y="9" width="4" height="4" fill="currentColor"/>
+</svg><span>nanoversion</span></a>
+      <nav class="nv-nav" aria-label="Site">
+        <a class="nv-nav-link" href="/"><span class="nv-ordinal">01 </span>Home</a>
+        <a class="nv-nav-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a>
+        <a class="nv-nav-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a>
+        <a class="nv-nav-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a>
+        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>API</a>
+        <a class="nv-nav-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a>
+        <a class="nv-nav-link" href="/workers/" aria-current="page"><span class="nv-ordinal">07 </span>Workers</a>
+        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">08 </span>Arch</a>
+        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Bench</a>
+        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contrib</a>
+        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">11 </span>DS</a>
+      </nav>
+    </div>
+    <div class="nv-header-actions">
+      <button class="nv-theme-btn" type="button" data-nv-theme aria-label="Switch color theme"><span class="nv-theme-prefix">Theme: </span><span data-nv-theme-mode>auto</span></button>
+    </div>
+  </header>
+  <div class="nv-shell"><aside class="nv-sidebar" aria-label="Documentation"><div class="nv-sidebar-group"><div class="nv-sidebar-heading">Documentation</div><ul class="nv-sidebar-list"><li><a class="nv-sidebar-link" href="/"><span class="nv-ordinal">01 </span>Home</a></li>
+          <li><a class="nv-sidebar-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a></li>
+          <li><a class="nv-sidebar-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a></li>
+          <li><a class="nv-sidebar-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a></li>
+          <li><a class="nv-sidebar-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a></li>
+          <li><a class="nv-sidebar-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a></li>
+          <li><a class="nv-sidebar-link" href="/workers/" aria-current="page"><span class="nv-ordinal">07 </span>Cloudflare Workers</a></li>
+          <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">08 </span>Architecture</a></li>
+          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Benchmarks</a></li>
+          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contributing</a></li>
+          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">11 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#edge-architecture">Edge architecture</a></li><li><a class="nv-toc-link" href="#bindings-workers-wrangler-toml">Bindings (workers/wrangler.toml)</a></li><li><a class="nv-toc-link" href="#run-locally">Run locally</a></li><li><a class="nv-toc-link" href="#deploy-to-cloudflare">Deploy to Cloudflare</a></li><li><a class="nv-toc-link" href="#durable-object-combiner-throughput">Durable Object combiner throughput</a></li><li><a class="nv-toc-link" href="#resumable-wasm32-step-machine-host-abi">Resumable wasm32 step machine &amp; Host ABI</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">07 · Edge</div><h1 class="nv-title">Cloudflare Workers<span class="nv-dot">.</span></h1><p class="nv-lead">Run nanoversion at the edge with zero servers to operate: the same Rust core compiled to wasm32, immutable objects in R2, one SQLite-backed Durable Object per repository as the land combiner, and Cloudflare's Cache API as the global CDN tier.</p><h2 id="edge-architecture">Edge architecture</h2>
+<p><code>workers/</code> speaks the exact HTTP protocol of <code>crates/protocol</code>, so <code>nv</code> clones, commits, rebases, queries history/blame, and lands against a Worker URL unchanged. Multi-repository routing is built in: <code>/v1/...</code> addresses repository <code>default</code>, and <code>/{repo}/v1/...</code> addresses any named repository (<code>nv clone http://host/{repo} copy</code> preserves the base path automatically).</p>
+<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Cloudflare Workers edge architecture (CDN + Worker + DO Combiner + R2)">
+  <div class="nv-diagram-bar">
+    <span class="nv-diagram-title">Cloudflare Workers edge architecture (CDN + Worker + DO Combiner + R2)</span>
+    <span class="nv-diagram-title">Click to zoom</span>
+  </div>
+  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Cloudflare Workers edge architecture (CDN + Worker + DO Combiner + R2)">
+    <svg class="nv-svg" viewBox="0 0 820 354" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Cloudflare Workers edge architecture diagram">
+  <defs>
+    <marker id="ew-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/></marker>
+    <marker id="ew-ref" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-ref)"/></marker>
+    <marker id="ew-tier" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-tier)"/></marker>
+  </defs>
+  <text x="16" y="22" font-size="11" class="s-tier" font-weight="700">OBJECT READ PATH (CDN CACHE TIER)</text>
+  <text x="16" y="196" font-size="11" class="s-ref" font-weight="700">REF &amp; LAND MUTATION PATH (1 DURABLE OBJECT PER REPO)</text>
+  <rect x="16" y="38" width="136" height="128" class="s-box"/>
+  <text x="28" y="60" font-size="12" font-weight="700">nv / Clients</text>
+  <text x="28" y="80" font-size="10" class="s-muted">/v1/... (default)</text>
+  <text x="28" y="96" font-size="10" class="s-muted">/{repo}/v1/...</text>
+  <line x1="28" y1="112" x2="140" y2="112" class="s-line"/>
+  <text x="28" y="130" font-size="10" class="s-muted">Unchanged nv CLI</text>
+  <text x="28" y="146" font-size="10" class="s-muted">(via plain HTTP or</text>
+  <text x="28" y="158" font-size="10" class="s-muted">local TLS proxy)</text>
+  <rect x="192" y="38" width="166" height="62" class="s-box-tier"/>
+  <text x="204" y="58" font-size="11" font-weight="700" class="s-tier">Cloudflare Cache API</text>
+  <text x="204" y="74" font-size="10">GET /v1/object, /v1/frame</text>
+  <text x="204" y="88" font-size="10" class="s-muted">immutable, 1y max-age</text>
+  <rect x="192" y="114" width="388" height="58" class="s-box-accent"/>
+  <text x="204" y="134" font-size="11" font-weight="700" class="s-accent">Stateless Worker Isolate (crates/wasm step machine)</text>
+  <text x="204" y="150" font-size="10">POST /v1/blob, /commit, /rebase, /merge, /frames · GET /diff, /history, /blame</text>
+  <text x="204" y="164" font-size="10" class="s-muted">Isolate cache: CACHE_BYTES_MAX (32 MiB) · async R2 need/replay loop</text>
+  <rect x="192" y="210" width="388" height="126" class="s-box-ref"/>
+  <text x="204" y="232" font-size="12" font-weight="700" class="s-ref">RepoObject Durable Object (idFromName(repo))</text>
+  <text x="204" y="250" font-size="10">Routes: GET /ref, /refs, /stats · POST /land, /ref, /write</text>
+  <text x="204" y="266" font-size="10">Combiner drains up to BATCH_CALLS_MAX (128) -> POST /v1/edge/round</text>
+  <text x="204" y="282" font-size="10" class="s-muted">Runs Repo::land_prepare + Repo::land_round inside wasm (0 Contended)</text>
+  <text x="204" y="298" font-size="10" class="s-muted">Two-pool cache: REPO_CACHE_BYTES_MAX (64 MiB; 75% for &lt;=1 KiB metadata)</text>
+  <text x="204" y="314" font-size="10" class="s-ref">1. Flush new objects to R2   2. Atomic SQLite storage put ref/{name}</text>
+  <text x="204" y="328" font-size="10" class="s-muted">3,108 lands/s (1 agent), 594 lands/s (128 agents, batch 128, 0 refused)</text>
+  <rect x="628" y="38" width="176" height="196" class="s-box"/>
+  <text x="640" y="60" font-size="12" font-weight="700">Cloudflare R2</text>
+  <text x="640" y="78" font-size="10" class="s-accent">binding: OBJECTS</text>
+  <text x="640" y="96" font-size="10" class="s-muted">nanoversion-objects</text>
+  <line x1="640" y1="110" x2="792" y2="110" class="s-line"/>
+  <text x="640" y="128" font-size="10">Key layout (S3-compat):</text>
+  <text x="640" y="144" font-size="10" class="s-tier">{repo}/{ns}/{hex}</text>
+  <text x="640" y="164" font-size="10" class="s-muted">Parallel batch reads</text>
+  <text x="640" y="180" font-size="10" class="s-muted">Flushed before any</text>
+  <text x="640" y="196" font-size="10" class="s-muted">ref update commits</text>
+  <text x="640" y="218" font-size="10" class="s-muted">Zero egress fees</text>
+  <rect x="628" y="254" width="176" height="82" class="s-box-ref"/>
+  <text x="640" y="276" font-size="11" font-weight="700" class="s-ref">DO SQLite Storage</text>
+  <text x="640" y="294" font-size="10">ref/{name} -> 32B hash</text>
+  <text x="640" y="310" font-size="10" class="s-muted">Loaded in memory;</text>
+  <text x="640" y="324" font-size="10" class="s-muted">1 put per batch</text>
+  <line x1="152" y1="68" x2="188" y2="68" class="s-line-tier" marker-end="url(#ew-tier)"/>
+  <line x1="152" y1="142" x2="188" y2="142" class="s-line-accent" marker-end="url(#ew-acc)"/>
+  <path d="M84,166 L84,272 L188,272" class="s-line-ref" marker-end="url(#ew-ref)"/>
+  <line x1="358" y1="68" x2="624" y2="68" class="s-line-tier" marker-end="url(#ew-tier)"/>
+  <text x="432" y="60" font-size="9" class="s-tier">CDN miss -> isolate -> R2</text>
+  <line x1="580" y1="142" x2="624" y2="142" class="s-line-accent" marker-end="url(#ew-acc)"/>
+  <path d="M580,236 L604,236 L604,200 L624,200" class="s-line-ref" marker-end="url(#ew-ref)"/>
+  <line x1="580" y1="296" x2="624" y2="296" class="s-line-ref" marker-end="url(#ew-ref)"/>
+</svg>
+  </button>
+  <figcaption class="nv-diagram-caption">Object GETs hit Cloudflare Cache API (global CDN tier), then isolate memory cache (32 MiB), then R2. Stateless queries and commits run the wasm32 step machine in any Worker isolate. Ref reads, lands, and writes route to the repo Durable Object (RepoObject), which combines up to 128 calls per batch before flushing to R2 and SQLite storage.</figcaption>
+</figure>
+<ul><li><strong>Global CDN cache tier:</strong> <code>GET /v1/object/{ns}/{hash}</code> and <code>GET /v1/frame/{ns}/{hash}</code> check Cloudflare's Cache API (<code>caches.default</code>) first, then the Worker isolate's in-memory cache (<code>CACHE_BYTES_MAX</code> = 32 MiB), then R2, returning <code>cache-control: public, max-age=31536000, immutable</code> and an ETag. R2 stores raw objects (the Worker serves raw frames on <code>/v1/frame</code> and <code>/v1/frames</code>).</li><li><strong>Stateless Worker isolates:</strong> <code>commit</code>, <code>rebase</code>, <code>merge</code>, <code>diff</code>, <code>history</code>, <code>blame</code>, <code>file</code>, <code>root-tree</code>, <code>merge-base</code>, <code>is-ancestor</code>, and <code>POST /v1/blob</code> execute in whichever isolate receives the request, flushing new objects to R2 before answering.</li><li><strong>One Durable Object per repo (<code>RepoObject</code>):</strong> <code>GET /v1/ref</code>, <code>GET /v1/refs</code>, <code>GET /v1/stats</code>, <code>POST /v1/land</code>, <code>POST /v1/ref</code>, and <code>POST /v1/write</code> route to <code>REPOS.idFromName(repo)</code>. Its <code>Combiner</code> queues up to <code>BATCH_CALLS_MAX</code> (128) mutation calls and executes them in a single step on internal route <code>/v1/edge/round</code> using core's <code>Repo::land_prepare</code> + <code>Repo::land_round</code>. Every staged ref swap succeeds (0 <code>Contended</code>), new objects flush to R2 <strong>before</strong> refs commit in one SQLite storage put, and a failed R2 write answers the whole batch with <code>503 Store</code> without moving any ref.</li><li><strong>Two-pool DO cache:</strong> <code>REPO_CACHE_BYTES_MAX</code> (64 MiB) dedicates 75% of its budget to objects &lt;= 1 KiB (changesets, derived pointers, ancestry, small trees) so skip-list lookups are not evicted by large trees.</li></ul>
+<h2 id="bindings-workers-wrangler-toml">Bindings (<code>workers/wrangler.toml</code>)</h2>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Binding</th><th>Kind</th><th>Purpose</th></tr></thead><tbody><tr><td><code>OBJECTS</code></td><td>R2 bucket <code>nanoversion-objects</code></td><td>Immutable objects stored at <code>{repo}/{namespace}/{hex}</code> (identical to S3 layout with repo as prefix)</td></tr>
+<tr><td><code>REPOS</code></td><td>Durable Object <code>RepoObject</code> (SQLite-backed)</td><td>Refs stored at <code>ref/{name}</code> + in-memory map + per-repo land combiner</td></tr>
+<tr><td><code>CACHE_BYTES_MAX</code></td><td>Var (<code>33554432</code>)</td><td>Object cache bound per Worker isolate (32 MiB)</td></tr>
+<tr><td><code>REPO_CACHE_BYTES_MAX</code></td><td>Var (<code>67108864</code>)</td><td>Object cache bound per Durable Object (64 MiB)</td></tr></tbody></table></div>
+<p>Wrangler runs <code>sh build.sh</code> automatically before <code>dev</code> and <code>deploy</code>, compiling <code>crates/wasm</code> for <code>wasm32-unknown-unknown</code> into <code>workers/build/nanoversion.wasm</code>.</p>
+<h2 id="run-locally">Run locally</h2>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Start local Workers dev server (local R2 + Durable Object emulation) and test with nv</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">cd workers</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">npm ci</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">npx wrangler dev --port 8787</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">printf 'put README.md 6\nhello\n\n' | nv write --server http://127.0.0.1:8787 --ref main -m seed</span></span>
+<span class="nv-cli-line nv-cli-out">committed ...</span>
+<span class="nv-cli-line nv-cli-ok">landed ... (rebased false, attempts 1)</span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv clone http://127.0.0.1:8787 copy</span></span>
+<span class="nv-cli-line nv-cli-out">cloned main at ...: 1 files, fetched 2 objects (...)</span></div>
+</div>
+<p>Run the full end-to-end Workers verification script from the repository root:</p>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">End-to-end test against local wrangler dev</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">./scripts/e2e-workers.sh</span></span>
+<span class="nv-cli-line nv-cli-ok">e2e-workers: PASS</span></div>
+</div>
+<p><code>scripts/e2e-workers.sh</code> tests clone, concurrent lands with server-side rebase inside <code>RepoObject</code>, a same-line conflict refusal, history and blame, a sparse clone, concurrent agents landing via <code>nv write</code>, and <code>GET /v1/stats</code> (which combines Durable Object <code>repo_*</code> counters and isolate <code>edge_*</code> counters).</p>
+<h2 id="deploy-to-cloudflare">Deploy to Cloudflare</h2>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Create the R2 bucket and deploy the Worker</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">cd workers</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">npm ci</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">npx wrangler login</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">npx wrangler r2 bucket create nanoversion-objects</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">npx wrangler deploy</span></span></div>
+</div>
+<aside class="nv-callout" data-tone="warning" aria-label="Warning">
+  <span class="nv-callout-label">Warning</span>
+  <div class="nv-callout-content"><p><code>nv</code> speaks plain HTTP only (Rust <code>std</code> has no TLS crate). Reach a deployed Worker through a route on a zone that does not force HTTPS, or through a lightweight TLS-terminating proxy on the client side.</p></div>
+</aside>
+<h2 id="durable-object-combiner-throughput">Durable Object combiner throughput</h2>
+<p>Measured with <code>npm run bench -- AGENTS LANDS</code> (<code>workers/bench/lands.ts</code>), driving the real <code>Combiner</code> and <code>nanoversion.wasm</code> under Node with an in-memory bucket (measuring the Durable Object's pure compute ceiling per repository). Each agent writes a 2-file change on its previous landed head so every land after the first rebases:</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th class="nv-num">agents</th><th class="nv-num">lands</th><th class="nv-num">lands/s</th><th class="nv-num">per land</th><th class="nv-num">calls per batch</th><th class="nv-num">store rounds per batch</th><th class="nv-num">refused</th><th class="nv-num">objects put per land</th></tr></thead><tbody><tr><td class="nv-num">1</td><td class="nv-num">2,000</td><td class="nv-num">3,108</td><td class="nv-num">322 µs</td><td class="nv-num">1</td><td class="nv-num">0</td><td class="nv-num">0</td><td class="nv-num">16</td></tr>
+<tr><td class="nv-num">128</td><td class="nv-num">20,480</td><td class="nv-num">594</td><td class="nv-num">1.7 ms</td><td class="nv-num">128</td><td class="nv-num">2.0</td><td class="nv-num">0</td><td class="nv-num">28.9</td></tr></tbody></table></div>
+<p>SHA-256 of the ~19 rewritten trees per land accounts for roughly a third of the time because <code>wasm32</code> has no hardware SHA instructions (unlike native x86 SHA extensions). Because one Durable Object is single-threaded, this is the single-ref ceiling at the edge; distinct repositories run in parallel Durable Objects.</p>
+<h2 id="resumable-wasm32-step-machine-host-abi">Resumable <code>wasm32</code> step machine &amp; Host ABI</h2>
+<p><code>crates/core</code> compiles for <code>wasm32-unknown-unknown</code> unchanged because it reads no clock, thread, disk, or network. Because Cloudflare Workers I/O (R2) is async while wasm execution is synchronous, <code>crates/wasm</code> (<code>nanoversion-wasm</code>) runs every request as a deterministic step machine over an <code>Overlay</code> store:</p>
+<ol><li>Host calls <code>nv_step(ptr, len)</code> with <code>(u32 round, str method, str target, bytes body)</code>.</li><li>Reads already in the host cache return immediately; missing reads record the needed <code>(namespace, hash)</code> and abort the step cleanly with outcome <code>1: Need [(ns, hash), ...]</code> (verified by the simulator's <code>Edge</code> invariant and <code>step-answers-on-miss</code> canary—a step never answers after a miss).</li><li>Round 0 asks for known inputs together (e.g. a land's changeset, a commit's parents and blobs). Derived data keyed by an unflushed changeset put in the current context skips R2 via <code>object_fresh</code>.</li><li>Host fetches all needed keys from R2 in parallel and invokes <code>nv_step</code> with <code>round + 1</code> until outcome <code>0: Response(status, headers, body)</code> is returned.</li></ol>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th><code>StepConfig::standard()</code></th><th>Value</th><th>Purpose</th></tr></thead><tbody><tr><td><code>needs_max</code></td><td><code>1,024</code></td><td>Max R2 keys requested in one round (<code>413 Full</code> if exceeded)</td></tr>
+<tr><td><code>rounds_max</code></td><td><code>64</code></td><td>Max step rounds for a single stateless request</td></tr>
+<tr><td><code>round_rounds_max</code></td><td><code>1,024</code></td><td>Max step rounds for a batched DO <code>/v1/edge/round</code> call</td></tr>
+<tr><td><code>limits.objects_response_bytes_max</code></td><td><code>32 MiB</code></td><td>Response batch cap inside Workers</td></tr></tbody></table></div>
+<p><strong>Raw Host ABI (zero bindings crate):</strong></p>
+<ul><li><strong>Exports:</strong> <code>memory</code>, <code>nv_alloc(bytes)</code>, <code>nv_free(ptr, bytes)</code>, <code>nv_step(ptr, bytes)</code>, <code>nv_unavailable(ptr, bytes)</code>.</li><li><strong>Imports (module <code>nv</code>):</strong> <code>object_get(ns, key) -&gt; i64</code> (length, <code>-1</code> not fetched, <code>-2</code> absent), <code>object_take(out)</code>, <code>object_put(ns, key, ptr, len) -&gt; i32</code>, <code>object_fresh(ns, key) -&gt; i32</code>, <code>ref_get(name, len, out) -&gt; i32</code>, <code>ref_cas(name, len, expected_or_0, new) -&gt; i32</code>, <code>ref_list(prefix, len) -&gt; i64</code>, <code>ref_take(out)</code>.</li><li><strong>Namespace codes:</strong> <code>1</code> = blob, <code>2</code> = changeset, <code>3</code> = tree, <code>256 + kind</code> = <code>Derived(kind)</code>.</li></ul><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/workers/">Workers</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
+  <script src="/ds/nv.js" defer></script>
+</body>
+</html>

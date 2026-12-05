@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Architecture — nanoversion</title>
-  <meta name="description" content="System diagrams for the identical-RPC checkout tier chain, lock-free server-side land loop, and immutable + derived data model, plus workspace crate boundaries.">
+  <meta name="description" content="Inline SVG diagrams of the compressed-frame tier chain, per-ref land combining, Cloudflare Workers edge stack, fallback land loop, and data model—plus workspace crates and TigerStyle bounds.">
   <script>try{var t=localStorage.getItem("nv-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
   <link rel="stylesheet" href="/ds/tokens.css">
   <link rel="stylesheet" href="/ds/components.css">
@@ -27,12 +27,13 @@
         <a class="nv-nav-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a>
         <a class="nv-nav-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a>
         <a class="nv-nav-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a>
-        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a>
+        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>API</a>
         <a class="nv-nav-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a>
-        <a class="nv-nav-link" href="/architecture/" aria-current="page"><span class="nv-ordinal">07 </span>Architecture</a>
-        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a>
-        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a>
-        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">10 </span>DS</a>
+        <a class="nv-nav-link" href="/workers/"><span class="nv-ordinal">07 </span>Workers</a>
+        <a class="nv-nav-link" href="/architecture/" aria-current="page"><span class="nv-ordinal">08 </span>Arch</a>
+        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Bench</a>
+        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contrib</a>
+        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">11 </span>DS</a>
       </nav>
     </div>
     <div class="nv-header-actions">
@@ -45,91 +46,220 @@
           <li><a class="nv-sidebar-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a></li>
           <li><a class="nv-sidebar-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a></li>
           <li><a class="nv-sidebar-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a></li>
-          <li><a class="nv-sidebar-link" href="/architecture/" aria-current="page"><span class="nv-ordinal">07 </span>Architecture</a></li>
-          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a></li>
-          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a></li>
-          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">10 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#the-tier-chain">The tier chain</a></li><li><a class="nv-toc-link" href="#the-land-path">The land path</a></li><li><a class="nv-toc-link" href="#the-data-model">The data model</a></li><li><a class="nv-toc-link" href="#workspace-crate-map">Workspace crate map</a></li><li><a class="nv-toc-link" href="#core-tigerstyle-bounds-config-standard">Core TigerStyle bounds (Config::standard())</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">07 · Internals</div><h1 class="nv-title">Architecture<span class="nv-dot">.</span></h1><p class="nv-lead">System diagrams for the identical-RPC checkout tier chain, lock-free server-side land loop, and immutable + derived data model, plus workspace crate boundaries.</p><h2 id="the-tier-chain">The tier chain</h2>
-<p>Clients never negotiate have/want commit graphs. Every object read asks for an immutable <code>(namespace, hash)</code> through a strict tier hierarchy that isolates failure domains: per-node <code>daemon</code> -&gt; regional <code>cache</code> -&gt; stateless authoritative <code>serve</code> -&gt; backing store. Mutations and metadata queries bypass the caches and go directly to any <code>serve</code> instance.</p>
-<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Identical-RPC object tiers and mutation path">
+          <li><a class="nv-sidebar-link" href="/workers/"><span class="nv-ordinal">07 </span>Cloudflare Workers</a></li>
+          <li><a class="nv-sidebar-link" href="/architecture/" aria-current="page"><span class="nv-ordinal">08 </span>Architecture</a></li>
+          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Benchmarks</a></li>
+          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contributing</a></li>
+          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">11 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#the-tier-chain-compressed-frames-segment-daemon">The tier chain (compressed frames + segment daemon)</a></li><li><a class="nv-toc-link" href="#per-ref-land-combining">Per-ref land combining</a></li><li><a class="nv-toc-link" href="#edge-architecture-cloudflare-workers">Edge architecture (Cloudflare Workers)</a></li><li><a class="nv-toc-link" href="#fallback-single-candidate-land-path">Fallback single-candidate land path</a></li><li><a class="nv-toc-link" href="#the-data-model">The data model</a></li><li><a class="nv-toc-link" href="#workspace-crate-map">Workspace crate map</a></li><li><a class="nv-toc-link" href="#core-combiner-tigerstyle-bounds">Core &amp; Combiner TigerStyle bounds</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">08 · Internals</div><h1 class="nv-title">Architecture<span class="nv-dot">.</span></h1><p class="nv-lead">Inline SVG diagrams of the compressed-frame tier chain, per-ref land combining, Cloudflare Workers edge stack, fallback land loop, and data model—plus workspace crates and TigerStyle bounds.</p><h2 id="the-tier-chain-compressed-frames-segment-daemon">The tier chain (compressed frames + segment daemon)</h2>
+<p>Every object read asks for an immutable <code>(namespace, hash)</code> as a self-contained frame through a strict failure-isolating hierarchy: per-node segment <code>daemon</code> -&gt; regional memory <code>cache</code> -&gt; stateless authoritative <code>serve</code> -&gt; backing store. Mutations and queries go directly to any <code>serve</code> instance.</p>
+<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Identical-RPC frame tiers and mutation path">
   <div class="nv-diagram-bar">
-    <span class="nv-diagram-title">Identical-RPC object tiers and mutation path</span>
+    <span class="nv-diagram-title">Identical-RPC frame tiers and mutation path</span>
     <span class="nv-diagram-title">Click to zoom</span>
   </div>
-  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Identical-RPC object tiers and mutation path">
-    <svg class="nv-svg" viewBox="0 0 820 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tier chain architecture diagram">
+  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Identical-RPC frame tiers and mutation path">
+    <svg class="nv-svg" viewBox="0 0 820 336" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tier chain architecture diagram">
   <defs>
-    <marker id="arr-tier" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0,1 L9,5 L0,9 z" fill="var(--nv-tier)"/>
-    </marker>
-    <marker id="arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/>
-    </marker>
-    <marker id="arr-ref" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0,1 L9,5 L0,9 z" fill="var(--nv-ref)"/>
-    </marker>
+    <marker id="arr-tier" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-tier)"/></marker>
+    <marker id="arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/></marker>
+    <marker id="arr-ref" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-ref)"/></marker>
   </defs>
-  <text x="16" y="24" font-size="11" class="s-tier" font-weight="700">WANT-ONLY OBJECT PATH (GET /v1/object/..., POST /v1/objects)</text>
-  <text x="16" y="218" font-size="11" class="s-accent" font-weight="700">MUTATIONS &amp; QUERIES (commit, land, rebase, diff, history, blame, write)</text>
-  <rect x="16" y="42" width="150" height="126" class="s-box"/>
-  <text x="28" y="64" font-size="12" font-weight="700">Clients &amp; CI</text>
-  <text x="28" y="84" font-size="11" class="s-muted">nv CLI (sparse)</text>
-  <text x="28" y="100" font-size="11" class="s-muted">CI / no-checkout</text>
-  <text x="28" y="116" font-size="11" class="s-muted">Agent swarms</text>
-  <line x1="28" y1="130" x2="154" y2="130" class="s-line"/>
-  <text x="28" y="148" font-size="10" class="s-muted">.nv/cache (256 MiB)</text>
-  <text x="28" y="160" font-size="10" class="s-muted">verifies SHA-256</text>
-  <rect x="214" y="42" width="166" height="126" class="s-box-tier"/>
-  <text x="226" y="64" font-size="12" font-weight="700" class="s-tier">nv-server daemon</text>
-  <text x="226" y="84" font-size="11">Per-node on-disk LRU</text>
-  <text x="226" y="100" font-size="11" class="s-muted">Coalesces in-flight</text>
-  <text x="226" y="116" font-size="11" class="s-muted">misses into 1 fetch</text>
-  <line x1="226" y1="130" x2="368" y2="130" class="s-line"/>
-  <text x="226" y="148" font-size="10" class="s-tier">99.97% warm hit rate</text>
-  <text x="226" y="160" font-size="10" class="s-muted">GET /v1/stats, /health</text>
-  <rect x="428" y="42" width="166" height="126" class="s-box-tier"/>
-  <text x="440" y="64" font-size="12" font-weight="700" class="s-tier">nv-server cache</text>
-  <text x="440" y="84" font-size="11">Regional memory LRU</text>
-  <text x="440" y="100" font-size="11" class="s-muted">Isolates serve from</text>
-  <text x="440" y="116" font-size="11" class="s-muted">checkout bursts</text>
-  <line x1="440" y1="130" x2="582" y2="130" class="s-line"/>
-  <text x="440" y="148" font-size="10" class="s-tier">1 - 1/nodes hit rate</text>
-  <text x="440" y="160" font-size="10" class="s-muted">identical object RPC</text>
-  <rect x="642" y="42" width="162" height="170" class="s-box-accent"/>
-  <text x="654" y="64" font-size="12" font-weight="700" class="s-accent">nv-server serve</text>
-  <text x="654" y="84" font-size="11">Stateless fleet</text>
-  <text x="654" y="100" font-size="11" class="s-muted">Object endpoints</text>
-  <text x="654" y="116" font-size="11" class="s-muted">Commit / Rebase</text>
-  <text x="654" y="132" font-size="11" class="s-muted">Land / Merge / Diff</text>
-  <text x="654" y="148" font-size="11" class="s-muted">History / Blame</text>
-  <line x1="654" y1="164" x2="792" y2="164" class="s-line"/>
-  <text x="654" y="182" font-size="10" class="s-accent">Derives trees lazily</text>
-  <text x="654" y="196" font-size="10" class="s-muted">No local repo state</text>
+  <text x="16" y="22" font-size="11" class="s-tier" font-weight="700">WANT-ONLY FRAME &amp; OBJECT PATH (POST /v1/frames, GET /v1/frame, /v1/objects)</text>
+  <text x="16" y="224" font-size="11" class="s-accent" font-weight="700">MUTATIONS &amp; QUERIES (commit, land via combiner, rebase, diff, history, blame, write)</text>
+  <rect x="16" y="38" width="150" height="134" class="s-box"/>
+  <text x="28" y="60" font-size="12" font-weight="700">Clients &amp; CI</text>
+  <text x="28" y="79" font-size="11" class="s-muted">nv CLI (sparse)</text>
+  <text x="28" y="95" font-size="11" class="s-muted">Unframer + dict</text>
+  <text x="28" y="111" font-size="11" class="s-muted">Agent swarms</text>
+  <line x1="28" y1="126" x2="154" y2="126" class="s-line"/>
+  <text x="28" y="144" font-size="10" class="s-muted">.nv/cache (256 MiB)</text>
+  <text x="28" y="158" font-size="10" class="s-muted">verifies SHA-256</text>
+  <rect x="214" y="38" width="166" height="134" class="s-box-tier"/>
+  <text x="226" y="60" font-size="12" font-weight="700" class="s-tier">nv-server daemon</text>
+  <text x="226" y="79" font-size="11">Segment files (.seg)</text>
+  <text x="226" y="95" font-size="11" class="s-muted">1 pread hit, CRC-32</text>
+  <text x="226" y="111" font-size="11" class="s-muted">Coalesces misses</text>
+  <line x1="226" y1="126" x2="368" y2="126" class="s-line"/>
+  <text x="226" y="144" font-size="10" class="s-tier">99.99% warm hit rate</text>
+  <text x="226" y="158" font-size="10" class="s-muted">--verify off default</text>
+  <rect x="428" y="38" width="166" height="134" class="s-box-tier"/>
+  <text x="440" y="60" font-size="12" font-weight="700" class="s-tier">nv-server cache</text>
+  <text x="440" y="79" font-size="11">Regional memory LRU</text>
+  <text x="440" y="95" font-size="11" class="s-muted">Opaque frame cache</text>
+  <text x="440" y="111" font-size="11" class="s-muted">Isolates serve fleet</text>
+  <line x1="440" y1="126" x2="582" y2="126" class="s-line"/>
+  <text x="440" y="144" font-size="10" class="s-tier">99.00% @ 100 nodes</text>
+  <text x="440" y="158" font-size="10" class="s-muted">--verify on default</text>
+  <rect x="642" y="38" width="162" height="176" class="s-box-accent"/>
+  <text x="654" y="60" font-size="12" font-weight="700" class="s-accent">nv-server serve</text>
+  <text x="654" y="79" font-size="11">FramedStore + dict</text>
+  <text x="654" y="95" font-size="11" class="s-muted">Per-ref combiner</text>
+  <text x="654" y="111" font-size="11" class="s-muted">LZ77 + 12b Huffman</text>
+  <text x="654" y="127" font-size="11" class="s-muted">Tree deltas (d&lt;=16)</text>
+  <text x="654" y="143" font-size="11" class="s-muted">Diff/History/Blame</text>
+  <line x1="654" y1="158" x2="792" y2="158" class="s-line"/>
+  <text x="654" y="176" font-size="10" class="s-accent">59.2 MiB wire frames</text>
+  <text x="654" y="192" font-size="10" class="s-muted">Stateless over store</text>
   <line x1="166" y1="102" x2="210" y2="102" class="s-line-tier" marker-end="url(#arr-tier)"/>
   <line x1="380" y1="102" x2="424" y2="102" class="s-line-tier" marker-end="url(#arr-tier)"/>
   <line x1="594" y1="102" x2="638" y2="102" class="s-line-tier" marker-end="url(#arr-tier)"/>
   <text x="172" y="94" font-size="9" class="s-tier">miss</text>
   <text x="386" y="94" font-size="9" class="s-tier">miss</text>
   <text x="600" y="94" font-size="9" class="s-tier">miss</text>
-  <path d="M90,168 L90,236 L618,236 L618,188 L638,188" class="s-line-accent" marker-end="url(#arr-acc)"/>
-  <text x="102" y="250" font-size="10" class="s-accent">POST /v1/blob, /v1/commit, /v1/land, /v1/write, GET /v1/diff, /v1/history, /v1/blame</text>
-  <rect x="428" y="266" width="376" height="50" class="s-box-ref"/>
-  <text x="442" y="287" font-size="12" font-weight="700" class="s-ref">ObjectStore (immutable puts) + RefStore (CAS)</text>
-  <text x="442" y="305" font-size="11" class="s-muted">memory | dir: | log: | shards: | s3:// | postgres:// | Cloudflare</text>
-  <line x1="723" y1="212" x2="723" y2="262" class="s-line-ref" marker-end="url(#arr-ref)"/>
-  <text x="731" y="244" font-size="10" class="s-ref">put / CAS</text>
+  <path d="M90,172 L90,242 L618,242 L618,192 L638,192" class="s-line-accent" marker-end="url(#arr-acc)"/>
+  <text x="102" y="256" font-size="10" class="s-accent">POST /v1/blob, /v1/commit, /v1/land, /v1/write, GET /v1/diff, /v1/history, /v1/blame</text>
+  <rect x="380" y="272" width="424" height="50" class="s-box-ref"/>
+  <text x="394" y="293" font-size="12" font-weight="700" class="s-ref">ObjectStore (immutable frames) + RefStore (CAS)</text>
+  <text x="394" y="311" font-size="11" class="s-muted">memory | dir: | log: | shards: | s3:// | postgres:// | Cloudflare R2+DO</text>
+  <line x1="723" y1="214" x2="723" y2="268" class="s-line-ref" marker-end="url(#arr-ref)"/>
+  <text x="731" y="248" font-size="10" class="s-ref">put / CAS</text>
 </svg>
   </button>
-  <figcaption class="nv-diagram-caption">Clients ask for immutable objects by hash through per-node daemon -&gt; regional cache -&gt; authoritative serve. Mutations and metadata queries go straight to any stateless serve instance over the shared ObjectStore and RefStore.</figcaption>
+  <figcaption class="nv-diagram-caption">Clients fetch compressed self-contained frames by hash through per-node segment daemon (99.99% warm) -&gt; regional cache (99.00% at 100 nodes) -&gt; authoritative serve (59.2 MiB full checkout vs 128.2 MiB git pack). Mutations go directly to any stateless serve process.</figcaption>
 </figure>
-<ul><li><strong>Identical RPC surface:</strong> <code>serve_objects</code> in <code>crates/protocol/src/source.rs</code> powers <code>GET /v1/object/{ns}/{hash}</code> and <code>POST /v1/objects</code> across all three roles, so clients never need to know how many cache hops sit upstream.</li><li><strong>Request coalescing:</strong> Both <code>cache</code> and <code>daemon</code> track in-flight keys in a leader/follower table (<code>Tier::claim</code>). If 64 workers on a node request the same tree or blob simultaneously on a cold cache, only one leader fetches it upstream and wakes the 63 waiters.</li><li><strong>End-to-end integrity:</strong> <code>verify()</code> checks SHA-256 against the requested key for <code>Blob</code>, <code>Tree</code>, and <code>Changeset</code> objects at the boundary. Derived objects are deterministic functions keyed by changeset ID.</li></ul>
-<h2 id="the-land-path">The land path</h2>
-<p>There is no global repository lock and no serialized merge queue in the core protocol. Agents commit against whatever base they hold and submit to <code>POST /v1/land/{ref}/{changeset}</code>.</p>
-<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Lock-free server-side land path">
+<ul><li><strong>Identical RPC surface:</strong> <code>serve_objects</code> in <code>crates/protocol/src/source.rs</code> powers <code>GET /v1/frame/{ns}/{hash}</code>, <code>POST /v1/frames</code>, <code>GET /v1/object/{ns}/{hash}</code>, and <code>POST /v1/objects</code> across all tiers.</li><li><strong>Segment-file daemon:</strong> <code>bin/nv-server/src/segments.rs</code> appends frames with CRC-32 checksums into <code>DIR/NNNN.seg</code> (rolled at <code>--segment-bytes-max</code>, default 64 MiB), serves hits in one <code>pread</code>, evicts whole segments LRU, and truncates torn tails on restart—cutting cold full-checkout daemon CPU from 3.5 s to 1.6 s and warm full-checkout CPU to 180 ms (below git's 620 ms).</li><li><strong>Request coalescing:</strong> Both <code>cache</code> and <code>daemon</code> coalesce concurrent in-flight misses for the same key into a single upstream batch fetch.</li></ul>
+<h2 id="per-ref-land-combining">Per-ref land combining</h2>
+<p>To eliminate CAS contention at 128 to 1,024+ concurrent agents on one hot ref without sacrificing multi-server correctness, <code>nv-server serve</code> runs a per-ref <code>Combiner</code> lane (enabled by default via <code>--land-combiner on</code>):</p>
+<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Per-ref land combining (one CAS per batch)">
   <div class="nv-diagram-bar">
-    <span class="nv-diagram-title">Lock-free server-side land path</span>
+    <span class="nv-diagram-title">Per-ref land combining (one CAS per batch)</span>
     <span class="nv-diagram-title">Click to zoom</span>
   </div>
-  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Lock-free server-side land path">
+  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Per-ref land combining (one CAS per batch)">
+    <svg class="nv-svg" viewBox="0 0 820 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Per-ref land combining diagram">
+  <defs>
+    <marker id="lc-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/></marker>
+    <marker id="lc-ref" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-ref)"/></marker>
+    <marker id="lc-tier" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-tier)"/></marker>
+    <marker id="lc-mut" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-middle)"/></marker>
+  </defs>
+  <text x="16" y="22" font-size="11" class="s-muted" font-weight="700">CALLER WORKER THREADS (PARALLEL)</text>
+  <text x="242" y="22" font-size="11" class="s-tier" font-weight="700">PER-REF COMBINER LANE (1 THREAD / REF)</text>
+  <text x="646" y="22" font-size="11" class="s-ref" font-weight="700">STORE &amp; ASYNC HISTORY</text>
+  <rect x="16" y="38" width="184" height="58" class="s-box"/>
+  <text x="28" y="58" font-size="11" font-weight="700">Agent 1..N (up to 1,024)</text>
+  <text x="28" y="74" font-size="10" class="s-muted">commit_for_land (no trees)</text>
+  <text x="28" y="88" font-size="10" class="s-accent">Repo::land_prepare()</text>
+  <rect x="16" y="114" width="184" height="58" class="s-box"/>
+  <text x="28" y="134" font-size="11" font-weight="700">Fast-path refusals</text>
+  <text x="28" y="150" font-size="10" class="s-danger">409 Conflict (isolated)</text>
+  <text x="28" y="164" font-size="10" class="s-tier">409 AlreadyPresent</text>
+  <rect x="16" y="190" width="184" height="62" class="s-box-surface"/>
+  <text x="28" y="210" font-size="11" font-weight="700">Bounded Mailbox</text>
+  <text x="28" y="226" font-size="10" class="s-muted">mailbox_lands_max: 4096</text>
+  <text x="28" y="242" font-size="10" class="s-muted">lanes_max: 1024 (413 Full)</text>
+  <line x1="108" y1="96" x2="108" y2="110" class="s-line-dash" marker-end="url(#lc-mut)"/>
+  <path d="M200,66 L218,66 L218,220 L204,220" class="s-line-accent" marker-end="url(#lc-acc)"/>
+  <rect x="242" y="38" width="366" height="214" class="s-box-tier"/>
+  <text x="256" y="60" font-size="12" font-weight="700" class="s-tier">Repo::land_round (drain &lt;= 512 prepared)</text>
+  <text x="256" y="80" font-size="10">1. Read head once; check LandLog (1024 heads) for overlap</text>
+  <text x="256" y="96" font-size="10" class="s-muted">   Reuse prepared candidate if disjoint; else re-resolve against head</text>
+  <text x="256" y="116" font-size="10">2. Stack disjoint candidates: cs_1 -> cs_2 -> ... -> cs_k (top)</text>
+  <text x="256" y="132" font-size="10" class="s-muted">   Overlapping candidate defers to next round; conflict refused alone</text>
+  <text x="256" y="152" font-size="10" class="s-accent">3. One union root-tree rewrite via TreeCache (65,536 entries)</text>
+  <text x="256" y="168" font-size="10" class="s-muted">   Lane overlay cache (65,536 objects) + decoded ancestry map</text>
+  <line x1="256" y1="184" x2="594" y2="184" class="s-line"/>
+  <text x="256" y="204" font-size="10" class="s-accent">0 Contended · 0 CAS retries at 128 &amp; 1,024 agents on one hot ref</text>
+  <text x="256" y="220" font-size="10" class="s-muted">Intermediate trees &amp; pending history derive lazily if queried early</text>
+  <text x="256" y="236" font-size="10" class="s-muted">Lost CAS (multi-server race) keeps resolved stack for next round</text>
+  <line x1="200" y1="220" x2="238" y2="220" class="s-line-tier" marker-end="url(#lc-tier)"/>
+  <rect x="646" y="38" width="158" height="98" class="s-box-ref"/>
+  <text x="658" y="60" font-size="12" font-weight="700" class="s-ref">1 RefStore CAS</text>
+  <text x="658" y="80" font-size="10">CAS(ref, head, top)</text>
+  <text x="658" y="96" font-size="10" class="s-muted">Advances whole stack</text>
+  <text x="658" y="112" font-size="10" class="s-muted">Replies per caller:</text>
+  <text x="658" y="126" font-size="10" class="s-accent">(cs_i, prev_i)</text>
+  <rect x="646" y="160" width="158" height="92" class="s-box-accent"/>
+  <text x="658" y="182" font-size="12" font-weight="700" class="s-accent">History Thread</text>
+  <text x="658" y="200" font-size="10">Repo::derive_history</text>
+  <text x="658" y="216" font-size="10" class="s-muted">Channel cap: 64 jobs</text>
+  <text x="658" y="232" font-size="10" class="s-muted">1 union history tree</text>
+  <text x="658" y="246" font-size="10" class="s-muted">rewrite off the lane</text>
+  <line x1="608" y1="86" x2="642" y2="86" class="s-line-ref" marker-end="url(#lc-ref)"/>
+  <line x1="608" y1="206" x2="642" y2="206" class="s-line-accent" marker-end="url(#lc-acc)"/>
+  <rect x="16" y="276" width="788" height="46" class="s-box"/>
+  <text x="30" y="296" font-size="11" font-weight="700">Multi-server routing: clients hash(ref) mod N servers so one ref meets in one lane; different refs land in parallel.</text>
+  <text x="30" y="313" font-size="10" class="s-muted">Even without routing, CAS keeps every server correct over one shared store (log:, S3, Postgres, or shards:).</text>
+</svg>
+  </button>
+  <figcaption class="nv-diagram-caption">Concurrent agents resolve against the current head in parallel (Repo::land_prepare), then enqueue into the ref lane mailbox. Repo::land_round stacks up to land_batch_max (512) disjoint candidates, performs one root tree rewrite, advances the ref with one CAS, and hands history derivation to a background thread.</figcaption>
+</figure>
+<h2 id="edge-architecture-cloudflare-workers">Edge architecture (Cloudflare Workers)</h2>
+<p>The same Rust core compiles to <code>wasm32-unknown-unknown</code> (<code>crates/wasm</code>) and runs on Cloudflare Workers with Cloudflare's Cache API as the CDN tier, R2 as the immutable object store, and one SQLite-backed Durable Object per repository acting as the land combiner. See <a href="/workers/">Cloudflare Workers</a> for setup and deploy steps.</p>
+<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Cloudflare Workers edge architecture (CDN + Worker + DO Combiner + R2)">
+  <div class="nv-diagram-bar">
+    <span class="nv-diagram-title">Cloudflare Workers edge architecture (CDN + Worker + DO Combiner + R2)</span>
+    <span class="nv-diagram-title">Click to zoom</span>
+  </div>
+  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Cloudflare Workers edge architecture (CDN + Worker + DO Combiner + R2)">
+    <svg class="nv-svg" viewBox="0 0 820 354" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Cloudflare Workers edge architecture diagram">
+  <defs>
+    <marker id="ew-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/></marker>
+    <marker id="ew-ref" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-ref)"/></marker>
+    <marker id="ew-tier" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-tier)"/></marker>
+  </defs>
+  <text x="16" y="22" font-size="11" class="s-tier" font-weight="700">OBJECT READ PATH (CDN CACHE TIER)</text>
+  <text x="16" y="196" font-size="11" class="s-ref" font-weight="700">REF &amp; LAND MUTATION PATH (1 DURABLE OBJECT PER REPO)</text>
+  <rect x="16" y="38" width="136" height="128" class="s-box"/>
+  <text x="28" y="60" font-size="12" font-weight="700">nv / Clients</text>
+  <text x="28" y="80" font-size="10" class="s-muted">/v1/... (default)</text>
+  <text x="28" y="96" font-size="10" class="s-muted">/{repo}/v1/...</text>
+  <line x1="28" y1="112" x2="140" y2="112" class="s-line"/>
+  <text x="28" y="130" font-size="10" class="s-muted">Unchanged nv CLI</text>
+  <text x="28" y="146" font-size="10" class="s-muted">(via plain HTTP or</text>
+  <text x="28" y="158" font-size="10" class="s-muted">local TLS proxy)</text>
+  <rect x="192" y="38" width="166" height="62" class="s-box-tier"/>
+  <text x="204" y="58" font-size="11" font-weight="700" class="s-tier">Cloudflare Cache API</text>
+  <text x="204" y="74" font-size="10">GET /v1/object, /v1/frame</text>
+  <text x="204" y="88" font-size="10" class="s-muted">immutable, 1y max-age</text>
+  <rect x="192" y="114" width="388" height="58" class="s-box-accent"/>
+  <text x="204" y="134" font-size="11" font-weight="700" class="s-accent">Stateless Worker Isolate (crates/wasm step machine)</text>
+  <text x="204" y="150" font-size="10">POST /v1/blob, /commit, /rebase, /merge, /frames · GET /diff, /history, /blame</text>
+  <text x="204" y="164" font-size="10" class="s-muted">Isolate cache: CACHE_BYTES_MAX (32 MiB) · async R2 need/replay loop</text>
+  <rect x="192" y="210" width="388" height="126" class="s-box-ref"/>
+  <text x="204" y="232" font-size="12" font-weight="700" class="s-ref">RepoObject Durable Object (idFromName(repo))</text>
+  <text x="204" y="250" font-size="10">Routes: GET /ref, /refs, /stats · POST /land, /ref, /write</text>
+  <text x="204" y="266" font-size="10">Combiner drains up to BATCH_CALLS_MAX (128) -> POST /v1/edge/round</text>
+  <text x="204" y="282" font-size="10" class="s-muted">Runs Repo::land_prepare + Repo::land_round inside wasm (0 Contended)</text>
+  <text x="204" y="298" font-size="10" class="s-muted">Two-pool cache: REPO_CACHE_BYTES_MAX (64 MiB; 75% for &lt;=1 KiB metadata)</text>
+  <text x="204" y="314" font-size="10" class="s-ref">1. Flush new objects to R2   2. Atomic SQLite storage put ref/{name}</text>
+  <text x="204" y="328" font-size="10" class="s-muted">3,108 lands/s (1 agent), 594 lands/s (128 agents, batch 128, 0 refused)</text>
+  <rect x="628" y="38" width="176" height="196" class="s-box"/>
+  <text x="640" y="60" font-size="12" font-weight="700">Cloudflare R2</text>
+  <text x="640" y="78" font-size="10" class="s-accent">binding: OBJECTS</text>
+  <text x="640" y="96" font-size="10" class="s-muted">nanoversion-objects</text>
+  <line x1="640" y1="110" x2="792" y2="110" class="s-line"/>
+  <text x="640" y="128" font-size="10">Key layout (S3-compat):</text>
+  <text x="640" y="144" font-size="10" class="s-tier">{repo}/{ns}/{hex}</text>
+  <text x="640" y="164" font-size="10" class="s-muted">Parallel batch reads</text>
+  <text x="640" y="180" font-size="10" class="s-muted">Flushed before any</text>
+  <text x="640" y="196" font-size="10" class="s-muted">ref update commits</text>
+  <text x="640" y="218" font-size="10" class="s-muted">Zero egress fees</text>
+  <rect x="628" y="254" width="176" height="82" class="s-box-ref"/>
+  <text x="640" y="276" font-size="11" font-weight="700" class="s-ref">DO SQLite Storage</text>
+  <text x="640" y="294" font-size="10">ref/{name} -> 32B hash</text>
+  <text x="640" y="310" font-size="10" class="s-muted">Loaded in memory;</text>
+  <text x="640" y="324" font-size="10" class="s-muted">1 put per batch</text>
+  <line x1="152" y1="68" x2="188" y2="68" class="s-line-tier" marker-end="url(#ew-tier)"/>
+  <line x1="152" y1="142" x2="188" y2="142" class="s-line-accent" marker-end="url(#ew-acc)"/>
+  <path d="M84,166 L84,272 L188,272" class="s-line-ref" marker-end="url(#ew-ref)"/>
+  <line x1="358" y1="68" x2="624" y2="68" class="s-line-tier" marker-end="url(#ew-tier)"/>
+  <text x="432" y="60" font-size="9" class="s-tier">CDN miss -> isolate -> R2</text>
+  <line x1="580" y1="142" x2="624" y2="142" class="s-line-accent" marker-end="url(#ew-acc)"/>
+  <path d="M580,236 L604,236 L604,200 L624,200" class="s-line-ref" marker-end="url(#ew-ref)"/>
+  <line x1="580" y1="296" x2="624" y2="296" class="s-line-ref" marker-end="url(#ew-ref)"/>
+</svg>
+  </button>
+  <figcaption class="nv-diagram-caption">Object GETs hit Cloudflare Cache API (global CDN tier), then isolate memory cache (32 MiB), then R2. Stateless queries and commits run the wasm32 step machine in any Worker isolate. Ref reads, lands, and writes route to the repo Durable Object (RepoObject), which combines up to 128 calls per batch before flushing to R2 and SQLite storage.</figcaption>
+</figure>
+<h2 id="fallback-single-candidate-land-path">Fallback single-candidate land path</h2>
+<p>When <code>--land-combiner off</code> is set—or when landing a two-parent merge changeset—<code>Repo::land</code> executes the direct read -&gt; rebase -&gt; compare-and-swap retry loop:</p>
+<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Single-candidate fallback land path (--land-combiner off or merge)">
+  <div class="nv-diagram-bar">
+    <span class="nv-diagram-title">Single-candidate fallback land path (--land-combiner off or merge)</span>
+    <span class="nv-diagram-title">Click to zoom</span>
+  </div>
+  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Single-candidate fallback land path (--land-combiner off or merge)">
     <svg class="nv-svg" viewBox="0 0 820 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Server-side land and compare-and-swap retry loop diagram">
   <defs>
     <marker id="lp-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/></marker>
@@ -193,28 +323,28 @@
   <text x="98" y="182" font-size="10" class="s-warn">&gt;16 tries</text>
 </svg>
   </button>
-  <figcaption class="nv-diagram-caption">Agents commit against a possibly stale base. On land, nv-server reads the ref, rebases in O(changes x depth) when the ref moved, and advances the ref with a single compare-and-swap. A lost CAS retries up to land_attempts_max (16).</figcaption>
+  <figcaption class="nv-diagram-caption">Without the combiner (or for merge changesets), Repo::land reads the ref, rebases in O(changes x depth) when the ref moved, and advances the ref with compare-and-swap, retrying up to land_attempts_max (16).</figcaption>
 </figure>
-<ul><li><strong>Stale bases are normal:</strong> Rebasing a 3-file change over 10,000 unrelated landed changes takes 137 µs over HTTP because <code>Repo::rebase</code> touches only the paths listed in the changeset, never the intervening history.</li><li><strong>Three-way line merge:</strong> Text files edited on disjoint lines merge automatically via diff3 (regions requiring more than ~8,192 line edits are conservatively treated as unmatched and surfaced as a conflict).</li><li><strong>Idempotency under faults:</strong> If a CAS timeout leaves the swap outcome unknown, a subsequent retry checks whether the changeset (or an identical effect) is already upstream and returns <code>AlreadyPresent { onto }</code> rather than duplicating history.</li></ul>
 <h2 id="the-data-model">The data model</h2>
-<p>Only two namespaces hold primary truth: <code>Blob</code> and <code>Changeset</code>. Everything else is a pure deterministic function of them, cached forever under <code>Tree</code> and <code>Derived(1..4)</code>.</p>
-<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Immutable namespaces, derived data and mutable refs">
+<p>Only <code>Blob</code> and <code>Changeset</code> hold primary truth. Root trees, history trees, ancestry skip lists, blame, and the trained compression dictionary (<code>Derived(200)</code> pinned by <code>nv/dictionary</code>) are deterministic immutable objects stored as frames.</p>
+<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Immutable namespaces, derived data, dictionaries and mutable refs">
   <div class="nv-diagram-bar">
-    <span class="nv-diagram-title">Immutable namespaces, derived data and mutable refs</span>
+    <span class="nv-diagram-title">Immutable namespaces, derived data, dictionaries and mutable refs</span>
     <span class="nv-diagram-title">Click to zoom</span>
   </div>
-  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Immutable namespaces, derived data and mutable refs">
-    <svg class="nv-svg" viewBox="0 0 820 350" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Nanoversion data model and derived data diagram">
+  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Immutable namespaces, derived data, dictionaries and mutable refs">
+    <svg class="nv-svg" viewBox="0 0 820 356" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Nanoversion data model and derived data diagram">
   <defs>
     <marker id="dm-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/></marker>
     <marker id="dm-ref" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-ref)"/></marker>
     <marker id="dm-tier" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-tier)"/></marker>
   </defs>
-  <rect x="16" y="24" width="176" height="90" class="s-box-ref"/>
+  <rect x="16" y="24" width="180" height="106" class="s-box-ref"/>
   <text x="28" y="46" font-size="11" font-weight="700" class="s-ref">RefStore (mutable CAS)</text>
   <text x="28" y="66" font-size="11">main -> 9f4c...2a10</text>
   <text x="28" y="84" font-size="10" class="s-muted">deploy/prd -> 81b0...e4</text>
-  <text x="28" y="102" font-size="10" class="s-ref">Only mutable state</text>
+  <text x="28" y="100" font-size="10" class="s-tier">nv/dictionary -> dict</text>
+  <text x="28" y="118" font-size="10" class="s-ref">Only mutable state</text>
   <rect x="242" y="24" width="268" height="148" class="s-box-accent"/>
   <text x="254" y="46" font-size="11" font-weight="700" class="s-accent">Namespace::Changeset (immutable)</text>
   <text x="254" y="66" font-size="10" class="s-muted">key = SHA-256(Changeset::encode)</text>
@@ -224,68 +354,71 @@
   <text x="254" y="126" font-size="11">changes (sorted by path):</text>
   <text x="266" y="142" font-size="10" class="s-accent">+ Put(path, File|Exec|Link, blob, bytes)</text>
   <text x="266" y="158" font-size="10" class="s-danger">- Delete(path)</text>
-  <rect x="560" y="24" width="244" height="90" class="s-box"/>
-  <text x="572" y="46" font-size="11" font-weight="700">Namespace::Blob (immutable)</text>
-  <text x="572" y="66" font-size="10" class="s-muted">key = SHA-256(raw bytes)</text>
-  <text x="572" y="84" font-size="10" class="s-muted">Content-addressed file payloads</text>
-  <text x="572" y="102" font-size="10" class="s-muted">Verified on read and on fetch</text>
-  <line x1="192" y1="68" x2="238" y2="68" class="s-line-ref" marker-end="url(#dm-ref)"/>
-  <line x1="510" y1="68" x2="556" y2="68" class="s-line-accent" marker-end="url(#dm-acc)"/>
+  <rect x="556" y="24" width="248" height="106" class="s-box"/>
+  <text x="568" y="46" font-size="11" font-weight="700">Namespace::Blob (immutable)</text>
+  <text x="568" y="66" font-size="10" class="s-muted">key = SHA-256(raw uncompressed bytes)</text>
+  <text x="568" y="84" font-size="10" class="s-muted">Stored as compressed frames (0xF7)</text>
+  <text x="568" y="100" font-size="10" class="s-tier">Dictionary: Derived(200) (64 KiB)</text>
+  <text x="568" y="118" font-size="10" class="s-muted">Verified on read and on fetch</text>
+  <line x1="196" y1="68" x2="238" y2="68" class="s-line-ref" marker-end="url(#dm-ref)"/>
+  <line x1="510" y1="68" x2="552" y2="68" class="s-line-accent" marker-end="url(#dm-acc)"/>
   <text x="515" y="60" font-size="9" class="s-muted">blob id</text>
-  <text x="16" y="206" font-size="11" font-weight="700" class="s-tier">DERIVED DATA (deterministic, reproducible from Blobs + Changesets alone)</text>
-  <rect x="16" y="220" width="188" height="110" class="s-box-tier"/>
-  <text x="28" y="240" font-size="11" font-weight="700" class="s-tier">Derived(1) Root Tree</text>
-  <text x="28" y="258" font-size="10" class="s-muted">key = changeset id</text>
-  <text x="28" y="276" font-size="10">Points to Namespace::Tree</text>
-  <text x="28" y="292" font-size="10" class="s-muted">Rewrites only changed</text>
-  <text x="28" y="308" font-size="10" class="s-muted">dirs -> O(changes x depth)</text>
-  <rect x="218" y="220" width="188" height="110" class="s-box-tier"/>
-  <text x="230" y="240" font-size="11" font-weight="700" class="s-tier">Derived(2) History Tree</text>
-  <text x="230" y="258" font-size="10" class="s-muted">key = changeset id</text>
-  <text x="230" y="276" font-size="10">Stores last-touch cs id</text>
-  <text x="230" y="292" font-size="10" class="s-muted">per path; jumps directly</text>
-  <text x="230" y="308" font-size="10" class="s-muted">to prior change of path</text>
-  <rect x="420" y="220" width="188" height="110" class="s-box-tier"/>
-  <text x="432" y="240" font-size="11" font-weight="700" class="s-tier">Derived(3) Ancestry</text>
-  <text x="432" y="258" font-size="10" class="s-muted">key = changeset id</text>
-  <text x="432" y="276" font-size="10">generation, depth, merges</text>
-  <text x="432" y="292" font-size="10" class="s-muted">Power-of-2 skip list</text>
-  <text x="432" y="308" font-size="10" class="s-muted">O(log n) ancestor / LCA</text>
-  <rect x="622" y="220" width="182" height="110" class="s-box-tier"/>
-  <text x="634" y="240" font-size="11" font-weight="700" class="s-tier">Derived(4) Blame</text>
-  <text x="634" y="258" font-size="10" class="s-muted">key = H(cs id, path)</text>
-  <text x="634" y="276" font-size="10">Computed only at commits</text>
-  <text x="634" y="292" font-size="10" class="s-muted">that touched the path,</text>
-  <text x="634" y="308" font-size="10" class="s-muted">from prior blame + diff</text>
-  <path d="M376,172 L376,188 M110,188 L713,188" class="s-line-tier"/>
-  <line x1="110" y1="188" x2="110" y2="216" class="s-line-tier" marker-end="url(#dm-tier)"/>
-  <line x1="312" y1="188" x2="312" y2="216" class="s-line-tier" marker-end="url(#dm-tier)"/>
-  <line x1="514" y1="188" x2="514" y2="216" class="s-line-tier" marker-end="url(#dm-tier)"/>
-  <line x1="713" y1="188" x2="713" y2="216" class="s-line-tier" marker-end="url(#dm-tier)"/>
+  <text x="16" y="210" font-size="11" font-weight="700" class="s-tier">DERIVED DATA (deterministic, reproducible from Blobs + Changesets alone)</text>
+  <rect x="16" y="224" width="188" height="114" class="s-box-tier"/>
+  <text x="28" y="244" font-size="11" font-weight="700" class="s-tier">Derived(1) Root Tree</text>
+  <text x="28" y="262" font-size="10" class="s-muted">key = changeset id</text>
+  <text x="28" y="280" font-size="10">Points to Namespace::Tree</text>
+  <text x="28" y="296" font-size="10" class="s-muted">Delta-framed (d&lt;=16) in</text>
+  <text x="28" y="312" font-size="10" class="s-muted">store; full frame on wire</text>
+  <rect x="218" y="224" width="188" height="114" class="s-box-tier"/>
+  <text x="230" y="244" font-size="11" font-weight="700" class="s-tier">Derived(2) History Tree</text>
+  <text x="230" y="262" font-size="10" class="s-muted">key = changeset id</text>
+  <text x="230" y="280" font-size="10">Stores last-touch cs id</text>
+  <text x="230" y="296" font-size="10" class="s-muted">per path; built off-lane</text>
+  <text x="230" y="312" font-size="10" class="s-muted">or lazily on first query</text>
+  <rect x="420" y="224" width="188" height="114" class="s-box-tier"/>
+  <text x="432" y="244" font-size="11" font-weight="700" class="s-tier">Derived(3) Ancestry</text>
+  <text x="432" y="262" font-size="10" class="s-muted">key = changeset id</text>
+  <text x="432" y="280" font-size="10">generation, depth, merges</text>
+  <text x="432" y="296" font-size="10" class="s-muted">Power-of-2 skip list</text>
+  <text x="432" y="312" font-size="10" class="s-muted">12 µs over 1M history</text>
+  <rect x="622" y="224" width="182" height="114" class="s-box-tier"/>
+  <text x="634" y="244" font-size="11" font-weight="700" class="s-tier">Derived(4) Blame</text>
+  <text x="634" y="262" font-size="10" class="s-muted">key = H(cs id, path)</text>
+  <text x="634" y="280" font-size="10">Computed once per touch</text>
+  <text x="634" y="296" font-size="10" class="s-muted">from prior blame + diff;</text>
+  <text x="634" y="312" font-size="10" class="s-muted">15 µs warm @ 1M depth</text>
+  <path d="M376,172 L376,192 M110,192 L713,192" class="s-line-tier"/>
+  <line x1="110" y1="192" x2="110" y2="220" class="s-line-tier" marker-end="url(#dm-tier)"/>
+  <line x1="312" y1="192" x2="312" y2="220" class="s-line-tier" marker-end="url(#dm-tier)"/>
+  <line x1="514" y1="192" x2="514" y2="220" class="s-line-tier" marker-end="url(#dm-tier)"/>
+  <line x1="713" y1="192" x2="713" y2="220" class="s-line-tier" marker-end="url(#dm-tier)"/>
 </svg>
   </button>
-  <figcaption class="nv-diagram-caption">Only Blobs and Changesets are authoritative input. Root trees, History trees, Ancestry skip lists, and Blame are deterministic recursive functions of a changeset and its parents, cached forever under Derived(1..4).</figcaption>
+  <figcaption class="nv-diagram-caption">Only Blobs and Changesets are authoritative input. Root trees, History trees, Ancestry skip lists, Blame, and trained Compression Dictionaries (Derived(200), pinned by ref nv/dictionary) are immutable objects stored as compressed frames.</figcaption>
 </figure>
 <h2 id="workspace-crate-map">Workspace crate map</h2>
-<p>Every crate in the workspace compiles with Rust <code>std</code> only and zero external dependencies.</p>
-<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Crate / Binary</th><th>Path</th><th>Responsibility</th></tr></thead><tbody><tr><td><code>nanoversion-core</code></td><td><code>crates/core</code></td><td>Pure deterministic domain logic: SHA-256 (with x86 SHA extensions), canonical codec, <code>Changeset</code>, Merkle <code>Tree</code>, derived root/history/ancestry/blame, diff3, rebase, merge, CAS land, <code>MemoryStore</code>, and <code>Canary</code> gates. Zero IO, clocks, env, or randomness.</td></tr>
+<p>Every Rust crate compiles with <code>std</code> only and zero external runtime dependencies.</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Crate / Directory</th><th>Path</th><th>Responsibility</th></tr></thead><tbody><tr><td><code>nanoversion-core</code></td><td><code>crates/core</code></td><td>Pure deterministic domain logic: SHA-256 (with x86 SHA extensions), canonical codec, <code>Changeset</code>, Merkle <code>Tree</code>, derived root/history/ancestry/blame, diff3, rebase, merge, CAS land, per-ref land combining (<code>combine</code>, <code>cache</code>), LZ77 + 12-bit Huffman frames + trained dictionary + tree deltas + segment records (<code>frame</code>, <code>lz</code>, <code>huffman</code>, <code>compress</code>, <code>dictionary</code>, <code>framed</code>, <code>segment</code>), <code>MemoryStore</code>, and 20 <code>Canary</code> gates.</td></tr>
 <tr><td><code>nanoversion-http</code></td><td><code>crates/http</code></td><td>Bounded HTTP/1.1 client (keep-alive pool, stale-connection retry, chunked decoding, timeouts) and fixed-worker server (bounded accept queue returning 503 when full, 100-continue, typed <code>HttpError::Full</code> -&gt; 413).</td></tr>
-<tr><td><code>nanoversion-protocol</code></td><td><code>crates/protocol</code></td><td>Wire encoders/decoders, <code>Refusal</code> HTTP mapping (<code>x-nv-refusal</code>), <code>ObjectSource</code> trait, shared <code>serve_objects</code>, <code>RepoService</code>, and <code>RemoteRepo</code> client.</td></tr>
-<tr><td><code>nanoversion-stores</code></td><td><code>crates/stores</code></td><td>URL parser, credential redaction, HMAC/PBKDF2, <code>DirStore</code>, <code>S3Store</code> (SigV4), and <code>PostgresStore</code> (wire v3 + SCRAM-SHA-256).</td></tr>
-<tr><td><code>nv-server</code></td><td><code>bin/nv-server</code></td><td>Multi-role server binary: <code>serve</code>, <code>cache</code> (in-memory LRU), and <code>daemon</code> (on-disk LRU).</td></tr>
-<tr><td><code>nv</code></td><td><code>bin/nv</code></td><td>Client CLI: sparse/full clone, stat-accelerated status, diff, commit, land, sync, log, blame, cat, and checkout-free <code>write</code>.</td></tr>
-<tr><td><code>nanoversion-sim</code></td><td><code>bin/nanoversion-sim</code></td><td>Deterministic swarm simulator, <code>FaultStore</code>, independent O(n^2) LCS reference model, 7 invariants, and canary runner.</td></tr>
-<tr><td><code>nanoversion-bench</code></td><td><code>bin/nanoversion-bench</code></td><td>Seeded synthetic monorepo benchmark harness measuring all Scion bar rows head-to-head against git.</td></tr></tbody></table></div>
-<h2 id="core-tigerstyle-bounds-config-standard">Core TigerStyle bounds (<code>Config::standard()</code>)</h2>
-<p>Every policy limit lives explicitly in <code>Config</code> or a protocol constant; hitting a limit returns <code>Refusal::Full { bound, value }</code> (HTTP 413), never a silent truncation.</p>
-<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Bound</th><th>Default</th><th>Purpose</th></tr></thead><tbody><tr><td><code>author_bytes_max</code></td><td><code>256</code></td><td>Max changeset author UTF-8 bytes</td></tr>
-<tr><td><code>message_bytes_max</code></td><td><code>64 KiB</code></td><td>Max changeset message UTF-8 bytes</td></tr>
-<tr><td><code>changes_max</code></td><td><code>10,000</code></td><td>Max path changes per changeset</td></tr>
-<tr><td><code>blob_bytes_max</code></td><td><code>64 MiB</code></td><td>Max blob size accepted by <code>Repo::put_blob</code></td></tr>
-<tr><td><code>tree_entries_max</code></td><td><code>65,536</code></td><td>Max entries in a single directory tree</td></tr>
-<tr><td><code>land_attempts_max</code></td><td><code>16</code></td><td>Max CAS retries before <code>Refusal::Contended</code></td></tr>
-<tr><td><code>merge_lines_max</code></td><td><code>200,000</code></td><td>Max lines in a 3-way text merge</td></tr>
-<tr><td><code>history_entries_max</code></td><td><code>10,000</code></td><td>Default max entries returned by <code>Repo::history</code></td></tr></tbody></table></div><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
+<tr><td><code>nanoversion-protocol</code></td><td><code>crates/protocol</code></td><td>Wire encoders/decoders, <code>Refusal</code> HTTP mapping, <code>ObjectSource</code> + <code>serve_objects</code> (raw &amp; frames), <code>Unframer</code> dictionary fetcher, per-ref <code>Combiner</code>, <code>RepoService</code>, and <code>RemoteRepo</code>.</td></tr>
+<tr><td><code>nanoversion-stores</code></td><td><code>crates/stores</code></td><td>URL parser, credential redaction, <code>LogStore</code>, <code>ShardedStore</code>, <code>DirStore</code>, <code>S3Store</code> (SigV4), <code>PostgresStore</code> (wire v3 + SCRAM-SHA-256), and 4 <code>StoreCanary</code> gates.</td></tr>
+<tr><td><code>nanoversion-wasm</code></td><td><code>crates/wasm</code></td><td>Resumable deterministic <code>wasm32-unknown-unknown</code> step machine (<code>Overlay</code>, <code>StepConfig</code>, batched <code>/v1/edge/round</code>, raw ABI).</td></tr>
+<tr><td><code>workers/</code></td><td><code>workers/</code></td><td>Cloudflare Workers TypeScript host: CDN Cache API object tier, stateless isolates, <code>RepoObject</code> Durable Object land combiner, R2 storage, and DO benchmark.</td></tr>
+<tr><td><code>nv-server</code></td><td><code>bin/nv-server</code></td><td>Multi-role server binary: <code>serve</code> (over <code>FramedStore</code> + <code>Combiner</code>), <code>cache</code> (memory LRU), and <code>daemon</code> (segment-file LRU).</td></tr>
+<tr><td><code>nv</code></td><td><code>bin/nv</code></td><td>Client CLI: sparse/full clone over <code>/v1/frames</code>, stat-accelerated status, diff, commit, land, sync, log, blame, cat, and checkout-free <code>write</code>.</td></tr>
+<tr><td><code>nanoversion-sim</code></td><td><code>bin/nanoversion-sim</code></td><td>Deterministic swarm simulator, <code>FaultStore</code>, reference model, 12 invariants, and 24-canary runner.</td></tr>
+<tr><td><code>nanoversion-bench</code></td><td><code>bin/nanoversion-bench</code></td><td>Seeded benchmark harness: Scion bar vs git, 10M-file <code>scale</code>, multi-server <code>fleet</code>, and 100-node <code>fanout</code>.</td></tr></tbody></table></div>
+<h2 id="core-combiner-tigerstyle-bounds">Core &amp; Combiner TigerStyle bounds</h2>
+<p>Every policy limit lives in <code>Config::standard()</code> or <code>CombinerConfig::standard()</code>; reaching any bound returns <code>Refusal::Full { bound, value }</code> (HTTP 413).</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Bound</th><th>Default</th><th>Purpose</th></tr></thead><tbody><tr><td><code>author_bytes_max</code> / <code>message_bytes_max</code></td><td><code>256 B</code> / <code>64 KiB</code></td><td>Max changeset author and message UTF-8 bytes</td></tr>
+<tr><td><code>changes_max</code> / <code>blob_bytes_max</code></td><td><code>10,000</code> / <code>64 MiB</code></td><td>Max path changes per changeset and max blob size</td></tr>
+<tr><td><code>tree_entries_max</code> / <code>merge_lines_max</code></td><td><code>65,536</code> / <code>200,000</code></td><td>Max directory entries and max lines in 3-way merge</td></tr>
+<tr><td><code>history_entries_max</code> / <code>land_attempts_max</code></td><td><code>10,000</code> / <code>16</code></td><td>Default history query cap and CAS retry cap</td></tr>
+<tr><td><code>land_batch_max</code></td><td><code>512</code></td><td>Max prepared candidates drained into one <code>land_round</code></td></tr>
+<tr><td><code>land_log_heads_max</code> / <code>land_walk_changesets_max</code></td><td><code>1,024</code> / <code>256</code></td><td>Recent heads tracked in <code>LandLog</code> and max external-head walkback</td></tr>
+<tr><td><code>land_overlay_objects_max</code> / <code>land_tree_cache_entries_max</code></td><td><code>65,536</code> / <code>65,536</code></td><td>Per-lane two-generation object overlay and decoded <code>TreeCache</code> caps</td></tr>
+<tr><td><code>lanes_max</code> / <code>mailbox_lands_max</code> / <code>history_jobs_max</code></td><td><code>1,024</code> / <code>4,096</code> / <code>64</code></td><td><code>CombinerConfig::standard()</code> per-server lanes, per-ref mailbox, and async history queue</td></tr></tbody></table></div><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/workers/">Workers</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
   <script src="/ds/nv.js" defer></script>
 </body>
 </html>

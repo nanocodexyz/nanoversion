@@ -1,6 +1,6 @@
 ---
 title: Design System
-eyebrow: 10 · System · site/ds/
+eyebrow: 11 · System · site/ds/
 lead: Plain HTML/CSS tokens and components derived from the nanocode design system (nds), with nanoversion's own emerald accent, inline SVG mark, and version-control visual language. Zero frameworks, zero runtime npm dependencies, zero external CDNs.
 slug: ds
 ---
@@ -118,7 +118,7 @@ Dedicated primitives for changesets, Merkle trees, refs, tiers, and server-side 
   <div class="nv-changeset-top">
     <span class="nv-cs-glyph">
       <span class="nv-cs-hex">c8b1024a9f01</span>
-      <span class="nv-cs-gen">gen 10,043</span>
+      <span class="nv-cs-gen">gen 1,002,200</span>
       <span class="nv-cs-delta-put">+1 Put</span>
       <span class="nv-cs-delta-del">-0 Del</span>
     </span>
@@ -128,7 +128,7 @@ Dedicated primitives for changesets, Merkle trees, refs, tiers, and server-side 
   <div class="nv-changeset-rows">
     <span class="nv-changeset-k">parent</span><span>9f4c8b1e2a10</span>
     <span class="nv-changeset-k">author</span><span>swarm-07</span>
-    <span class="nv-changeset-k">change</span><span>+ Put(crates/core/src/land.rs, File, 44aa..81, 3104 B)</span>
+    <span class="nv-changeset-k">change</span><span>+ Put(crates/core/src/combine.rs, File, 44aa..81, 3104 B)</span>
   </div>
 </div>
 
@@ -145,10 +145,9 @@ Dedicated primitives for changesets, Merkle trees, refs, tiers, and server-side 
     <span class="nv-cs-gen">states: landed · rebase · cas · retry · conflict</span>
   </div>
   <div class="nv-timeline-steps">
-    <div class="nv-timeline-step" data-status="rebase"><span class="nv-timeline-time">0.12 ms</span><span class="nv-timeline-actor">rebase</span><span>3-way merge over 10,000 upstream changesets</span></div>
-    <div class="nv-timeline-step" data-status="retry"><span class="nv-timeline-time">0.18 ms</span><span class="nv-timeline-actor">cas lost</span><span>main moved concurrently -> attempt 2 of 16</span></div>
-    <div class="nv-timeline-step" data-status="cas"><span class="nv-timeline-time">0.29 ms</span><span class="nv-timeline-actor">cas won</span><span>atomic ref swap on main</span></div>
-    <div class="nv-timeline-step" data-status="landed"><span class="nv-timeline-time">0.30 ms</span><span class="nv-timeline-actor">landed</span><span>returned LandOutcome::Landed (rebased true, attempts 2)</span></div>
+    <div class="nv-timeline-step" data-status="rebase"><span class="nv-timeline-time">0.12 ms</span><span class="nv-timeline-actor">prepare</span><span>parallel 3-way resolution over 10,000 upstream changesets</span></div>
+    <div class="nv-timeline-step" data-status="cas"><span class="nv-timeline-time">0.29 ms</span><span class="nv-timeline-actor">combine</span><span>one union root-tree rewrite + single RefStore CAS</span></div>
+    <div class="nv-timeline-step" data-status="landed"><span class="nv-timeline-time">0.30 ms</span><span class="nv-timeline-actor">landed</span><span>0 Contended at 1,024 concurrent agents on one hot ref</span></div>
     <div class="nv-timeline-step" data-status="conflict"><span class="nv-timeline-time">alt</span><span class="nv-timeline-actor">conflict</span><span>HTTP 409 tag 6 naming overlapping paths</span></div>
   </div>
 </div>
@@ -165,9 +164,9 @@ pub trait RefStore: Send + Sync {
 ```
 
 ```cli title="CLI transcript (.nv-cli) — copy extracts only $ commands"
-# Sparse clone through local daemon and land a change
+# Sparse clone through segment daemon and land a change
 $ nv clone http://127.0.0.1:7400 ./work --objects http://127.0.0.1:7402 --sparse crates/core
-cloned main at 9f4c8b1e...: 16 files, fetched 19 objects (42110 bytes)
+cloned main at 9f4c8b1e...: 16 files, fetched 19 objects (18420 bytes)
 $ cd work && nv commit -m "chore: update" && nv land
 ok: landed c8b1024a... on main (rebased false, attempts 1)
 err: nv: conflict in 1 paths: shared.txt
@@ -177,29 +176,29 @@ err: nv: conflict in 1 paths: shared.txt
 
 ```endpoint
 method: POST
-path: /v1/land/{ref}/{changeset}
-tier: serve only
-desc: Rebase {changeset} onto the current head of {ref} when needed and advance {ref} with a single compare-and-swap.
-request: Empty body
-response: encode_land: u8(1) + changeset: Hash + previous: Option<Hash> + rebased: u8 + attempts: u32
-refusals: 400 Invalid | 404 Missing | 409 Conflict | 409 AlreadyPresent | 429 Contended | 503 Store
+path: /v1/frames
+tier: serve · cache · daemon · worker
+desc: Batch-fetch up to objects_wants_max (4,096) self-contained compressed frames in request order, paged by objects_response_bytes_max (64 MiB).
+request: u32 count, followed by count x (namespace_tag, 32-byte hash)
+response: u32 answered_count, followed by answered_count x (0 missing | 1 + frame_bytes)
+refusals: 400 Invalid | 413 Full (objects_wants_max) | 500 Corrupt | 503 Store
 ```
 
 ## Metrics & benchmark table
 
 <!-- raw -->
 <div class="nv-metrics">
-  <div class="nv-metric"><span class="nv-metric-label">Rebase (HTTP)</span><span class="nv-metric-value">137 µs</span><span class="nv-metric-note">Flat over 10,000 upstream changes</span></div>
-  <div class="nv-metric"><span class="nv-metric-label">Daemon Hit Rate</span><span class="nv-metric-value">99.97%</span><span class="nv-metric-note">Per-node warm tier across 12 rounds</span></div>
-  <div class="nv-metric"><span class="nv-metric-label">Canaries Caught</span><span class="nv-metric-value">15 / 15</span><span class="nv-metric-note">Verified on every scripts/check run</span></div>
+  <div class="nv-metric"><span class="nv-metric-label">Scale</span><span class="nv-metric-value">10M files</span><span class="nv-metric-note">1,002,200 changesets on durable log: store</span></div>
+  <div class="nv-metric"><span class="nv-metric-label">Daemon Hit Rate</span><span class="nv-metric-value">99.99%</span><span class="nv-metric-note">Segment-file daemon across 100 nodes</span></div>
+  <div class="nv-metric"><span class="nv-metric-label">Canaries Caught</span><span class="nv-metric-value">24 / 24</span><span class="nv-metric-note">20 core + 4 store canaries in scripts/check</span></div>
 </div>
 <!-- /raw -->
 
-| Operation | p50 | p99 | Store gets |
+| History depth (10M files) | commit+land p50 | p99 | Store gets |
 | --- | --- | --- | --- |
-| Commit + land (10k files) | 97 µs | 209 µs | 49.7 |
-| Commit + land (100k files) | 113 µs | 185 µs | 49.9 |
-| Commit + land (1M files) | 234 µs | 435 µs | 49.9 |
+| 1,000 changesets | 1.9 ms | 7.0 ms | 56.7 |
+| 100,000 changesets | 1.9 ms | 4.5 ms | 62.4 |
+| 1,000,000 changesets | 2.4 ms | 7.3 ms | 63.1 |
 
 ## Callouts
 
@@ -216,7 +215,7 @@ refusals: 400 Invalid | 404 Missing | 409 Conflict | 409 AlreadyPresent | 429 Co
 ```
 
 ```callout warning
-**Warning tone:** operational caveat (e.g. plain HTTP stores or conntrack limits) using `--nv-warn` amber border.
+**Warning tone:** operational caveat (e.g. plain HTTP stores or Workers HTTPS proxy) using `--nv-warn` amber border.
 ```
 
 ```callout caution
@@ -229,31 +228,33 @@ Use <kbd class="nv-kbd">←</kbd> and <kbd class="nv-kbd">→</kbd> (plus <kbd c
 
 ````tabs
 === Serve
-Runs authoritative mutations, queries, and lazy derivation over any `ObjectStore + RefStore`.
+Runs authoritative mutations, per-ref land combining, and `FramedStore` compression over any `ObjectStore + RefStore`.
 === Cache
-Regional in-memory LRU tier serving `/v1/object` and `/v1/objects` with in-flight miss coalescing.
+Regional in-memory LRU tier serving `/v1/frames` and `/v1/frame` with in-flight miss coalescing (99.00% hit rate at 100 nodes).
 === Daemon
-Per-node on-disk LRU tier rebuilding its index on restart and achieving 99.97% warm hit rates.
+Per-node append-only segment-file LRU tier (`DIR/NNNN.seg`, CRC-32, single-`pread` hits, 99.99% warm hit rate).
+=== Workers
+Edge `wasm32` step machine on Cloudflare Workers with R2 objects, a Durable Object land combiner, and Cache API CDN tier.
 ````
 
 ## Zoomable diagram frame
 
 Click the diagram below to open the full-screen `<dialog>` viewer with zoom in, zoom out, reset, and <kbd class="nv-kbd">Esc</kbd> close.
 
-```diagram land-path
+```diagram land-combining
 ```
 
 ## Cards
 
 <!-- raw -->
 <div class="nv-cards">
-  <a class="nv-card" href="/quickstart/">
-    <span class="nv-card-title">Quickstart →</span>
-    <span class="nv-card-desc">Start a local server and land your first changeset.</span>
+  <a class="nv-card" href="/workers/">
+    <span class="nv-card-title">Cloudflare Workers →</span>
+    <span class="nv-card-desc">Deploy nanoversion at the edge with R2 and a Durable Object combiner.</span>
   </a>
   <a class="nv-card" href="/architecture/">
     <span class="nv-card-title">Architecture →</span>
-    <span class="nv-card-desc">Inspect the tier chain, land loop, and data model diagrams.</span>
+    <span class="nv-card-desc">Inspect the tier chain, land combining, edge stack, and data model diagrams.</span>
   </a>
 </div>
 <!-- /raw -->

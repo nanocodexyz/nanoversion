@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>nanoversion — version control for agent swarms</title>
-  <meta name="description" content="Version control for agent swarms. The server does every commit, rebase, merge, and land; clients fetch only the trees and blobs they ask for through identical-RPC tiers; the repository lives in any object store.">
+  <meta name="description" content="Version control for agent swarms. The server does every commit, rebase, merge, and land; clients fetch compressed frames by hash through identical-RPC tiers; repositories run on any object store or at the edge on Cloudflare Workers.">
   <script>try{var t=localStorage.getItem("nv-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
   <link rel="stylesheet" href="/ds/tokens.css">
   <link rel="stylesheet" href="/ds/components.css">
@@ -27,54 +27,55 @@
         <a class="nv-nav-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a>
         <a class="nv-nav-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a>
         <a class="nv-nav-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a>
-        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a>
+        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>API</a>
         <a class="nv-nav-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a>
-        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a>
-        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a>
-        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a>
-        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">10 </span>DS</a>
+        <a class="nv-nav-link" href="/workers/"><span class="nv-ordinal">07 </span>Workers</a>
+        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">08 </span>Arch</a>
+        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Bench</a>
+        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contrib</a>
+        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">11 </span>DS</a>
       </nav>
     </div>
     <div class="nv-header-actions">
       <button class="nv-theme-btn" type="button" data-nv-theme aria-label="Switch color theme"><span class="nv-theme-prefix">Theme: </span><span data-nv-theme-mode>auto</span></button>
     </div>
   </header>
-  <div class="nv-shell-wide"><main class="nv-main-wide nv-prose"><div class="nv-eyebrow">Rust std-only · TigerStyle · Scion-class source control</div><h1 class="nv-title-hero">nanoversion<span class="nv-dot">.</span></h1><p class="nv-lead">Version control for agent swarms. The server does every commit, rebase, merge, and land; clients fetch only the trees and blobs they ask for through identical-RPC tiers; the repository lives in any object store.</p><div class="nv-metrics" role="region" aria-label="Measured highlights on commit cfc0e67">
+  <div class="nv-shell-wide"><main class="nv-main-wide nv-prose"><div class="nv-eyebrow">Rust std-only · TigerStyle · Scion-class source control</div><h1 class="nv-title-hero">nanoversion<span class="nv-dot">.</span></h1><p class="nv-lead">Version control for agent swarms. The server does every commit, rebase, merge, and land; clients fetch compressed frames by hash through identical-RPC tiers; repositories run on any object store or at the edge on Cloudflare Workers.</p><div class="nv-metrics" role="region" aria-label="Measured highlights on commits 12e3199, f19e1c2 and a538c5a">
   <div class="nv-metric">
-    <span class="nv-metric-label">Land throughput (HTTP)</span>
-    <span class="nv-metric-value">3,400/s</span>
-    <span class="nv-metric-note">8 agents on one ref (4,193/s in-process). 294M lands/day extrapolated vs Scion's 30,000+/day.</span>
+    <span class="nv-metric-label">Scale (durable log:)</span>
+    <span class="nv-metric-value">10M files</span>
+    <span class="nv-metric-note">1,002,200 changesets, 56.6M objects (60.9 GiB raw, 2.2 GiB RSS). Commit+land 2.4 ms p50; is_ancestor 12 µs.</span>
   </div>
   <div class="nv-metric">
-    <span class="nv-metric-label">Server-side rebase</span>
-    <span class="nv-metric-value">137 µs</span>
-    <span class="nv-metric-note">3-file change over 10,000 upstream changes over HTTP. Flat from 1 to 10,000 vs git rebase 2.1 s and Scion 2.7 s.</span>
+    <span class="nv-metric-label">1,024 agents on 1 ref</span>
+    <span class="nv-metric-value">1,470/s</span>
+    <span class="nv-metric-note">Per-ref land combiner on durable log: store: 0 Contended, 0 CAS retries (6,635 lands/s in-process at 8 agents).</span>
   </div>
   <div class="nv-metric">
-    <span class="nv-metric-label">Agent loop (p50)</span>
-    <span class="nv-metric-value">193 ms</span>
-    <span class="nv-metric-note">sync, edit, commit, land via nv CLI. 12x faster than git (2,394 ms p50, 97.5 s p99, 209 retries).</span>
+    <span class="nv-metric-label">Full checkout (frames)</span>
+    <span class="nv-metric-value">59.2 MiB</span>
+    <span class="nv-metric-note">LZ77 + 12-bit Huffman + trained dictionary from authoritative server vs git's 128.2 MiB pack (187.9 MiB raw).</span>
   </div>
   <div class="nv-metric">
-    <span class="nv-metric-label">Server CPU (agent loop)</span>
-    <span class="nv-metric-value">145x less</span>
-    <span class="nv-metric-note">1.75 s server CPU per 1,000 agent changes vs git's 253 s. Per-node daemon warm hit rate: 99.97%.</span>
+    <span class="nv-metric-label">Tier cache hit rates</span>
+    <span class="nv-metric-value">99.99%</span>
+    <span class="nv-metric-note">Segment-file node daemon warm hit rate (0.18 s full checkout CPU vs git 0.62 s); regional cache 99.00% at 100 nodes.</span>
   </div>
 </div>
 <h2 id="why-agents-are-always-online">Why: agents are always online</h2>
-<p>Git was designed so every clone is a complete, offline server. When a monorepo reaches hundreds of thousands of files and swarms of coding agents and CI jobs check out and land changes all day, that symmetry turns into a bottleneck: clients pull gigabytes of packfiles they never read, rebase locally across stale worktrees, and retry rejected pushes in a thundering herd.</p>
+<p>Git was designed so every clone is a complete, offline server. When a monorepo reaches millions of files and hundreds of agents land changes concurrently, that symmetry turns into a bottleneck: clients pull gigabytes of packfiles they never read, rebase locally across stale worktrees, and retry rejected pushes in a thundering herd.</p>
 <p>Modeled on <a href="https://www.anthropic.com/engineering/redesigning-source-control" target="_blank" rel="noopener noreferrer">Anthropic's Scion</a> (Oct 2026) and Meta's Mononoke Bonsai data model, <strong>nanoversion</strong> designs for clients that are always online:</p>
-<ul><li><strong>Server-side writes:</strong> Every commit, rebase, merge, diff, history, and blame call runs on stateless <code>nv-server</code> instances. Cost scales with the size of the change, never the repository or its history.</li><li><strong>Want-only tiered fetch:</strong> Clients never tell the server what they have. They ask for immutable objects by SHA-256 hash through identical-RPC tiers (<code>daemon</code> -&gt; <code>cache</code> -&gt; <code>serve</code>). Sparse and checkout-free workflows fall out naturally.</li><li><strong>Immutable store + CAS refs:</strong> Blobs, changesets, trees, and derived indices live in any object store (<code>memory</code>, <code>dir:</code>, <code>log:</code>, <code>shards:</code>, <code>s3://</code>, <code>postgres://</code>, and Cloudflare R2 + Durable Objects on Workers). Refs are the only mutable state, updated via a single compare-and-swap.</li><li><strong>Small and verifiable:</strong> Pure Rust standard library with zero external runtime dependencies: custom SHA-256 (with x86 SHA extensions), HTTP/1.1, S3 SigV4, and Postgres wire protocol v3, tested by a deterministic fault-injecting simulator and 15 planted canaries.</li></ul>
+<ul><li><strong>Per-ref land combining:</strong> Concurrent lands resolve against the head in parallel (<code>Repo::land_prepare</code>), stack disjoint candidates in a per-ref lane (<code>Repo::land_round</code>), rewrite the root tree once, and advance the ref with a single compare-and-swap—delivering 0 <code>Contended</code> and 0 retries up to 1,024 concurrent agents.</li><li><strong>Compressed frames &amp; segment tiers:</strong> Every object is addressed by SHA-256 of its raw bytes and stored/transmitted as a self-contained frame compressed with an in-tree LZ77 + 12-bit canonical Huffman codec, a trained 64 KiB dictionary (<code>Derived(200)</code>), and tree deltas. Per-node daemons store frames in append-only segment files (<code>DIR/NNNN.seg</code>) for single-<code>pread</code> hits.</li><li><strong>Any store or Cloudflare Workers:</strong> Host repositories on <code>memory</code>, <code>dir:</code>, durable multi-server <code>log:</code>, <code>shards:</code>, <code>s3://</code>, <code>postgres://</code>, or at the edge on <a href="/workers/">Cloudflare Workers</a> (the same Rust core compiled to <code>wasm32</code>, R2 for objects, one Durable Object per repo as the land combiner, and Cloudflare's Cache API as the global CDN tier).</li><li><strong>Small and verifiable:</strong> Pure Rust <code>std</code> only with zero external runtime dependencies, verified by a deterministic fault-injecting simulator across 12 invariants and 24 planted canaries (20 core + 4 store).</li></ul>
 <h2 id="quick-taste">Quick taste</h2>
 <div class="nv-cli">
   <div class="nv-cli-header">
-    <span class="nv-cli-title">Start an authoritative server, clone sparsely, commit and land</span>
+    <span class="nv-cli-title">Start an authoritative server on log:, clone sparsely, commit and land</span>
     <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
   </div>
-  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv-server serve --listen 127.0.0.1:7400 --store dir:/tmp/nv-repo</span></span>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv-server serve --listen 127.0.0.1:7400 --store log:/tmp/nv-repo</span></span>
 <span class="nv-cli-line nv-cli-ok">nv-server serve listening on http://127.0.0.1:7400</span>
 <span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv clone http://127.0.0.1:7400 ./work --sparse crates/core</span></span>
-<span class="nv-cli-line nv-cli-out">cloned main at 9f4c8b1e...: 18 files, fetched 21 objects (48120 bytes)</span>
+<span class="nv-cli-line nv-cli-out">cloned main at 9f4c8b1e...: 18 files, fetched 21 objects (19420 bytes)</span>
 <span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">cd work &amp;&amp; nv commit -m &quot;fix(core): tighten bound check&quot;</span></span>
 <span class="nv-cli-line nv-cli-out">a31d70f2...</span>
 <span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv land</span></span>
@@ -82,124 +83,122 @@
 <span class="nv-cli-line nv-cli-out">working copy at c8b1024a...: 1 written, 0 removed, fetched 1 objects</span></div>
 </div>
 <h2 id="measured-against-scion-s-bar-and-git">Measured against Scion's bar and git</h2>
-<p>Measured on commit <code>cfc0e67</code> on one machine (4 cores of an AMD EPYC 9554, 14 GiB RAM, Linux 6.18, loopback) using <code>bin/nanoversion-bench</code> on a synthetic 100,000-file (~2 KB each) repository with 10,000 changesets on <code>main</code>. Full tables, reproduction flags, and where git still wins live on <a href="/benchmarks/">Benchmarks</a>.</p>
-<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Scion's bar</th><th>Scion</th><th>nanoversion (commit <code>cfc0e67</code>)</th><th>git, same workload</th></tr></thead><tbody><tr><td>Changes merged per day</td><td>30,000+</td><td>4,193 lands/s on one ref in-process (8 agents), 3,400/s over HTTP: 294 million a day extrapolated</td><td>8 agents pushing to one branch land 0.5 changes/s; 3 of 80 changes gave up after 30 rejected pushes</td></tr>
-<tr><td>Developer rebase</td><td>2.7 s</td><td>137 µs over HTTP for a 3-file change over 10,000 upstream changes, flat from 1 to 10,000</td><td><code>git rebase</code> 2.1 s in a full clone; <code>git merge-tree</code> + <code>commit-tree</code> 27.5 ms</td></tr>
-<tr><td>Agent source control time per change</td><td>3.7 min, from 34 min (9.2x)</td><td>193 ms p50 (sync, edit, commit, land through the <code>nv</code> CLI)</td><td>2,394 ms p50, 97.5 s p99 (pull --rebase, edit, commit, push with retries): 12x</td></tr>
-<tr><td>CI checkout time</td><td>seconds, from minutes</td><td>CI diff of head against its merge base via API: 0.6 ms, 3.8 KiB; sparse checkout of 6,250 files: 197 ms warm</td><td>depth-2 partial clone + <code>git diff</code>: 647 ms, 2.8 MiB; partial sparse clone: 2.0 s</td></tr>
-<tr><td>Cache hit rate per tier</td><td>over 99%</td><td>per-node daemon 99.97% after its cold round; regional cache 87.5% with 8 nodes behind it</td><td>no cache tier</td></tr>
-<tr><td>Infrastructure CPU and memory</td><td>200x less than git mirrors</td><td>agent loop: 1.75 s of server CPU per 1,000 changes, 145x less than git; full checkout: 4.9 s cold, 6x git's 0.8 s</td><td>253 s per 1,000 agent changes; 0.8 s per full clone</td></tr>
-<tr><td>Commit cost</td><td>scales with the change</td><td>49.9 object reads from the store per change with 1,000 changesets of history, 57.1 with 100,000; 49.9 at 10,000 and at 1,000,000 files</td><td>git has no server-side commit to compare</td></tr></tbody></table></div>
-<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Identical-RPC object tiers and mutation path">
+<p>Measured on commits <code>12e3199</code> (sections 1–7), <code>f19e1c2</code> (section 11), and <code>a538c5a</code> (sections 8–10 and 12) on one shared machine (4 cores of an AMD EPYC 9554, 30 GiB RAM, Linux 6.18, loopback). See <a href="/benchmarks/">Benchmarks</a> for all 12 tables, the previous-wave comparison (<code>cfc0e67</code> vs now), where git still wins, and exact reproduction commands.</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Scion's bar</th><th>Scion</th><th>nanoversion (commits <code>12e3199</code> / <code>f19e1c2</code> / <code>a538c5a</code>)</th><th>git here, same workload</th></tr></thead><tbody><tr><td>Changes merged per day</td><td>30,000+</td><td>one ref: 6,635 lands/s in-process (8 agents), 1,509/s over HTTP on durable <code>log:</code> with 128 agents and 1,470/s with 1,024, none Contended: 127 million a day</td><td>8 agents pushing to one branch land 0.3 changes/s; 4 of 80 gave up after 30 rejected pushes</td></tr>
+<tr><td>Developer rebase</td><td>2.7 s</td><td>198 µs over HTTP for a 3-file change over 10,000 upstream changes, flat from 1 to 10,000</td><td><code>git rebase</code> 2.5 s in a full clone; <code>git merge-tree</code> + <code>commit-tree</code> 22 ms</td></tr>
+<tr><td>Agent source control time per change</td><td>3.7 min, from 34 min (9.2x)</td><td>319 ms p50 (sync, edit, commit, land through the <code>nv</code> CLI)</td><td>3,178 ms p50, 82.9 s p99: 10x</td></tr>
+<tr><td>CI checkout time</td><td>seconds, from minutes</td><td>CI diff via API: 7.9 ms, 6.0 KiB; sparse checkout (6,250 files): 263 ms warm; at 10M files &amp; 1M changesets, merge base + diff 8 µs warm, 29 µs first</td><td>depth-2 partial clone + <code>git diff</code>: 1,126 ms, 2.8 MiB; partial sparse clone: 3.7 s</td></tr>
+<tr><td>Cache hit rate per tier</td><td>over 99%</td><td>per-node daemon 99.97% after cold round (99.99% at 100 nodes); regional cache 99.00% with 100 nodes (96.9% with 32, 87.5% with 8)</td><td>no cache tier</td></tr>
+<tr><td>Infrastructure CPU and memory</td><td>200x less than git mirrors</td><td>agent loop: 2.4 s server CPU / 1,000 changes (150x less than git); full checkout: 3.5 s cold across 3 tiers, 0.18 s warm daemon vs git's 0.62 s</td><td>357 s per 1,000 agent changes; 0.62 s per full clone</td></tr>
+<tr><td>Commit cost</td><td>scales with the change</td><td>49.9 store reads/change at 1k history (100k files), 57.1 at 100k; at 10M files: 56.7 at 1k and 63.1 at 1M, 2.4 ms p50 durable</td><td>git has no server-side commit to compare</td></tr></tbody></table></div>
+<figure class="nv-diagram" data-nv-diagram data-nv-diagram-title="Identical-RPC frame tiers and mutation path">
   <div class="nv-diagram-bar">
-    <span class="nv-diagram-title">Identical-RPC object tiers and mutation path</span>
+    <span class="nv-diagram-title">Identical-RPC frame tiers and mutation path</span>
     <span class="nv-diagram-title">Click to zoom</span>
   </div>
-  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Identical-RPC object tiers and mutation path">
-    <svg class="nv-svg" viewBox="0 0 820 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tier chain architecture diagram">
+  <button class="nv-diagram-trigger" type="button" data-nv-zoom aria-label="Zoom Identical-RPC frame tiers and mutation path">
+    <svg class="nv-svg" viewBox="0 0 820 336" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Tier chain architecture diagram">
   <defs>
-    <marker id="arr-tier" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0,1 L9,5 L0,9 z" fill="var(--nv-tier)"/>
-    </marker>
-    <marker id="arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/>
-    </marker>
-    <marker id="arr-ref" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0,1 L9,5 L0,9 z" fill="var(--nv-ref)"/>
-    </marker>
+    <marker id="arr-tier" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-tier)"/></marker>
+    <marker id="arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-accent)"/></marker>
+    <marker id="arr-ref" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="var(--nv-ref)"/></marker>
   </defs>
-  <text x="16" y="24" font-size="11" class="s-tier" font-weight="700">WANT-ONLY OBJECT PATH (GET /v1/object/..., POST /v1/objects)</text>
-  <text x="16" y="218" font-size="11" class="s-accent" font-weight="700">MUTATIONS &amp; QUERIES (commit, land, rebase, diff, history, blame, write)</text>
-  <rect x="16" y="42" width="150" height="126" class="s-box"/>
-  <text x="28" y="64" font-size="12" font-weight="700">Clients &amp; CI</text>
-  <text x="28" y="84" font-size="11" class="s-muted">nv CLI (sparse)</text>
-  <text x="28" y="100" font-size="11" class="s-muted">CI / no-checkout</text>
-  <text x="28" y="116" font-size="11" class="s-muted">Agent swarms</text>
-  <line x1="28" y1="130" x2="154" y2="130" class="s-line"/>
-  <text x="28" y="148" font-size="10" class="s-muted">.nv/cache (256 MiB)</text>
-  <text x="28" y="160" font-size="10" class="s-muted">verifies SHA-256</text>
-  <rect x="214" y="42" width="166" height="126" class="s-box-tier"/>
-  <text x="226" y="64" font-size="12" font-weight="700" class="s-tier">nv-server daemon</text>
-  <text x="226" y="84" font-size="11">Per-node on-disk LRU</text>
-  <text x="226" y="100" font-size="11" class="s-muted">Coalesces in-flight</text>
-  <text x="226" y="116" font-size="11" class="s-muted">misses into 1 fetch</text>
-  <line x1="226" y1="130" x2="368" y2="130" class="s-line"/>
-  <text x="226" y="148" font-size="10" class="s-tier">99.97% warm hit rate</text>
-  <text x="226" y="160" font-size="10" class="s-muted">GET /v1/stats, /health</text>
-  <rect x="428" y="42" width="166" height="126" class="s-box-tier"/>
-  <text x="440" y="64" font-size="12" font-weight="700" class="s-tier">nv-server cache</text>
-  <text x="440" y="84" font-size="11">Regional memory LRU</text>
-  <text x="440" y="100" font-size="11" class="s-muted">Isolates serve from</text>
-  <text x="440" y="116" font-size="11" class="s-muted">checkout bursts</text>
-  <line x1="440" y1="130" x2="582" y2="130" class="s-line"/>
-  <text x="440" y="148" font-size="10" class="s-tier">1 - 1/nodes hit rate</text>
-  <text x="440" y="160" font-size="10" class="s-muted">identical object RPC</text>
-  <rect x="642" y="42" width="162" height="170" class="s-box-accent"/>
-  <text x="654" y="64" font-size="12" font-weight="700" class="s-accent">nv-server serve</text>
-  <text x="654" y="84" font-size="11">Stateless fleet</text>
-  <text x="654" y="100" font-size="11" class="s-muted">Object endpoints</text>
-  <text x="654" y="116" font-size="11" class="s-muted">Commit / Rebase</text>
-  <text x="654" y="132" font-size="11" class="s-muted">Land / Merge / Diff</text>
-  <text x="654" y="148" font-size="11" class="s-muted">History / Blame</text>
-  <line x1="654" y1="164" x2="792" y2="164" class="s-line"/>
-  <text x="654" y="182" font-size="10" class="s-accent">Derives trees lazily</text>
-  <text x="654" y="196" font-size="10" class="s-muted">No local repo state</text>
+  <text x="16" y="22" font-size="11" class="s-tier" font-weight="700">WANT-ONLY FRAME &amp; OBJECT PATH (POST /v1/frames, GET /v1/frame, /v1/objects)</text>
+  <text x="16" y="224" font-size="11" class="s-accent" font-weight="700">MUTATIONS &amp; QUERIES (commit, land via combiner, rebase, diff, history, blame, write)</text>
+  <rect x="16" y="38" width="150" height="134" class="s-box"/>
+  <text x="28" y="60" font-size="12" font-weight="700">Clients &amp; CI</text>
+  <text x="28" y="79" font-size="11" class="s-muted">nv CLI (sparse)</text>
+  <text x="28" y="95" font-size="11" class="s-muted">Unframer + dict</text>
+  <text x="28" y="111" font-size="11" class="s-muted">Agent swarms</text>
+  <line x1="28" y1="126" x2="154" y2="126" class="s-line"/>
+  <text x="28" y="144" font-size="10" class="s-muted">.nv/cache (256 MiB)</text>
+  <text x="28" y="158" font-size="10" class="s-muted">verifies SHA-256</text>
+  <rect x="214" y="38" width="166" height="134" class="s-box-tier"/>
+  <text x="226" y="60" font-size="12" font-weight="700" class="s-tier">nv-server daemon</text>
+  <text x="226" y="79" font-size="11">Segment files (.seg)</text>
+  <text x="226" y="95" font-size="11" class="s-muted">1 pread hit, CRC-32</text>
+  <text x="226" y="111" font-size="11" class="s-muted">Coalesces misses</text>
+  <line x1="226" y1="126" x2="368" y2="126" class="s-line"/>
+  <text x="226" y="144" font-size="10" class="s-tier">99.99% warm hit rate</text>
+  <text x="226" y="158" font-size="10" class="s-muted">--verify off default</text>
+  <rect x="428" y="38" width="166" height="134" class="s-box-tier"/>
+  <text x="440" y="60" font-size="12" font-weight="700" class="s-tier">nv-server cache</text>
+  <text x="440" y="79" font-size="11">Regional memory LRU</text>
+  <text x="440" y="95" font-size="11" class="s-muted">Opaque frame cache</text>
+  <text x="440" y="111" font-size="11" class="s-muted">Isolates serve fleet</text>
+  <line x1="440" y1="126" x2="582" y2="126" class="s-line"/>
+  <text x="440" y="144" font-size="10" class="s-tier">99.00% @ 100 nodes</text>
+  <text x="440" y="158" font-size="10" class="s-muted">--verify on default</text>
+  <rect x="642" y="38" width="162" height="176" class="s-box-accent"/>
+  <text x="654" y="60" font-size="12" font-weight="700" class="s-accent">nv-server serve</text>
+  <text x="654" y="79" font-size="11">FramedStore + dict</text>
+  <text x="654" y="95" font-size="11" class="s-muted">Per-ref combiner</text>
+  <text x="654" y="111" font-size="11" class="s-muted">LZ77 + 12b Huffman</text>
+  <text x="654" y="127" font-size="11" class="s-muted">Tree deltas (d&lt;=16)</text>
+  <text x="654" y="143" font-size="11" class="s-muted">Diff/History/Blame</text>
+  <line x1="654" y1="158" x2="792" y2="158" class="s-line"/>
+  <text x="654" y="176" font-size="10" class="s-accent">59.2 MiB wire frames</text>
+  <text x="654" y="192" font-size="10" class="s-muted">Stateless over store</text>
   <line x1="166" y1="102" x2="210" y2="102" class="s-line-tier" marker-end="url(#arr-tier)"/>
   <line x1="380" y1="102" x2="424" y2="102" class="s-line-tier" marker-end="url(#arr-tier)"/>
   <line x1="594" y1="102" x2="638" y2="102" class="s-line-tier" marker-end="url(#arr-tier)"/>
   <text x="172" y="94" font-size="9" class="s-tier">miss</text>
   <text x="386" y="94" font-size="9" class="s-tier">miss</text>
   <text x="600" y="94" font-size="9" class="s-tier">miss</text>
-  <path d="M90,168 L90,236 L618,236 L618,188 L638,188" class="s-line-accent" marker-end="url(#arr-acc)"/>
-  <text x="102" y="250" font-size="10" class="s-accent">POST /v1/blob, /v1/commit, /v1/land, /v1/write, GET /v1/diff, /v1/history, /v1/blame</text>
-  <rect x="428" y="266" width="376" height="50" class="s-box-ref"/>
-  <text x="442" y="287" font-size="12" font-weight="700" class="s-ref">ObjectStore (immutable puts) + RefStore (CAS)</text>
-  <text x="442" y="305" font-size="11" class="s-muted">memory | dir: | log: | shards: | s3:// | postgres:// | Cloudflare</text>
-  <line x1="723" y1="212" x2="723" y2="262" class="s-line-ref" marker-end="url(#arr-ref)"/>
-  <text x="731" y="244" font-size="10" class="s-ref">put / CAS</text>
+  <path d="M90,172 L90,242 L618,242 L618,192 L638,192" class="s-line-accent" marker-end="url(#arr-acc)"/>
+  <text x="102" y="256" font-size="10" class="s-accent">POST /v1/blob, /v1/commit, /v1/land, /v1/write, GET /v1/diff, /v1/history, /v1/blame</text>
+  <rect x="380" y="272" width="424" height="50" class="s-box-ref"/>
+  <text x="394" y="293" font-size="12" font-weight="700" class="s-ref">ObjectStore (immutable frames) + RefStore (CAS)</text>
+  <text x="394" y="311" font-size="11" class="s-muted">memory | dir: | log: | shards: | s3:// | postgres:// | Cloudflare R2+DO</text>
+  <line x1="723" y1="214" x2="723" y2="268" class="s-line-ref" marker-end="url(#arr-ref)"/>
+  <text x="731" y="248" font-size="10" class="s-ref">put / CAS</text>
 </svg>
   </button>
-  <figcaption class="nv-diagram-caption">Clients ask for immutable objects by hash through per-node daemon -&gt; regional cache -&gt; authoritative serve. Mutations and metadata queries go straight to any stateless serve instance over the shared ObjectStore and RefStore.</figcaption>
+  <figcaption class="nv-diagram-caption">Clients fetch compressed self-contained frames by hash through per-node segment daemon (99.99% warm) -&gt; regional cache (99.00% at 100 nodes) -&gt; authoritative serve (59.2 MiB full checkout vs 128.2 MiB git pack). Mutations go directly to any stateless serve process.</figcaption>
 </figure>
 <h2 id="explore-the-documentation">Explore the documentation</h2>
 <div class="nv-cards">
   <a class="nv-card" href="/quickstart/">
     <span class="nv-card-title">02 Quickstart →</span>
-    <span class="nv-card-desc">Run nv-server on memory, directory, S3, or Postgres, add cache and daemon tiers, and land your first change.</span>
+    <span class="nv-card-desc">Run nv-server on log:, dir:, S3, Postgres, or memory, add cache and segment daemon tiers, and land changes.</span>
   </a>
   <a class="nv-card" href="/concepts/">
     <span class="nv-card-title">03 Concepts →</span>
-    <span class="nv-card-desc">Changesets, recursive derived data, server-side rebase and CAS land, want-only fetch, and the simulator.</span>
+    <span class="nv-card-desc">Changesets, derived data, land combining, compressed object frames, trained dictionaries, and the simulator.</span>
   </a>
   <a class="nv-card" href="/cli/">
     <span class="nv-card-title">04 CLI Reference →</span>
-    <span class="nv-card-desc">Every nv and nv-server subcommand, flag, environment variable, exit code, and stdin edit format.</span>
+    <span class="nv-card-desc">Every nv, nv-server, and nanoversion-bench subcommand, flag, env var, and stats counter.</span>
   </a>
   <a class="nv-card" href="/api/">
     <span class="nv-card-title">05 HTTP API Reference →</span>
-    <span class="nv-card-desc">All 21 endpoints in crates/protocol and nv-server, binary wire encodings, Limits bounds, and refusal mapping.</span>
+    <span class="nv-card-desc">All 23 endpoints including /v1/frames and /v1/frame, wire framing, Limits bounds, and Refusal codes.</span>
   </a>
   <a class="nv-card" href="/stores/">
     <span class="nv-card-title">06 Stores →</span>
-    <span class="nv-card-desc">URL schemes, atomic puts, and CAS mechanics across memory, dir:, S3, Postgres, and Cloudflare.</span>
+    <span class="nv-card-desc">LogStore, ShardedStore, FramedStore compression wrapper, DirStore, S3, Postgres, and R2 + DO.</span>
+  </a>
+  <a class="nv-card" href="/workers/">
+    <span class="nv-card-title">07 Cloudflare Workers →</span>
+    <span class="nv-card-desc">Deploy nanoversion at the edge: wasm32 step machine, R2 objects, Durable Object combiner, and CDN Cache API.</span>
   </a>
   <a class="nv-card" href="/architecture/">
-    <span class="nv-card-title">07 Architecture →</span>
-    <span class="nv-card-desc">Inline SVG diagrams of the tier chain, lock-free land loop, and immutable + derived data model.</span>
+    <span class="nv-card-title">08 Architecture →</span>
+    <span class="nv-card-desc">Inline SVG diagrams of the tier chain, land combining, Cloudflare Workers edge, and data model.</span>
   </a>
   <a class="nv-card" href="/benchmarks/">
-    <span class="nv-card-title">08 Benchmarks →</span>
-    <span class="nv-card-desc">All 7 benchmark tables from commit cfc0e67, bottlenecks seen, where git wins, and repro commands.</span>
+    <span class="nv-card-title">09 Benchmarks →</span>
+    <span class="nv-card-desc">All 12 benchmark tables (up to 10M files, 1M changesets, 1,024 agents, 100 nodes) plus Workers DO numbers.</span>
   </a>
   <a class="nv-card" href="/contributing/">
-    <span class="nv-card-title">09 Contributing →</span>
-    <span class="nv-card-desc">TigerStyle rules, scripts/check gate, deterministic simulator invariants, and the 11 planted canaries.</span>
+    <span class="nv-card-title">10 Contributing →</span>
+    <span class="nv-card-desc">TigerStyle rules, scripts/check (native + wasm32), 12 simulator invariants, and all 24 planted canaries.</span>
   </a>
   <a class="nv-card" href="/ds/">
-    <span class="nv-card-title">10 Design System →</span>
-    <span class="nv-card-desc">Tokens, Commit Mono type scale, light/dark palette, VCS visual glyphs, and every plain HTML/CSS component.</span>
+    <span class="nv-card-title">11 Design System →</span>
+    <span class="nv-card-desc">Tokens, Commit Mono scale, light/dark palette, VCS visual glyphs, and every plain HTML/CSS component.</span>
   </a>
-</div><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
+</div><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/workers/">Workers</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
   <script src="/ds/nv.js" defer></script>
 </body>
 </html>

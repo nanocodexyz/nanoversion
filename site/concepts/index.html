@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Concepts — nanoversion</title>
-  <meta name="description" content="How nanoversion represents work as immutable changesets, computes trees and history lazily as derived data, rebases and lands on the server, and proves correctness with a deterministic simulator.">
+  <meta name="description" content="Changesets, recursive derived data, per-ref land combining, compressed object frames with trained dictionaries and tree deltas, identical-RPC tiers, and the deterministic simulator.">
   <script>try{var t=localStorage.getItem("nv-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
   <link rel="stylesheet" href="/ds/tokens.css">
   <link rel="stylesheet" href="/ds/components.css">
@@ -27,12 +27,13 @@
         <a class="nv-nav-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a>
         <a class="nv-nav-link" href="/concepts/" aria-current="page"><span class="nv-ordinal">03 </span>Concepts</a>
         <a class="nv-nav-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a>
-        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a>
+        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>API</a>
         <a class="nv-nav-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a>
-        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a>
-        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a>
-        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a>
-        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">10 </span>DS</a>
+        <a class="nv-nav-link" href="/workers/"><span class="nv-ordinal">07 </span>Workers</a>
+        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">08 </span>Arch</a>
+        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Bench</a>
+        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contrib</a>
+        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">11 </span>DS</a>
       </nav>
     </div>
     <div class="nv-header-actions">
@@ -45,18 +46,19 @@
           <li><a class="nv-sidebar-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a></li>
           <li><a class="nv-sidebar-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a></li>
           <li><a class="nv-sidebar-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a></li>
-          <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a></li>
-          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a></li>
-          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a></li>
-          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">10 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#changesets">Changesets</a></li><li><a class="nv-toc-link" href="#derived-data">Derived data</a></li><li><a class="nv-toc-link" href="#server-side-rebase-and-land">Server-side rebase and land</a></li><li><a class="nv-toc-link" href="#want-only-fetch-and-identical-rpc-tiers">Want-only fetch and identical-RPC tiers</a></li><li><a class="nv-toc-link" href="#refs">Refs</a></li><li><a class="nv-toc-link" href="#the-deterministic-simulator">The deterministic simulator</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">03 · Guide</div><h1 class="nv-title">Concepts<span class="nv-dot">.</span></h1><p class="nv-lead">How nanoversion represents work as immutable changesets, computes trees and history lazily as derived data, rebases and lands on the server, and proves correctness with a deterministic simulator.</p><h2 id="changesets">Changesets</h2>
-<p>In nanoversion, the authoritative unit of work is a <strong>changeset</strong> (modeled on Mononoke's Bonsai changeset and Scion's WAL entry). Unlike a git commit, which points to a full snapshot tree, a changeset records only the sorted list of file paths that changed relative to its first parent:</p>
-<ul><li><code>parents</code>: 0 to 2 parent changeset hashes. The first parent defines the main line.</li><li><code>author</code>, <code>message</code>, <code>time_ms</code>: caller-supplied metadata (<code>crates/core</code> never reads a wall clock).</li><li><code>changes</code>: strictly sorted, deduplicated list of <code>Put { path, kind, blob, bytes }</code> (<code>File</code>, <code>Executable</code>, or <code>Symlink</code>) and <code>Delete { path }</code>.</li></ul>
-<p>Its ID is the SHA-256 of its canonical binary encoding (<code>Changeset::encode</code>, version <code>1</code>). Because changesets and blobs are immutable and content-addressed, creating a changeset takes no locks, moves no refs, and costs O(changes) regardless of repository size.</p>
+          <li><a class="nv-sidebar-link" href="/workers/"><span class="nv-ordinal">07 </span>Cloudflare Workers</a></li>
+          <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">08 </span>Architecture</a></li>
+          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Benchmarks</a></li>
+          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contributing</a></li>
+          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">11 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#changesets">Changesets</a></li><li><a class="nv-toc-link" href="#derived-data">Derived data</a></li><li><a class="nv-toc-link" href="#server-side-rebase-and-land-combining">Server-side rebase and land combining</a></li><li><a class="nv-toc-link" href="#object-frames-dictionaries-tree-deltas">Object frames, dictionaries &amp; tree deltas</a></li><li><a class="nv-toc-link" href="#want-only-fetch-identical-rpc-tiers">Want-only fetch &amp; identical-RPC tiers</a></li><li><a class="nv-toc-link" href="#refs-the-deterministic-simulator">Refs &amp; the deterministic simulator</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">03 · Guide</div><h1 class="nv-title">Concepts<span class="nv-dot">.</span></h1><p class="nv-lead">Changesets, recursive derived data, per-ref land combining, compressed object frames with trained dictionaries and tree deltas, identical-RPC tiers, and the deterministic simulator.</p><h2 id="changesets">Changesets</h2>
+<p>In nanoversion, the authoritative unit of work is a <strong>changeset</strong> (modeled on Mononoke's Bonsai changeset and Scion's WAL entry). Instead of pointing to a full snapshot tree, a changeset records only the sorted list of file paths that changed relative to its first parent:</p>
+<ul><li><code>parents</code>: 0 to 2 parent changeset hashes. The first parent defines the main line.</li><li><code>author</code>, <code>message</code>, <code>time_ms</code>: caller-supplied metadata (<code>crates/core</code> reads no wall clock).</li><li><code>changes</code>: strictly sorted, deduplicated list of <code>Put { path, kind, blob, bytes }</code> (<code>File</code>, <code>Executable</code>, or <code>Symlink</code>) and <code>Delete { path }</code>.</li></ul>
+<p>Its ID is the SHA-256 of its canonical binary encoding (<code>Changeset::encode</code>, version <code>1</code>). Creating a changeset takes no locks, moves no refs, and costs O(changes) regardless of repository size.</p>
 <div class="nv-changeset-card">
   <div class="nv-changeset-top">
     <span class="nv-cs-glyph">
       <span class="nv-cs-hex">9f4c8b1e2a10</span>
-      <span class="nv-cs-gen">gen 10,042</span>
+      <span class="nv-cs-gen">gen 1,002,200</span>
       <span class="nv-cs-delta-put">+2 Put</span>
       <span class="nv-cs-delta-del">-1 Del</span>
     </span>
@@ -66,75 +68,68 @@
   <div class="nv-changeset-rows">
     <span class="nv-changeset-k">parents</span><span>[ 7e10a39c44b2 ]</span>
     <span class="nv-changeset-k">author</span><span>agent-14</span>
-    <span class="nv-changeset-k">message</span><span>feat(core): tighten skip-list jump bound</span>
-    <span class="nv-changeset-k">changes</span><span>+ Put(crates/core/src/ancestry.rs, File, b41f..90, 4120 B)<br>+ Put(crates/core/src/land.rs, File, 09cc..11, 2890 B)<br>- Delete(crates/core/src/legacy.rs)</span>
+    <span class="nv-changeset-k">message</span><span>feat(core): land lane caches decoded trees across rounds</span>
+    <span class="nv-changeset-k">changes</span><span>+ Put(crates/core/src/combine.rs, File, b41f..90, 18420 B)<br>+ Put(crates/core/src/cache.rs, File, 09cc..11, 2140 B)<br>- Delete(crates/core/src/legacy.rs)</span>
   </div>
 </div>
 <h2 id="derived-data">Derived data</h2>
-<p>Everything that is not a blob or a changeset is <strong>derived data</strong>. Each derived type is a pure, deterministic function of a changeset and its parents' derived values, stored under <code>Namespace::Derived(kind)</code>. Any server can compute it lazily on first read and write it back to the object store; two servers given the same changesets always produce byte-for-byte identical derived objects.</p>
-<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Kind</th><th>Namespace</th><th>Key</th><th>What it stores and why</th></tr></thead><tbody><tr><td>Root tree</td><td><code>Derived(1)</code> + <code>Tree</code></td><td>Changeset ID</td><td>Content Merkle directory tree built by rewriting only directories along changed paths. Unchanged subtrees keep their hash and deduplicate across commits.</td></tr>
-<tr><td>History tree</td><td><code>Derived(2)</code> + <code>Tree</code></td><td>Changeset ID</td><td>Same Merkle shape, but each leaf holds the changeset ID that last touched that path. <code>history(cs, path)</code> jumps straight from change to prior change without scanning intervening commits.</td></tr>
-<tr><td>Ancestry &amp; skip list</td><td><code>Derived(3)</code></td><td>Changeset ID</td><td><code>generation</code>, <code>depth</code>, <code>merges</code>, parent hashes, and power-of-two first-parent skip pointers (<code>SKIPS_MAX = 64</code>). Enables O(log n) <code>is_ancestor</code> and <code>merge_base</code>.</td></tr>
-<tr><td>Blame</td><td><code>Derived(4)</code></td><td>Hash(changeset ID, path)</td><td>Line-owner ranges <code>(start, count, changeset)</code> computed only at changesets that modified the file, from the prior change's blame plus a line diff.</td></tr></tbody></table></div>
+<p>Everything outside blobs and changesets is <strong>derived data</strong>, computed recursively and deterministically from immutable inputs under <code>Namespace::Derived(kind)</code>. Any server computes identical bytes and caches them forever.</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Kind</th><th>Namespace</th><th>Key</th><th>What it stores and why</th></tr></thead><tbody><tr><td>Root tree</td><td><code>Derived(1)</code> + <code>Tree</code></td><td>Changeset ID</td><td>Content Merkle directory tree built by rewriting only directories on changed paths. Unchanged subtrees share hashes and deduplicate across commits.</td></tr>
+<tr><td>History tree</td><td><code>Derived(2)</code> + <code>Tree</code></td><td>Changeset ID</td><td>Same Merkle shape where each leaf stores the last-touch changeset ID. Built off the land lane by a background worker (or lazily on first query).</td></tr>
+<tr><td>Ancestry &amp; skip list</td><td><code>Derived(3)</code></td><td>Changeset ID</td><td><code>generation</code>, <code>depth</code>, <code>merges</code>, parents, and power-of-two first-parent skip pointers (<code>SKIPS_MAX = 64</code>). Answers <code>is_ancestor</code> in 12 µs over 1,000,000 changesets.</td></tr>
+<tr><td>Blame</td><td><code>Derived(4)</code></td><td>Hash(changeset ID, path)</td><td>Line-owner ranges computed once per change from the prior change's blame plus a line diff; warm lookups take 15 µs at 1M depth.</td></tr>
+<tr><td>Compression dictionary</td><td><code>Derived(200)</code></td><td>First 8 bytes of dict hash</td><td>Trained 64 KiB content + two Huffman table sets pinned by ref <code>nv/dictionary</code> via CAS.</td></tr></tbody></table></div>
 <div class="nv-tree">
-  <div class="nv-tree-title">Merkle root tree rewrite — editing crates/core/src/land.rs rewrites only highlighted nodes</div>
+  <div class="nv-tree-title">Merkle root tree rewrite — editing crates/core/src/combine.rs rewrites only highlighted nodes</div>
   <div class="nv-tree-row" data-state="rewritten"><span class="nv-tree-branch"></span><span class="nv-tree-dir">/</span><span class="nv-tree-hash">tree 88a1..f0 (rewritten)</span></div>
   <div class="nv-tree-row" data-state="shared"><span class="nv-tree-branch">├── </span><span class="nv-tree-dir">bin/</span><span class="nv-tree-hash">tree 3c91..02 (shared subtree)</span></div>
   <div class="nv-tree-row" data-state="rewritten"><span class="nv-tree-branch">├── </span><span class="nv-tree-dir">crates/</span><span class="nv-tree-hash">tree 4d22..7b (rewritten)</span></div>
   <div class="nv-tree-row" data-state="rewritten"><span class="nv-tree-branch">│   ├── </span><span class="nv-tree-dir">core/src/</span><span class="nv-tree-hash">tree c019..8e (rewritten)</span></div>
-  <div class="nv-tree-row" data-state="rewritten"><span class="nv-tree-branch">│   │   ├── </span><span class="nv-tree-file">land.rs</span><span class="nv-tree-hash">blob 09cc..11 (new)</span></div>
+  <div class="nv-tree-row" data-state="rewritten"><span class="nv-tree-branch">│   │   ├── </span><span class="nv-tree-file">combine.rs</span><span class="nv-tree-hash">blob b41f..90 (new)</span></div>
   <div class="nv-tree-row" data-state="shared"><span class="nv-tree-branch">│   │   └── </span><span class="nv-tree-file">repo.rs</span><span class="nv-tree-hash">blob 77e0..a4 (shared)</span></div>
   <div class="nv-tree-row" data-state="shared"><span class="nv-tree-branch">│   └── </span><span class="nv-tree-dir">protocol/</span><span class="nv-tree-hash">tree 55ab..19 (shared subtree)</span></div>
-  <div class="nv-tree-row" data-state="shared"><span class="nv-tree-branch">└── </span><span class="nv-tree-dir">docs/</span><span class="nv-tree-hash">tree e12f..6c (shared subtree)</span></div>
+  <div class="nv-tree-row" data-state="shared"><span class="nv-tree-branch">└── </span><span class="nv-tree-dir">workers/</span><span class="nv-tree-hash">tree e12f..6c (shared subtree)</span></div>
 </div>
-<aside class="nv-callout" data-tone="tip" aria-label="Tip">
-  <span class="nv-callout-label">Tip</span>
-  <div class="nv-callout-content"><p>The simulator verifies derived data by copying only raw <code>Blob</code> and <code>Changeset</code> objects into a fresh empty store, recomputing root trees, generations, history, and blame from scratch, and asserting byte-for-byte equality.</p></div>
-</aside>
-<h2 id="server-side-rebase-and-land">Server-side rebase and land</h2>
-<p>In a swarm of agents, a base commit is often stale before the agent finishes editing. Instead of pulling the world to the client and rebasing a local worktree, nanoversion rebases and lands on the server:</p>
-<ol><li><strong>Three-way path decision (<code>Repo::rebase</code>):</strong> For every changed path in the changeset, compare the slot at <code>base</code> (first parent), <code>ours</code>, and <code>onto</code>. If untouched upstream, take ours; if identical upstream, keep upstream; if both edited text files, run a three-way line merge (diff3). File/directory swaps succeed when the changeset deletes what is in the way; colliding edits or same-line edits return <code>Refusal::Conflict</code> with the exact list of paths.</li><li><strong>Idempotent no-op detection:</strong> If every change in the changeset is already present in <code>onto</code>, rebase returns <code>Refusal::AlreadyPresent { onto }</code> (HTTP 409, wire tag 8). The <code>nv land</code> client recognizes this and advances the working copy base to <code>onto</code>.</li><li><strong>Compare-and-swap loop (<code>Repo::land</code>):</strong> Read the ref head, rebase onto it if the head moved, and call <code>RefStore::compare_and_swap(ref, head, candidate)</code>. On a lost CAS race, retry up to <code>land_attempts_max</code> (default 16), then return <code>Refusal::Contended</code>. If a CAS outcome is unknown due to a timeout, a retry detects the landed changeset cleanly.</li></ol>
+<h2 id="server-side-rebase-and-land-combining">Server-side rebase and land combining</h2>
+<p>When hundreds of agents land on one hot ref concurrently, uncoordinated per-request CAS retries cause lost races and wasted rebases. nanoversion eliminates contention with <strong>per-ref land combining</strong> (enabled by default via <code>--land-combiner on</code>) while keeping refs protected purely by compare-and-swap so multiple servers over one store stay safe without coordination:</p>
+<ol><li><strong>Parallel prepare (<code>Repo::land_prepare</code>):</strong> On the caller's worker thread, resolve the candidate against the current ref head (three-way per path + diff3 line merge) without writing to the store. Conflicts (<code>409 Conflict</code>) and no-ops (<code>409 AlreadyPresent</code>) finish immediately without entering the lane.</li><li><strong>Per-ref lane &amp; batching (<code>Combiner</code> + <code>Repo::land_round</code>):</strong> Each ref gets one lane thread with a bounded mailbox (<code>mailbox_lands_max = 4,096</code>, <code>lanes_max = 1,024</code>). The lane drains up to <code>land_batch_max</code> (512) prepared candidates, reads the ref head once, checks <code>LandLog</code> (up to 1,024 recent heads) for path overlap, reuses disjoint candidates as-is, and stacks them into a chain <code>cs_1 -&gt; cs_2 -&gt; ... -&gt; cs_k</code>. Overlapping candidates defer to the next round; conflicting ones are refused individually.</li><li><strong>Single union tree rewrite &amp; one CAS:</strong> The top of the stack gets its root tree from <strong>one</strong> rewrite of the head's root tree with the union of the stack's changes, served through the lane's two-generation <code>TreeCache</code> (65,536 entries) and object overlay cache (65,536 objects). One <code>RefStore::compare_and_swap</code> advances the ref from <code>head</code> to <code>top</code>, replying to every caller with its own landed changeset and previous head.</li><li><strong>Off-lane history derivation:</strong> The round hands a <code>HistoryJob</code> to a dedicated history worker thread (bounded by <code>history_jobs_max = 64</code>) to rewrite the history tree in order. Intermediate trees and pending history derive lazily if queried before the job finishes.</li></ol>
 <div class="nv-timeline">
   <div class="nv-timeline-head">
-    <strong>Concurrent land timeline on <span class="nv-ref-badge">main</span></strong>
-    <span class="nv-cs-gen">2 agents · stale base 7e10a39c · zero global locks</span>
+    <strong>Batched land round on <span class="nv-ref-badge">main</span></strong>
+    <span class="nv-cs-gen">128 concurrent agents · 1 union root rewrite · 1 CAS · 0 Contended</span>
   </div>
   <div class="nv-timeline-steps">
+    <div class="nv-timeline-step" data-status="rebase">
+      <span class="nv-timeline-time">parallel</span>
+      <span class="nv-timeline-actor">workers 1..64</span>
+      <span><code>Repo::land_prepare</code> resolves each candidate against head; conflicts return <code>409</code> immediately</span>
+    </div>
     <div class="nv-timeline-step" data-status="landed">
-      <span class="nv-timeline-time">t + 0.0 ms</span>
-      <span class="nv-timeline-actor">agent-A</span>
-      <span>commits <code>a110..</code> (edits <code>src/d1/f1.txt</code> + top of <code>shared.txt</code>) on base <code>7e10..</code></span>
+      <span class="nv-timeline-time">lane round</span>
+      <span class="nv-timeline-actor">land_round</span>
+      <span>drains disjoint candidates from mailbox; stacks <code>cs_1 -> ... -> cs_k</code>; rewrites root tree once via <code>TreeCache</code></span>
     </div>
     <div class="nv-timeline-step" data-status="cas">
-      <span class="nv-timeline-time">t + 0.2 ms</span>
-      <span class="nv-timeline-actor">agent-A</span>
-      <span><code>CAS(main, 7e10.., a110..)</code> -> <strong>won</strong> (rebased: false, attempts: 1)</span>
-    </div>
-    <div class="nv-timeline-step" data-status="retry">
-      <span class="nv-timeline-time">t + 0.3 ms</span>
-      <span class="nv-timeline-actor">agent-B</span>
-      <span>reads <code>main == a110..</code> (moved past base <code>7e10..</code>); triggers server-side rebase</span>
+      <span class="nv-timeline-time">commit</span>
+      <span class="nv-timeline-actor">RefStore CAS</span>
+      <span>single <code>CAS(main, head, cs_k)</code> advances the whole stack; every caller gets <code>(cs_i, prev_i)</code></span>
     </div>
     <div class="nv-timeline-step" data-status="rebase">
-      <span class="nv-timeline-time">t + 0.4 ms</span>
-      <span class="nv-timeline-actor">nv-server</span>
-      <span>3-way merges <code>shared.txt</code> (disjoint lines) + keeps <code>src/d2/new.txt</code> -> produces <code>b92e..</code></span>
-    </div>
-    <div class="nv-timeline-step" data-status="landed">
-      <span class="nv-timeline-time">t + 0.5 ms</span>
-      <span class="nv-timeline-actor">agent-B</span>
-      <span><code>CAS(main, a110.., b92e..)</code> -> <strong>won</strong> (rebased: true, attempts: 1)</span>
+      <span class="nv-timeline-time">async</span>
+      <span class="nv-timeline-actor">history thread</span>
+      <span><code>Repo::derive_history</code> rewrites the union history tree off the critical path</span>
     </div>
   </div>
 </div>
-<h2 id="want-only-fetch-and-identical-rpc-tiers">Want-only fetch and identical-RPC tiers</h2>
-<p>Git negotiates have/want graphs and builds custom compressed packfiles per client. nanoversion clients never announce what they have:</p>
-<ol><li>Ask <code>serve</code> for <code>GET /v1/ref/main</code> and <code>GET /v1/root-tree/{hash}</code>.</li><li>Walk directory trees level by level, checking the local cache (<code>.nv/cache</code>) first and requesting only missing tree hashes (and only under <code>--sparse</code> prefixes) via <code>POST /v1/objects</code>.</li><li>Batch-fetch missing blob hashes via <code>POST /v1/objects</code>, verifying SHA-256 on arrival.</li></ol>
-<p>Because every object request is keyed by an immutable hash, <code>nv-server daemon</code> (per-node disk LRU), <code>nv-server cache</code> (regional memory LRU), and <code>nv-server serve</code> (authoritative) all expose the exact same two object endpoints. Both cache tiers coalesce concurrent in-flight misses for the same key into a single upstream batch fetch.</p>
-<h2 id="refs">Refs</h2>
-<p>Refs are the only mutable state in the system. Following Scion's design, nanoversion discourages per-developer feature branches in favor of a small number of refs (<code>main</code>, <code>deploy/prd</code>, release refs). Ref names are ASCII alphanumeric plus <code>-</code>, <code>_</code>, <code>.</code>, <code>/</code>, max 255 bytes in the protocol (200 bytes in <code>stores::Config</code>), with no empty, <code>.</code>, or <code>..</code> segments. Moving a ref always goes through <code>RefStore::compare_and_swap</code>.</p>
-<h2 id="the-deterministic-simulator">The deterministic simulator</h2>
-<p>nanoversion has no traditional unit tests. Instead, <code>bin/nanoversion-sim</code> is a deterministic simulation harness using a seeded <code>xoshiro256**</code> PRNG and a <code>FaultStore</code> that injects <code>Unavailable</code> and <code>Timeout</code> errors (including outcome-unknown puts and CAS races) across 2 to 32 concurrent virtual agents. Every seed runs twice to verify bitwise determinism, checks 7 system invariants against an independent reference model, and proves the test suite's own teeth by catching all 11 planted <code>Canary</code> bugs. See <a href="/contributing/">Contributing</a> for the full invariant and canary tables.</p><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
+<h2 id="object-frames-dictionaries-tree-deltas">Object frames, dictionaries &amp; tree deltas</h2>
+<p>Every object is addressed by the SHA-256 of its <strong>uncompressed</strong> bytes, but stored and served as a self-contained <strong>frame</strong> (<code>core::frame</code>, magic byte <code>0xF7</code>):</p>
+<ul><li><strong>In-tree codec:</strong> LZ77 over hash chains (<code>core::lz</code>: matches 4–65,539 B, distances up to 1 MiB) + canonical Huffman codes limited to 12 bits (<code>core::huffman</code>) over blocks up to 128 KiB. Objects under <code>compress_bytes_min</code> (128 B) and derived records are framed raw. Decoders reject frames whose declared raw length exceeds the caller's bound before allocating.</li><li><strong>Trained dictionary:</strong> <code>FramedStore</code> samples blobs, trees, and metadata up to <code>train_sample_bytes</code> (2 MiB), trains a 64 KiB dictionary (<code>core::dictionary</code>) with two Huffman table sets (text and structured), stores it under <code>Derived(200)</code>, and pins its hash at ref <code>nv/dictionary</code> via CAS so every server adopts the first trained dictionary.</li><li><strong>Tree deltas:</strong> Rewritten trees are stored as deltas against their base tree up to <code>delta_depth_max</code> (16). Deltas are <strong>never</strong> sent on the wire: <code>get_frame</code> serves a self-contained frame so caches and clients decode without chasing delta chains.</li></ul>
+<h2 id="want-only-fetch-identical-rpc-tiers">Want-only fetch &amp; identical-RPC tiers</h2>
+<p>Clients never announce what they have. Starting from <code>GET /v1/ref/{ref}</code> and <code>GET /v1/root-tree/{hash}</code>, <code>nv</code> walks trees level by level (skipping directories outside <code>--sparse</code>), batch-fetching missing trees and blobs via <code>POST /v1/frames</code>, fetching the dictionary once as <code>(Derived(200), id)</code>, decoding, and verifying SHA-256.</p>
+<p><code>nv-server daemon</code> (per-node append-only segment files <code>DIR/NNNN.seg</code>, CRC-32 checked, single-<code>pread</code> hits, whole-segment LRU eviction), <code>nv-server cache</code> (regional memory LRU), and <code>nv-server serve</code> (authoritative) all serve identical frame and object RPCs, coalescing concurrent in-flight misses into one upstream request. On Cloudflare Workers, Cloudflare's <strong>Cache API</strong> acts as the global CDN tier directly in front of R2.</p>
+<h2 id="refs-the-deterministic-simulator">Refs &amp; the deterministic simulator</h2>
+<p>Refs are the only mutable state (<code>main</code>, <code>deploy/&lt;env&gt;</code>, <code>nv/dictionary</code>), moved solely via <code>RefStore::compare_and_swap</code>.</p>
+<p><code>bin/nanoversion-sim</code> replaces unit tests with deterministic seeded simulation (<code>xoshiro256**</code> + <code>FaultStore</code>) covering core ops, batched land combining, <code>FramedStore</code> compression/deltas/segments, the <code>wasm32</code> step machine, and multi-handle sharded <code>log:</code> stores. Every seed runs twice to prove bitwise determinism across <strong>12 invariants</strong> and catches all <strong>24 planted canaries</strong>. See <a href="/contributing/">Contributing</a>.</p><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/workers/">Workers</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
   <script src="/ds/nv.js" defer></script>
 </body>
 </html>

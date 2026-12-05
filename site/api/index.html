@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>HTTP API Reference — nanoversion</title>
-  <meta name="description" content="Every HTTP/1.1 endpoint exposed by crates/protocol and nv-server, its binary wire framing, standard Limits bounds, and exact Refusal status-code mapping.">
+  <meta name="description" content="All 23 HTTP/1.1 endpoints in crates/protocol and nv-server (including compressed frame endpoints /v1/frame and /v1/frames), binary wire conventions, frame headers, Limits bounds, and Refusal status mapping.">
   <script>try{var t=localStorage.getItem("nv-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
   <link rel="stylesheet" href="/ds/tokens.css">
   <link rel="stylesheet" href="/ds/components.css">
@@ -27,12 +27,13 @@
         <a class="nv-nav-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a>
         <a class="nv-nav-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a>
         <a class="nv-nav-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a>
-        <a class="nv-nav-link" href="/api/" aria-current="page"><span class="nv-ordinal">05 </span>HTTP API</a>
+        <a class="nv-nav-link" href="/api/" aria-current="page"><span class="nv-ordinal">05 </span>API</a>
         <a class="nv-nav-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a>
-        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a>
-        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a>
-        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a>
-        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">10 </span>DS</a>
+        <a class="nv-nav-link" href="/workers/"><span class="nv-ordinal">07 </span>Workers</a>
+        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">08 </span>Arch</a>
+        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Bench</a>
+        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contrib</a>
+        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">11 </span>DS</a>
       </nav>
     </div>
     <div class="nv-header-actions">
@@ -45,26 +46,29 @@
           <li><a class="nv-sidebar-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a></li>
           <li><a class="nv-sidebar-link" href="/api/" aria-current="page"><span class="nv-ordinal">05 </span>HTTP API</a></li>
           <li><a class="nv-sidebar-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a></li>
-          <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a></li>
-          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a></li>
-          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a></li>
-          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">10 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#wire-conventions-bounds">Wire conventions &amp; bounds</a></li><li><a class="nv-toc-link" href="#health-observability">Health &amp; observability</a></li><li><a class="nv-toc-link" href="#object-endpoints-identical-across-tiers">Object endpoints (identical across tiers)</a></li><li><a class="nv-toc-link" href="#read-query-endpoints-authoritative">Read &amp; query endpoints (authoritative)</a></li><li><a class="nv-toc-link" href="#mutation-endpoints-authoritative">Mutation endpoints (authoritative)</a></li><li><a class="nv-toc-link" href="#refusal-mapping">Refusal mapping</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">05 · Reference</div><h1 class="nv-title">HTTP API Reference<span class="nv-dot">.</span></h1><p class="nv-lead">Every HTTP/1.1 endpoint exposed by crates/protocol and nv-server, its binary wire framing, standard Limits bounds, and exact Refusal status-code mapping.</p><h2 id="wire-conventions-bounds">Wire conventions &amp; bounds</h2>
-<p>All endpoints live under <code>/v1/</code> and run over <code>crates/http</code> (HTTP/1.1 keep-alive with bounded head, header, and body limits). Binary endpoints use <code>Content-Type: application/octet-stream</code> encoded with <code>nanoversion_core::codec::{Writer, Reader}</code> (little-endian fixed-width integers, <code>u32</code> length-prefixed UTF-8 strings and byte slices, raw 32-byte SHA-256 hashes, and <code>0</code>/<code>1</code> tagged <code>Option</code>/<code>bool</code> values).</p>
-<p>URL path parameters:</p>
-<ul><li><code>{hash}</code> — 64 lowercase hexadecimal characters (32-byte SHA-256).</li><li><code>{namespace}</code> — <code>blob</code>, <code>changeset</code>, <code>tree</code>, or <code>derived-&lt;u8&gt;</code> (<code>derived-1</code> root tree, <code>derived-2</code> history tree, <code>derived-3</code> ancestry, <code>derived-4</code> blame).</li><li><code>{ref}</code> / <code>{path}</code> — percent-encoded UTF-8. Ref names allow <code>[A-Za-z0-9._/-]</code> up to 255 bytes with no empty, <code>.</code>, or <code>..</code> segments.</li></ul>
+          <li><a class="nv-sidebar-link" href="/workers/"><span class="nv-ordinal">07 </span>Cloudflare Workers</a></li>
+          <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">08 </span>Architecture</a></li>
+          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Benchmarks</a></li>
+          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contributing</a></li>
+          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">11 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#wire-conventions-frame-format-bounds">Wire conventions, frame format &amp; bounds</a></li><li><a class="nv-toc-link" href="#health-observability">Health &amp; observability</a></li><li><a class="nv-toc-link" href="#frame-object-endpoints-identical-across-tiers">Frame &amp; object endpoints (identical across tiers)</a></li><li><a class="nv-toc-link" href="#read-query-endpoints-authoritative">Read &amp; query endpoints (authoritative)</a></li><li><a class="nv-toc-link" href="#mutation-endpoints-authoritative">Mutation endpoints (authoritative)</a></li><li><a class="nv-toc-link" href="#refusal-mapping">Refusal mapping</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">05 · Reference</div><h1 class="nv-title">HTTP API Reference<span class="nv-dot">.</span></h1><p class="nv-lead">All 23 HTTP/1.1 endpoints in crates/protocol and nv-server (including compressed frame endpoints /v1/frame and /v1/frames), binary wire conventions, frame headers, Limits bounds, and Refusal status mapping.</p><h2 id="wire-conventions-frame-format-bounds">Wire conventions, frame format &amp; bounds</h2>
+<p>All endpoints live under <code>/v1/</code> (or <code>/{repo}/v1/</code> on Cloudflare Workers) and use <code>Content-Type: application/octet-stream</code> encoded with <code>nanoversion_core::codec::{Writer, Reader}</code> (little-endian fixed-width integers, <code>u32</code> length-prefixed strings/bytes, raw 32-byte SHA-256 hashes, <code>0</code>/<code>1</code> option/bool tags).</p>
+<p><strong>URL parameters:</strong></p>
+<ul><li><code>{hash}</code> — 64 lowercase hex characters (32-byte SHA-256).</li><li><code>{namespace}</code> — <code>blob</code>, <code>changeset</code>, <code>tree</code>, or <code>derived-&lt;u8&gt;</code> (<code>derived-1</code> root tree, <code>derived-2</code> history tree, <code>derived-3</code> ancestry, <code>derived-4</code> blame, <code>derived-200</code> compression dictionary).</li><li><code>{ref}</code> / <code>{path}</code> — percent-encoded UTF-8. Ref names allow <code>[A-Za-z0-9._/-]</code> up to 255 bytes with no empty, <code>.</code>, or <code>..</code> segments.</li></ul>
+<p><strong>Self-contained frame wire header (<code>core::frame</code>):</strong></p>
+<ul><li>Byte 0: magic <code>0xF7</code></li><li>Byte 1: flags (bit 0 = compressed, bit 1 = dictionary present, bit 2 = delta base present—always <code>0</code> on the wire)</li><li>Varint: uncompressed <code>raw_bytes</code> (decoders refuse before allocating if <code>raw_bytes &gt; bytes_max</code>)</li><li>Optional 8-byte <code>DictionaryId</code> (when bit 1 is set; clients fetch the dictionary once via want <code>(Derived(200), Dictionary::key(id))</code>)</li><li>Stream body: raw bytes (if uncompressed) or 128 KiB blocks coded with LZ77 + 12-bit canonical Huffman.</li></ul>
 <div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Limit (<code>Limits::standard()</code>)</th><th>Value</th><th>Bound governs</th></tr></thead><tbody><tr><td><code>list_entries_max</code></td><td><code>1,000,000</code></td><td>Max entries in decoded ref, conflict, or list responses</td></tr>
 <tr><td><code>text_bytes_max</code></td><td><code>1 MiB</code></td><td>Max UTF-8 string length (author, message, error text)</td></tr>
 <tr><td><code>blob_bytes_max</code></td><td><code>128 MiB</code></td><td>Max blob size on wire (<code>Config::standard()</code> caps repo blobs at <code>64 MiB</code>)</td></tr>
 <tr><td><code>changes_max</code></td><td><code>1,000,000</code></td><td>Max changes in a wire changeset/write (<code>Config::standard()</code> caps at <code>10,000</code>)</td></tr>
 <tr><td><code>tree_entries_max</code></td><td><code>1,000,000</code></td><td>Max entries in a decoded tree (<code>Config::standard()</code> caps at <code>65,536</code>)</td></tr>
-<tr><td><code>objects_wants_max</code></td><td><code>4,096</code></td><td>Max <code>(namespace, hash)</code> wants in one <code>POST /v1/objects</code> request</td></tr>
-<tr><td><code>objects_response_bytes_max</code></td><td><code>64 MiB</code></td><td>Max byte budget per <code>POST /v1/objects</code> response (client pages the rest)</td></tr></tbody></table></div>
+<tr><td><code>objects_wants_max</code></td><td><code>4,096</code></td><td>Max <code>(namespace, hash)</code> wants in one <code>POST /v1/objects</code> or <code>POST /v1/frames</code></td></tr>
+<tr><td><code>objects_response_bytes_max</code></td><td><code>64 MiB</code></td><td>Max byte budget per batch response (32 MiB on Workers); client pages the rest</td></tr></tbody></table></div>
 <h2 id="health-observability">Health &amp; observability</h2>
 <section class="nv-endpoint" id="get-health">
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/health</code>
-    <span class="nv-endpoint-tier">serve · cache · daemon</span>
+    <span class="nv-endpoint-tier">serve · cache · daemon · worker</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Liveness probe answered by every server role.</p>
@@ -82,10 +86,10 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/stats</code>
-    <span class="nv-endpoint-tier">serve · cache · daemon</span>
+    <span class="nv-endpoint-tier">serve · cache · daemon · worker</span>
   </div>
   <div class="nv-endpoint-body">
-    <p class="nv-endpoint-desc">Plain-text newline-delimited counters (hits, misses, coalesced, served_objects, served_bytes, upstream_objects, upstream_bytes, plus cache occupancy on cache/daemon).</p>
+    <p class="nv-endpoint-desc">Plain-text key-value counters: tier hits/misses/coalesced/occupancy on cache &amp; daemon; served counts + store_objects/store_index_bytes/store_segments/store_refreshes on serve; repo_<em> + edge_</em> on Workers.</p>
     <dl class="nv-endpoint-grid">
       <dt class="nv-endpoint-k">Request</dt>
       <dd class="nv-endpoint-v">Empty body</dd>
@@ -96,16 +100,52 @@
     </dl>
   </div>
 </section>
-<h2 id="object-endpoints-identical-across-tiers">Object endpoints (identical across tiers)</h2>
-<p>Served identically by <code>nv-server serve</code>, <code>nv-server cache</code>, and <code>nv-server daemon</code>. Clients verify SHA-256 on arrival for <code>blob</code>, <code>tree</code>, and <code>changeset</code> namespaces (derived objects are keyed by changeset ID or <code>H(cs, path)</code>, not a hash of their own bytes).</p>
+<h2 id="frame-object-endpoints-identical-across-tiers">Frame &amp; object endpoints (identical across tiers)</h2>
+<p>Served identically by <code>nv-server serve</code>, <code>nv-server cache</code>, <code>nv-server daemon</code>, and Cloudflare Workers. <code>nv</code> and cache tiers prefer <code>POST /v1/frames</code> so objects travel compressed end-to-end without recompressing.</p>
+<section class="nv-endpoint" id="get-frame">
+  <div class="nv-endpoint-head">
+    <span class="nv-method nv-method-get">GET</span>
+    <code class="nv-endpoint-path">/v1/frame/{namespace}/{hash}</code>
+    <span class="nv-endpoint-tier">serve · cache · daemon · worker</span>
+  </div>
+  <div class="nv-endpoint-body">
+    <p class="nv-endpoint-desc">Fetch one immutable self-contained compressed frame (magic 0xF7, never a delta). Sets Cache-Control: public, max-age=31536000, immutable (cached by Cloudflare Cache API at the edge).</p>
+    <dl class="nv-endpoint-grid">
+      <dt class="nv-endpoint-k">Request</dt>
+      <dd class="nv-endpoint-v">Empty body</dd>
+      <dt class="nv-endpoint-k">Response</dt>
+      <dd class="nv-endpoint-v">200 application/octet-stream frame bytes</dd>
+      <dt class="nv-endpoint-k">Refusals</dt>
+      <dd class="nv-endpoint-v"><div class="nv-refusal-list"><span class="nv-refusal-badge"><span class="nv-refusal-status">400</span> Invalid</span><span class="nv-refusal-badge"><span class="nv-refusal-status">404</span> Missing</span><span class="nv-refusal-badge"><span class="nv-refusal-status">500</span> Corrupt</span><span class="nv-refusal-badge"><span class="nv-refusal-status">503</span> Store</span></div></dd>
+    </dl>
+  </div>
+</section>
+<section class="nv-endpoint" id="post-frames">
+  <div class="nv-endpoint-head">
+    <span class="nv-method nv-method-post">POST</span>
+    <code class="nv-endpoint-path">/v1/frames</code>
+    <span class="nv-endpoint-tier">serve · cache · daemon · worker</span>
+  </div>
+  <div class="nv-endpoint-body">
+    <p class="nv-endpoint-desc">Batch-fetch up to objects_wants_max (4,096) self-contained frames in request order, stopping before objects_response_bytes_max (64 MiB). Used by nv and cache tiers; callers page remaining wants.</p>
+    <dl class="nv-endpoint-grid">
+      <dt class="nv-endpoint-k">Request</dt>
+      <dd class="nv-endpoint-v">u32 count, followed by count x (namespace_tag, 32-byte hash)</dd>
+      <dt class="nv-endpoint-k">Response</dt>
+      <dd class="nv-endpoint-v">u32 answered_count, followed by answered_count x (0 missing | 1 + frame_bytes)</dd>
+      <dt class="nv-endpoint-k">Refusals</dt>
+      <dd class="nv-endpoint-v"><div class="nv-refusal-list"><span class="nv-refusal-badge"><span class="nv-refusal-status">400</span> Invalid</span><span class="nv-refusal-badge"><span class="nv-refusal-status">413</span> Full (objects_wants_max)</span><span class="nv-refusal-badge"><span class="nv-refusal-status">500</span> Corrupt</span><span class="nv-refusal-badge"><span class="nv-refusal-status">503</span> Store</span></div></dd>
+    </dl>
+  </div>
+</section>
 <section class="nv-endpoint" id="get-object">
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/object/{namespace}/{hash}</code>
-    <span class="nv-endpoint-tier">serve · cache · daemon</span>
+    <span class="nv-endpoint-tier">serve · cache · daemon · worker</span>
   </div>
   <div class="nv-endpoint-body">
-    <p class="nv-endpoint-desc">Fetch one immutable object by namespace and 64-hex SHA-256 key. Sets Cache-Control: public, max-age=31536000, immutable.</p>
+    <p class="nv-endpoint-desc">Fetch one immutable object as raw uncompressed bytes. Sets Cache-Control: public, max-age=31536000, immutable.</p>
     <dl class="nv-endpoint-grid">
       <dt class="nv-endpoint-k">Request</dt>
       <dd class="nv-endpoint-v">Empty body</dd>
@@ -120,15 +160,15 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-post">POST</span>
     <code class="nv-endpoint-path">/v1/objects</code>
-    <span class="nv-endpoint-tier">serve · cache · daemon</span>
+    <span class="nv-endpoint-tier">serve · cache · daemon · worker</span>
   </div>
   <div class="nv-endpoint-body">
-    <p class="nv-endpoint-desc">Batch-fetch up to objects_wants_max (4,096) objects in request order. Stops adding items before exceeding objects_response_bytes_max (64 MiB); callers page remaining wants.</p>
+    <p class="nv-endpoint-desc">Batch-fetch up to objects_wants_max (4,096) raw uncompressed objects in request order, paged by objects_response_bytes_max.</p>
     <dl class="nv-endpoint-grid">
       <dt class="nv-endpoint-k">Request</dt>
       <dd class="nv-endpoint-v">u32 count, followed by count x (namespace_tag, 32-byte hash)</dd>
       <dt class="nv-endpoint-k">Response</dt>
-      <dd class="nv-endpoint-v">u32 answered_count, followed by answered_count x (0 for missing | 1 + bytes)</dd>
+      <dd class="nv-endpoint-v">u32 answered_count, followed by answered_count x (0 missing | 1 + raw_bytes)</dd>
       <dt class="nv-endpoint-k">Refusals</dt>
       <dd class="nv-endpoint-v"><div class="nv-refusal-list"><span class="nv-refusal-badge"><span class="nv-refusal-status">400</span> Invalid</span><span class="nv-refusal-badge"><span class="nv-refusal-status">413</span> Full (objects_wants_max)</span><span class="nv-refusal-badge"><span class="nv-refusal-status">500</span> Corrupt</span><span class="nv-refusal-badge"><span class="nv-refusal-status">503</span> Store</span></div></dd>
     </dl>
@@ -139,7 +179,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/changeset/{hash}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Fetch a validated, canonically encoded Changeset by its ID.</p>
@@ -157,7 +197,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/root-tree/{hash}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Return the root Namespace::Tree hash for a changeset, deriving and caching it lazily if needed.</p>
@@ -175,10 +215,10 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/diff/{from}/{to}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
-    <p class="nv-endpoint-desc">Compute the sorted minimal Change list transforming changeset {from} into {to}, skipping identical Merkle subtrees.</p>
+    <p class="nv-endpoint-desc">Compute the sorted minimal Change list transforming changeset {from} into {to}, skipping equal Merkle subtrees.</p>
     <dl class="nv-endpoint-grid">
       <dt class="nv-endpoint-k">Request</dt>
       <dd class="nv-endpoint-v">Empty body</dd>
@@ -193,7 +233,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/merge-base/{a}/{b}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Compute the lowest common ancestor of changesets {a} and {b} using power-of-two ancestry skip lists.</p>
@@ -211,7 +251,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/is-ancestor/{a}/{b}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Return whether changeset {a} is an ancestor of changeset {b} in O(log n) along first-parent history.</p>
@@ -229,10 +269,10 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/ref/{ref}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker DO</span>
   </div>
   <div class="nv-endpoint-body">
-    <p class="nv-endpoint-desc">Read the current changeset hash pointed to by ref {ref}.</p>
+    <p class="nv-endpoint-desc">Read the current changeset hash pointed to by ref {ref}. Routed to RepoObject Durable Object on Workers.</p>
     <dl class="nv-endpoint-grid">
       <dt class="nv-endpoint-k">Request</dt>
       <dd class="nv-endpoint-v">Empty body</dd>
@@ -247,7 +287,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/refs?prefix={prefix}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker DO</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">List refs matching optional query parameter prefix in sorted order, bounded by list_entries_max.</p>
@@ -265,7 +305,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/history/{hash}/{path}?limit={N}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Walk the history tree from changeset {hash} for {path}, returning up to limit changeset IDs newest first (default Config::history_entries_max = 10,000).</p>
@@ -283,7 +323,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/blame/{hash}/{path}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Return line-ownership runs for {path} at changeset {hash}, computed lazily from prior blame plus line diffs.</p>
@@ -301,7 +341,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-get">GET</span>
     <code class="nv-endpoint-path">/v1/file/{hash}/{path}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Look up {path} in the root tree of {hash} and return its raw blob bytes if present.</p>
@@ -320,7 +360,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-post">POST</span>
     <code class="nv-endpoint-path">/v1/blob</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Store raw file bytes under Namespace::Blob keyed by their SHA-256 hash. Bounded by Config::blob_bytes_max (64 MiB).</p>
@@ -338,7 +378,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-post">POST</span>
     <code class="nv-endpoint-path">/v1/commit</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Validate parents, blobs, paths, and limits; persist the changeset and its derived root tree, history tree, and ancestry record.</p>
@@ -356,7 +396,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-post">POST</span>
     <code class="nv-endpoint-path">/v1/rebase/{changeset}/{onto}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Three-way rebase {changeset} onto {onto} on the server in O(changes x depth) without touching any client working copy.</p>
@@ -374,7 +414,7 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-post">POST</span>
     <code class="nv-endpoint-path">/v1/merge</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker isolate</span>
   </div>
   <div class="nv-endpoint-body">
     <p class="nv-endpoint-desc">Create a two-parent merge changeset combining ours and theirs on the server.</p>
@@ -392,17 +432,17 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-post">POST</span>
     <code class="nv-endpoint-path">/v1/land/{ref}/{changeset}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker DO</span>
   </div>
   <div class="nv-endpoint-body">
-    <p class="nv-endpoint-desc">Read {ref}, rebase {changeset} onto it if {ref} moved, and atomically advance {ref} via compare-and-swap (retrying up to land_attempts_max = 16).</p>
+    <p class="nv-endpoint-desc">Land {changeset} onto {ref}. With --land-combiner on (default) or on Cloudflare Workers DO, prepares in parallel and batches disjoint candidates behind one CAS; merge changesets or --land-combiner off use Repo::land directly.</p>
     <dl class="nv-endpoint-grid">
       <dt class="nv-endpoint-k">Request</dt>
       <dd class="nv-endpoint-v">Empty body</dd>
       <dt class="nv-endpoint-k">Response</dt>
       <dd class="nv-endpoint-v">encode_land: u8(1) + changeset: Hash + previous: Option&lt;Hash&gt; + rebased: u8 + attempts: u32</dd>
       <dt class="nv-endpoint-k">Refusals</dt>
-      <dd class="nv-endpoint-v"><div class="nv-refusal-list"><span class="nv-refusal-badge"><span class="nv-refusal-status">400</span> Invalid</span><span class="nv-refusal-badge"><span class="nv-refusal-status">404</span> Missing</span><span class="nv-refusal-badge"><span class="nv-refusal-status">409</span> Conflict</span><span class="nv-refusal-badge"><span class="nv-refusal-status">409</span> AlreadyPresent</span><span class="nv-refusal-badge"><span class="nv-refusal-status">429</span> Contended</span><span class="nv-refusal-badge"><span class="nv-refusal-status">503</span> Store</span></div></dd>
+      <dd class="nv-endpoint-v"><div class="nv-refusal-list"><span class="nv-refusal-badge"><span class="nv-refusal-status">400</span> Invalid</span><span class="nv-refusal-badge"><span class="nv-refusal-status">404</span> Missing</span><span class="nv-refusal-badge"><span class="nv-refusal-status">409</span> Conflict</span><span class="nv-refusal-badge"><span class="nv-refusal-status">409</span> AlreadyPresent</span><span class="nv-refusal-badge"><span class="nv-refusal-status">413</span> Full (mailbox/lanes)</span><span class="nv-refusal-badge"><span class="nv-refusal-status">429</span> Contended</span><span class="nv-refusal-badge"><span class="nv-refusal-status">503</span> Store</span></div></dd>
     </dl>
   </div>
 </section>
@@ -410,10 +450,10 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-post">POST</span>
     <code class="nv-endpoint-path">/v1/ref/{ref}</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker DO</span>
   </div>
   <div class="nv-endpoint-body">
-    <p class="nv-endpoint-desc">Direct low-level compare-and-swap on ref {ref} (used for deploy or release refs).</p>
+    <p class="nv-endpoint-desc">Direct low-level compare-and-swap on ref {ref} (used for deploy/release refs or nv/dictionary).</p>
     <dl class="nv-endpoint-grid">
       <dt class="nv-endpoint-k">Request</dt>
       <dd class="nv-endpoint-v">encode_cas: expected: Option&lt;Hash&gt; + new: Hash</dd>
@@ -428,10 +468,10 @@
   <div class="nv-endpoint-head">
     <span class="nv-method nv-method-post">POST</span>
     <code class="nv-endpoint-path">/v1/write</code>
-    <span class="nv-endpoint-tier">serve only</span>
+    <span class="nv-endpoint-tier">serve · worker DO</span>
   </div>
   <div class="nv-endpoint-body">
-    <p class="nv-endpoint-desc">Single-round-trip checkout-free write: stores blobs, commits a changeset, and optionally lands it on a target ref. Rejects duplicate paths in one request.</p>
+    <p class="nv-endpoint-desc">Single-round-trip checkout-free write: stores blobs, commits (using lazy commit_for_land when landing through the combiner), and optionally lands on a target ref. Rejects duplicate paths in one request.</p>
     <dl class="nv-endpoint-grid">
       <dt class="nv-endpoint-k">Request</dt>
       <dd class="nv-endpoint-v">WriteRequest: (parent: Option&lt;Hash&gt;, author, message, time_ms, edits: [path + Delete|Put(kind, bytes)], land: Option&lt;ref&gt;)</dd>
@@ -443,15 +483,15 @@
   </div>
 </section>
 <h2 id="refusal-mapping">Refusal mapping</h2>
-<p>Every domain error crosses the wire with header <code>x-nv-refusal: 1</code>, <code>content-type: application/octet-stream</code>, an HTTP status code from <code>status_of</code>, and a binary body encoded by <code>encode_refusal</code>. <code>RemoteRepo</code> decodes the header and body back into a typed <code>nanoversion_core::Refusal</code>.</p>
+<p>Every domain error crosses the wire with header <code>x-nv-refusal: 1</code>, <code>content-type: application/octet-stream</code>, an HTTP status code from <code>status_of</code>, and a binary body encoded by <code>encode_refusal</code>. <code>RemoteRepo</code> decodes the response back into a typed <code>nanoversion_core::Refusal</code>.</p>
 <div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Wire tag</th><th><code>Refusal</code> variant</th><th>HTTP status</th><th>Encoded payload</th></tr></thead><tbody><tr><td><code>1</code></td><td><code>Refusal::Store(StoreError)</code></td><td><code>503</code></td><td>Sub-tag <code>1</code> Unavailable(<code>str</code>), <code>2</code> Timeout(<code>str</code>), <code>3</code> Corrupt(<code>namespace, hash</code>), <code>4</code> Protocol(<code>str</code>)</td></tr>
 <tr><td><code>2</code></td><td><code>Refusal::Missing { what, key }</code></td><td><code>404</code></td><td><code>str what</code> + <code>32-byte hash</code></td></tr>
 <tr><td><code>3</code></td><td><code>Refusal::Corrupt { what, key }</code></td><td><code>500</code></td><td><code>str what</code> + <code>32-byte hash</code></td></tr>
 <tr><td><code>4</code></td><td><code>Refusal::Invalid { what }</code></td><td><code>400</code></td><td><code>str what</code></td></tr>
-<tr><td><code>5</code></td><td><code>Refusal::Full { bound, value }</code></td><td><code>413</code></td><td><code>str bound</code> + <code>u64 value</code></td></tr>
+<tr><td><code>5</code></td><td><code>Refusal::Full { bound, value }</code></td><td><code>413</code></td><td><code>str bound</code> + <code>u64 value</code> (covers wire limits, <code>mailbox_lands_max</code>, <code>lanes_max</code>, <code>needs_max</code>, <code>rounds_max</code>, <code>round_rounds_max</code>)</td></tr>
 <tr><td><code>6</code></td><td><code>Refusal::Conflict(Conflict)</code></td><td><code>409</code></td><td><code>u32 count</code> + <code>count x str path</code></td></tr>
 <tr><td><code>7</code></td><td><code>Refusal::Contended { attempts }</code></td><td><code>429</code></td><td><code>u32 attempts</code></td></tr>
-<tr><td><code>8</code></td><td><code>Refusal::AlreadyPresent { onto }</code></td><td><code>409</code></td><td><code>32-byte hash onto</code></td></tr></tbody></table></div><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
+<tr><td><code>8</code></td><td><code>Refusal::AlreadyPresent { onto }</code></td><td><code>409</code></td><td><code>32-byte hash onto</code></td></tr></tbody></table></div><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/workers/">Workers</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
   <script src="/ds/nv.js" defer></script>
 </body>
 </html>
