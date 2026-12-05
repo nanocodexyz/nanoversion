@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export SHIPPY_REMOTE_BUILD=0
+cargo fmt --all --check
+cargo clippy --release --workspace --all-targets -- -D warnings
+cargo build --release --workspace
+if [ -x bin/nanoversion-sim/sweep.sh ]; then
+  bin/nanoversion-sim/sweep.sh "${SWEEP_SEEDS:-200}" "${SWEEP_STEPS:-400}"
+fi

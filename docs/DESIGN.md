@@ -1,0 +1,70 @@
+# Design
+
+nanoversion takes the design Anthropic described in [Redesigning source control at Anthropic](https://www.anthropic.com/engineering/redesigning-source-control) (Scion, Oct 2026), which builds on Meta's Mononoke and its Bonsai data model, and makes it small, dependency-free and hostable on any object store.
+
+## The bar
+
+What Anthropic reports for Scion, which nanoversion measures itself against with `bin/nanoversion-bench`:
+
+| Metric | Scion |
+| --- | --- |
+| Changes merged per day | 30,000+ (Sep 2026), from 2,500 (May 2026) |
+| Checkouts per day for CI | ~25 million |
+| Naive git traffic avoided | 600+ PB/day (100 GB main history, 25 GB compressed working copy) |
+| Infrastructure CPU and memory | 200x less than the git mirror fleet |
+| CI checkout time | seconds, from minutes (two orders of magnitude) |
+| CI CPU capacity freed | 25% |
+| Cache hit rate per tier | over 99% |
+| Developer rebase | 2.7 s, from 13 s (4.8x) |
+| Agent source control time per change | 3.7 min, from 34 min (9.2x) |
+| Commit cost | scales with the change, not the repository |
+
+## Principles
+
+- Clients are always online. The server is reachable; clients fetch what they need when they need it.
+- Client-server asymmetry. The server answers history and blame, creates commits, merges and rebases. The client keeps a bounded object cache, lays out a working copy and computes almost nothing.
+- Every query the client uses is an API, so jobs (CI, bisect, revert, deploy) need no local repository.
+- Everything scales horizontally. No packfiles, no repository maintenance, no fully materialized copy anywhere.
+- Commits are cheap, incremental and lock-free. Refs are discouraged except main and release or deploy refs; moving one is a single compare-and-swap, separate from creating changesets.
+- The working copy is optional and sparse by design.
+
+## Data model
+
+A **changeset** is the unit of work: parents (0 to 2, first parent is the main line), author, message, time, and the sorted list of files that changed relative to the first parent, each a `Put` (path, kind, content hash, size) or a `Delete`. Its id is the SHA-256 of its canonical encoding (`Changeset::encode`). File contents are blobs keyed by the SHA-256 of their bytes.
+
+The object store holds immutable objects in namespaces (`Namespace`): `Blob`, `Changeset`, `Tree`, and `Derived(kind)`. Refs are the only mutable state, and only through `RefStore::compare_and_swap`.
+
+## Derived data
+
+Everything that is not the changeset itself is derived data, defined recursively: its value for a changeset is computed from that changeset and its parents' values, lazily on first request, and stored under `Derived(kind)` keyed by the changeset id (or a hash of changeset id and path). Because inputs are immutable, any server computes the same bytes, and any cache can hold them forever. Kinds:
+
+- **Root tree** (`Repo::root_tree`): a content Merkle tree of directories (`Tree`, in `Namespace::Tree`, keyed by the hash of its encoding) built from the first parent's root tree by rewriting only the directories on changed paths. Two changesets with the same content share trees, so checkouts dedupe across commits.
+- **History tree**: the same shape, but each entry holds the id of the changeset that last changed that path. `Repo::history` walks it: last change of a path, then the same lookup in that changeset's first parent, and so on. `Repo::blame` is computed only at changesets that changed the file, from the blame at the previous change plus a line diff.
+- **Generation and skip list**: generation is one more than the largest parent generation; the skip list holds first-parent ancestors at power-of-two distances, so ancestry and merge base cost O(log n).
+
+## Server-side operations
+
+All on `Repo<S: ObjectStore + RefStore>`:
+
+- `commit`: validate (limits, paths, blobs exist, parents exist), store, return the id. Cost O(changes).
+- `diff(from, to)`: compare root trees, skipping equal subtree hashes. Cost O(difference).
+- `rebase(changeset, onto)`: for each changed path compare the base (first parent), ours and onto. Untouched upstream, take ours; identical, take it; both edited text, three-way line merge; anything else is a `Conflict` naming the paths. Cost O(changes x depth), never O(history).
+- `land(ref, changeset)`: read the ref, rebase onto it when it moved, compare-and-swap; retry up to `land_attempts_max`, then `Refusal::Contended`. No global lock and no merge queue: concurrent lands that touch different files never conflict, and ones that touch the same lines get a typed conflict an agent can fix.
+- `merge`, `merge_base`, `is_ancestor`, `lookup`, `read_file`, `history`, `blame`.
+
+## Fetch protocol and tiers
+
+Clients never say what they have. They ask for objects they want, by hash: starting from a root tree, fetch the trees missing from the local cache, recursively, only under the directories requested (sparse), then the blobs (or fetch blobs on first read: virtual). Every request is for an immutable object, so any tier can answer it.
+
+`nv-server` (authoritative, over a store), `nv-server cache` (regional, bounded in-memory, forwards misses upstream) and `nv-server daemon` (per node, bounded on-disk) answer the identical object RPC, so a client never knows the topology. Mutations and queries go to an authoritative server; any number of them can run over one store because all writes are immutable puts or a ref CAS.
+
+## Stores
+
+- `MemoryStore` (core): for the simulator and tests.
+- Directory: objects as files, written with rename; refs with a lock file and rename.
+- S3-compatible: objects as keys, refs with conditional writes (`If-Match` / `If-None-Match`), SigV4 signing. Plain HTTP: put TLS in a sidecar or use a private network.
+- Postgres: one objects table and one refs table, CAS as a conditional UPDATE or INSERT, wire protocol v3 with SCRAM-SHA-256. Plain TCP or a Unix socket.
+
+## Toward production
+
+The end state is changesets as the unit that ships: a deploy ref (`deploy/<env>`) is moved by compare-and-swap from a metric, an approval or a nanofactory rollout, and `diff(deployed, candidate)` is the versioned change that goes out. Nanocode cloud agents commit and land through the API without a checkout.

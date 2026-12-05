@@ -1,0 +1,9 @@
+[package]
+name = "nanoversion-core"
+description = "Changesets, derived data and server-side commit, rebase and land over any object store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
