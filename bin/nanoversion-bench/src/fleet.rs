@@ -75,7 +75,7 @@ impl Api for Routed {
     }
 }
 
-fn build(plan: &FleetPlan, url: &str) -> Fallible<Hash> {
+pub fn build_repository(seed: u64, files: u64, history: u64, url: &str) -> Fallible<Hash> {
     let config = nanoversion_stores::Config {
         sync_writes: false,
         ..nanoversion_stores::Config::default()
@@ -83,9 +83,9 @@ fn build(plan: &FleetPlan, url: &str) -> Fallible<Hash> {
     let store = nanoversion_stores::open(url, &Default::default(), config).map_err(refused)?;
     let repo = Repo::new(store, Config::standard());
     let synthetic = Plan {
-        seed: plan.seed,
-        files: plan.files,
-        history: plan.history,
+        seed,
+        files,
+        history,
         marks: Vec::new(),
     };
     api::build(&repo, &synthetic, "fleet")?;
@@ -277,7 +277,7 @@ pub fn run(plan: &FleetPlan) -> Fallible<Table> {
     let root = plan.work.join("fleet-repo");
     let _ = std::fs::remove_dir_all(&root);
     let url = format!("log:{}", root.display());
-    build(plan, &url)?;
+    build_repository(plan.seed, plan.files, plan.history, &url)?;
     let mut table = Table::new("11. Horizontal: N authoritative servers over one log store", &COLUMNS);
     let mut run_index: u64 = 100;
     for &count in plan.servers {

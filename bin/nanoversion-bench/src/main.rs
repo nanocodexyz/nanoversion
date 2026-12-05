@@ -2,6 +2,7 @@ mod agents;
 mod api;
 mod checkout;
 mod cost;
+mod fanout;
 mod fleet;
 mod git;
 mod lands;
@@ -27,10 +28,10 @@ use std::time::{Duration, Instant};
 pub type Fallible<T> = Result<T, String>;
 
 pub const TIER_BYTES_MAX: u64 = 8 << 30;
-pub const SECTIONS: [&str; 7] = ["lands", "rebase", "cost", "checkout", "agents", "scale", "fleet"];
+pub const SECTIONS: [&str; 8] = ["lands", "rebase", "cost", "checkout", "agents", "scale", "fleet", "fanout"];
 pub const DEFAULT_SECTIONS: [&str; 5] = ["lands", "rebase", "cost", "checkout", "agents"];
 
-const USAGE: &str = "usage: nanoversion-bench [--markdown] [--sections lands,rebase,cost,checkout,agents,scale,fleet]
+const USAGE: &str = "usage: nanoversion-bench [--markdown] [--sections lands,rebase,cost,checkout,agents,scale,fleet,fanout]
   [--files 100000] [--history 10000] [--seed 1] [--work DIR]
   [--seconds 5] [--threads 1,8,32,128] [--server-workers 64]
   [--rebase-over 1,100,1000,10000] [--runs 5]
@@ -39,7 +40,7 @@ const USAGE: &str = "usage: nanoversion-bench [--markdown] [--sections lands,reb
   [--nodes 8] [--rounds 12] [--round-lands 5] [--agents 8] [--agent-changes 10]
   [--scale-files 1000000] [--scale-history 100000] [--scale-store log:WORK/scale-repo] [--scale-hot 16]
   [--scale-threads 2] [--scale-checkpoints 1000,10000,100000] [--scale-ref-every 1000] [--scale-sparse t00/a0/b0]
-  [--fleet-servers 1,2,4] [--fleet-agents 128,1024]";
+  [--fleet-servers 1,2,4] [--fleet-agents 128,1024] [--fanout-daemons 32,100] [--fanout-rounds 4]";
 
 struct Options {
     markdown: bool,
@@ -76,6 +77,8 @@ struct Options {
     scale_sparse: String,
     fleet_servers: Vec<u64>,
     fleet_agents: Vec<u64>,
+    fanout_daemons: Vec<u64>,
+    fanout_rounds: u64,
 }
 
 impl Options {
@@ -131,6 +134,8 @@ fn parse(args: &[String]) -> Fallible<Options> {
         scale_sparse: "t00/a0/b0".to_string(),
         fleet_servers: vec![1, 2, 4],
         fleet_agents: vec![128, 1024],
+        fanout_daemons: vec![32, 100],
+        fanout_rounds: 4,
     };
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -178,6 +183,8 @@ fn parse(args: &[String]) -> Fallible<Options> {
                     "--scale-sparse" => options.scale_sparse = value.clone(),
                     "--fleet-servers" => options.fleet_servers = numbers(value)?,
                     "--fleet-agents" => options.fleet_agents = numbers(value)?,
+                    "--fanout-daemons" => options.fanout_daemons = numbers(value)?,
+                    "--fanout-rounds" => options.fanout_rounds = number(value)?,
                     _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
                 }
             }
@@ -192,8 +199,12 @@ fn parse(args: &[String]) -> Fallible<Options> {
     if options.threads.contains(&0) || options.agents == 0 || options.agents > plan::TOP_DIRECTORIES {
         return Err(format!("--threads positive, --agents in 1..={}", plan::TOP_DIRECTORIES));
     }
-    if options.fleet_servers.contains(&0) || options.fleet_agents.contains(&0) {
-        return Err("--fleet-servers and --fleet-agents positive".to_string());
+    if options.fleet_servers.contains(&0)
+        || options.fleet_agents.contains(&0)
+        || options.fanout_daemons.contains(&0)
+        || options.fanout_rounds < 2
+    {
+        return Err("--fleet-servers, --fleet-agents and --fanout-daemons positive, --fanout-rounds at least 2".to_string());
     }
     if options.scale_threads == 0 || options.scale_ref_every == 0 || options.scale_files < plan::FILES_MIN + options.scale_hot {
         return Err(format!(
@@ -775,6 +786,19 @@ fn run(args: &[String]) -> Fallible<()> {
             servers: &options.fleet_servers,
             agents: &options.fleet_agents,
             seconds: options.seconds,
+            binary: &binary,
+            work: &work,
+        })?);
+    }
+    if options.has("fanout") {
+        let binary = procs::sibling("nv-server")?;
+        tables.entry(12).or_default().push(fanout::run(&fanout::FanoutPlan {
+            seed: options.seed,
+            files: options.files,
+            history: options.history,
+            daemons: &options.fanout_daemons,
+            rounds: options.fanout_rounds,
+            round_lands: options.round_lands,
             binary: &binary,
             work: &work,
         })?);
