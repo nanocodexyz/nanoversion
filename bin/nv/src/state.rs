@@ -150,11 +150,16 @@ pub fn decode_index(text: &str) -> Result<Index, NvError> {
 pub struct ObjectCache {
     root: PathBuf,
     bytes_max: u64,
+    bytes_used: Option<u64>,
 }
 
 impl ObjectCache {
     pub fn new(root: PathBuf, bytes_max: u64) -> ObjectCache {
-        ObjectCache { root, bytes_max }
+        ObjectCache {
+            root,
+            bytes_max,
+            bytes_used: None,
+        }
     }
 
     fn path(&self, namespace: Namespace, key: &Hash) -> PathBuf {
@@ -186,19 +191,25 @@ impl ObjectCache {
         files
     }
 
-    pub fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), NvError> {
-        if bytes.len() as u64 > self.bytes_max {
+    pub fn put(&mut self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), NvError> {
+        let bytes_new = bytes.len() as u64;
+        if bytes_new > self.bytes_max {
             return Ok(());
         }
-        let files = self.files();
-        let mut bytes_used: u64 = files.iter().map(|(_, bytes)| bytes).sum();
-        for (path, file_bytes) in files {
-            if bytes_used + bytes.len() as u64 <= self.bytes_max {
-                break;
+        let mut bytes_used = match self.bytes_used {
+            Some(bytes_used) => bytes_used,
+            None => self.files().iter().map(|(_, bytes)| bytes).sum(),
+        };
+        if bytes_used + bytes_new > self.bytes_max {
+            for (path, file_bytes) in self.files() {
+                if bytes_used + bytes_new <= self.bytes_max {
+                    break;
+                }
+                std::fs::remove_file(&path).map_err(io(format!("evict {}", path.display())))?;
+                bytes_used = bytes_used.saturating_sub(file_bytes);
             }
-            std::fs::remove_file(&path).map_err(io(format!("evict {}", path.display())))?;
-            bytes_used -= file_bytes;
         }
+        self.bytes_used = Some(bytes_used + bytes_new);
         let path = self.path(namespace, key);
         let directory = path.parent().expect("cache path has a namespace directory");
         std::fs::create_dir_all(directory).map_err(io(format!("create {}", directory.display())))?;
