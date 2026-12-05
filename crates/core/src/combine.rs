@@ -1,5 +1,5 @@
 use crate::cache::{ObjectCache, TreeCache};
-use crate::derived::{DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
+use crate::derived::{Ancestry, DERIVED_ANCESTRY, DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
 use crate::hash::Hash;
 use crate::model::{Change, Changeset, Path};
 use crate::repo::{Canary, LandOutcome, Refusal, Repo};
@@ -72,6 +72,7 @@ pub struct LandLog {
     heads: VecDeque<(Hash, Touched)>,
     trees: Option<Arc<TreeCache>>,
     objects: Option<ObjectCache>,
+    ancestry: BTreeMap<Hash, Ancestry>,
 }
 
 impl LandLog {
@@ -303,7 +304,12 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             }
         };
         self.log_sync(log, head);
-        let (stack, touched) = self.stack_items(head, items, log, pending);
+        let mut known = std::mem::take(&mut log.ancestry);
+        if known.len() as u64 > self.config.land_overlay_objects_max {
+            known.clear();
+        }
+        let (stack, touched) = self.stack_items(head, items, log, &mut known, pending);
+        log.ancestry = known;
         if stack.is_empty() {
             return;
         }
@@ -372,6 +378,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         head: Option<Hash>,
         items: Vec<(T, Prepared)>,
         log: &LandLog,
+        known: &mut BTreeMap<Hash, Ancestry>,
         pending: &mut Pending<T>,
     ) -> (Vec<Stacked<T>>, Touched) {
         let skips = self.config.canary == Canary::CombinerSkipsRebase;
@@ -401,7 +408,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 continue;
             }
             batch.extend(&Touched::of(&item.changes));
-            match self.stack_one(head, &stack, &item) {
+            match self.stack_one(head, &stack, &item, known) {
                 Ok(id) => stack.push(Stacked {
                     order,
                     tag,
@@ -454,7 +461,13 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         }
     }
 
-    fn stack_one<T>(&self, head: Option<Hash>, stack: &[Stacked<T>], item: &Prepared) -> Result<Hash, Refusal> {
+    fn stack_one<T>(
+        &self,
+        head: Option<Hash>,
+        stack: &[Stacked<T>],
+        item: &Prepared,
+        known: &mut BTreeMap<Hash, Ancestry>,
+    ) -> Result<Hash, Refusal> {
         let mut onto = stack.last().map(|stacked| stacked.id).or(head);
         if stack.is_empty() && (head.is_none() || (item.loaded.first_parent() == onto && item.changes == item.loaded.changes)) {
             return Ok(item.candidate);
@@ -473,7 +486,9 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         let bytes = changeset.encode();
         let id = Hash::of(&bytes);
         self.store.put(Namespace::Changeset, &id, &bytes)?;
-        self.ancestry(&id)?;
+        let ancestry = self.ancestry_compute(changeset.parents, known)?;
+        self.put_derived(DERIVED_ANCESTRY, &id, &ancestry.encode())?;
+        known.insert(id, ancestry);
         Ok(id)
     }
 

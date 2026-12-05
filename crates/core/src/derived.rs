@@ -238,7 +238,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         Ok(found)
     }
 
-    fn ancestry_compute(&self, parents: Vec<Hash>, known: &mut BTreeMap<Hash, Ancestry>) -> Result<Ancestry, Refusal> {
+    pub(crate) fn ancestry_compute(&self, parents: Vec<Hash>, known: &mut BTreeMap<Hash, Ancestry>) -> Result<Ancestry, Refusal> {
         let Some(&first) = parents.first() else {
             return Ok(Ancestry {
                 generation: 1,

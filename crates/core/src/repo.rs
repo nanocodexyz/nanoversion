@@ -248,11 +248,21 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     }
 
     pub fn commit_for_land(&self, changeset: Changeset) -> Result<Hash, Refusal> {
-        self.check_commit(&changeset)?;
+        self.check_limits(&changeset)?;
+        for parent in &changeset.parents {
+            if self.store.get(Namespace::Changeset, parent)?.is_none() {
+                return Err(Refusal::Missing {
+                    what: "changeset",
+                    key: *parent,
+                });
+            }
+        }
+        self.check_blobs(&changeset, |hash| {
+            Ok(self.store.get(Namespace::Blob, hash)?.map(|bytes| bytes.len()))
+        })?;
         let bytes = changeset.encode();
         let id = Hash::of(&bytes);
         self.store.put(Namespace::Changeset, &id, &bytes)?;
-        self.ancestry(&id)?;
         Ok(id)
     }
 
@@ -261,13 +271,17 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         for parent in &changeset.parents {
             self.changeset(parent)?;
         }
+        self.check_blobs(changeset, |hash| Ok(Some(self.get_blob(hash)?.len())))
+    }
+
+    fn check_blobs(&self, changeset: &Changeset, length: impl Fn(&Hash) -> Result<Option<usize>, Refusal>) -> Result<(), Refusal> {
         if self.config.canary != Canary::CommitSkipsBlobCheck {
             for change in &changeset.changes {
                 if let Change::Put { blob, bytes, path, .. } = change {
-                    let found = self.get_blob(blob)?;
-                    if found.len() as u64 != *bytes {
+                    let found = length(blob)?.ok_or(Refusal::Missing { what: "blob", key: *blob })?;
+                    if found as u64 != *bytes {
                         return Err(Refusal::Invalid {
-                            what: format!("put bytes {bytes} but blob holds {}: {}", found.len(), path.as_str()),
+                            what: format!("put bytes {bytes} but blob holds {found}: {}", path.as_str()),
                         });
                     }
                 }
