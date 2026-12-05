@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Contributing — nanoversion</title>
+  <meta name="description" content="Engineering rules from AGENTS.md, the scripts/check quality gate, the deterministic simulator, all 10 checked invariants (7 core + 3 store), and the 15 planted canaries.">
+  <script>try{var t=localStorage.getItem("nv-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
+  <link rel="stylesheet" href="/ds/tokens.css">
+  <link rel="stylesheet" href="/ds/components.css">
+</head>
+<body>
+  <header class="nv-header">
+    <div class="nv-header-left">
+      <a class="nv-brand" href="/"><svg class="nv-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <rect x="4" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="4" y="10" width="4" height="4" fill="currentColor"/>
+  <rect class="nv-mark-accent" x="4" y="3" width="4" height="4" fill="var(--nv-accent)"/>
+  <line x1="6" y1="7" x2="6" y2="17" stroke="currentColor" stroke-width="2"/>
+  <path class="nv-mark-accent" d="M18 19V14L8 12" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <path class="nv-mark-accent" d="M18 11V7L8 5" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="16" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="16" y="9" width="4" height="4" fill="currentColor"/>
+</svg><span>nanoversion</span></a>
+      <nav class="nv-nav" aria-label="Site">
+        <a class="nv-nav-link" href="/"><span class="nv-ordinal">01 </span>Home</a>
+        <a class="nv-nav-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a>
+        <a class="nv-nav-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a>
+        <a class="nv-nav-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a>
+        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a>
+        <a class="nv-nav-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a>
+        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a>
+        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a>
+        <a class="nv-nav-link" href="/contributing/" aria-current="page"><span class="nv-ordinal">09 </span>Contributing</a>
+        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">10 </span>DS</a>
+      </nav>
+    </div>
+    <div class="nv-header-actions">
+      <button class="nv-theme-btn" type="button" data-nv-theme aria-label="Switch color theme"><span class="nv-theme-prefix">Theme: </span><span data-nv-theme-mode>auto</span></button>
+    </div>
+  </header>
+  <div class="nv-shell"><aside class="nv-sidebar" aria-label="Documentation"><div class="nv-sidebar-group"><div class="nv-sidebar-heading">Documentation</div><ul class="nv-sidebar-list"><li><a class="nv-sidebar-link" href="/"><span class="nv-ordinal">01 </span>Home</a></li>
+          <li><a class="nv-sidebar-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a></li>
+          <li><a class="nv-sidebar-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a></li>
+          <li><a class="nv-sidebar-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a></li>
+          <li><a class="nv-sidebar-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a></li>
+          <li><a class="nv-sidebar-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a></li>
+          <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a></li>
+          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a></li>
+          <li><a class="nv-sidebar-link" href="/contributing/" aria-current="page"><span class="nv-ordinal">09 </span>Contributing</a></li>
+          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">10 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#engineering-rules-agents-md">Engineering rules (AGENTS.md)</a></li><li><a class="nv-toc-link" href="#the-gate-scripts-check">The gate: scripts/check</a></li><li><a class="nv-toc-link" href="#deterministic-simulator-nanoversion-sim">Deterministic simulator (nanoversion-sim)</a></li><li><a class="nv-toc-link" href="#planted-canaries">Planted canaries</a></li><li><a class="nv-toc-link" href="#git-and-swarm-workflow">Git and swarm workflow</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">09 · Internals</div><h1 class="nv-title">Contributing<span class="nv-dot">.</span></h1><p class="nv-lead">Engineering rules from AGENTS.md, the scripts/check quality gate, the deterministic simulator, all 10 checked invariants (7 core + 3 store), and the 15 planted canaries.</p><h2 id="engineering-rules-agents-md">Engineering rules (<code>AGENTS.md</code>)</h2>
+<ul><li><strong>Rust, std only:</strong> Zero dependencies outside this workspace. SHA-256, HTTP/1.1, S3 SigV4, and Postgres wire protocol v3 are implemented in-tree. Adding an external dependency requires justifying its cost and why <code>std</code> cannot suffice in the commit message.</li><li><strong>TigerStyle:</strong> Assert internal invariants, return typed errors for outside input, name every bound with its unit last (e.g. <code>blob_bytes_max</code>, <code>ref_lock_wait_ms</code>), and iterate deterministically (<code>BTreeMap</code>, sorted <code>Vec</code>) wherever order reaches bytes, the wire, or a decision.</li><li><strong>Pure core:</strong> <code>crates/core</code> reads no wall clock, randomness, environment, network, or disk. Time arrives in the changeset; storage enters solely through <code>ObjectStore</code> and <code>RefStore</code>.</li><li><strong>Strict immutability:</strong> Every object is content-addressed or keyed by a deterministic function of immutable inputs. Putting different bytes under an existing key panics in <code>MemoryStore</code> and returns <code>StoreError::Corrupt</code> on external backends.</li><li><strong>Explicit bounds:</strong> Every limit lives in <code>Config</code> or a named constant. Reaching a bound returns <code>Refusal::Full</code> naming the bound—never a silent drop or truncation.</li><li><strong>O(change) scaling:</strong> Commit, rebase, and land cost scales with the size of the change, never the size of the repository or its history.</li><li><strong>No comments or unit tests:</strong> Keep code self-explanatory without comments or unit tests. The deterministic simulator is the test suite.</li></ul>
+<h2 id="the-gate-scripts-check">The gate: <code>scripts/check</code></h2>
+<p>Every commit pushed to <code>master</code> must pass <code>scripts/check</code>:</p>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Run formatting, clippy, release build, sim sweep, and all canaries</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">./scripts/check</span></span>
+<span class="nv-cli-line nv-cli-comment"># runs:</span>
+<span class="nv-cli-line nv-cli-comment">#   cargo fmt --all --check</span>
+<span class="nv-cli-line nv-cli-comment">#   cargo clippy --release --workspace --all-targets -- -D warnings</span>
+<span class="nv-cli-line nv-cli-comment">#   cargo build --release --workspace</span>
+<span class="nv-cli-line nv-cli-comment">#   bin/nanoversion-sim/sweep.sh 200 400</span>
+<span class="nv-cli-line nv-cli-ok">seeds 0..200 steps 400: ok ...</span>
+<span class="nv-cli-line nv-cli-ok">canaries: 15 caught, 0 survived</span></div>
+</div>
+<p>Override the sweep size with <code>SWEEP_SEEDS</code> and <code>SWEEP_STEPS</code>, or run the HTTP/tier end-to-end script directly:</p>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Run deep simulator sweep and e2e test</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">SWEEP_SEEDS=2000 SWEEP_STEPS=1000 ./bin/nanoversion-sim/sweep.sh</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">./scripts/e2e.sh</span></span>
+<span class="nv-cli-line nv-cli-ok">e2e: PASS</span></div>
+</div>
+<h2 id="deterministic-simulator-nanoversion-sim">Deterministic simulator (<code>nanoversion-sim</code>)</h2>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Simulator CLI</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nanoversion-sim [--seed N | --seeds A..B] [--steps M] [--canary NAME | --store-canary NAME | --canaries] [--verbose]</code></pre>
+</div>
+<ul><li>Uses its own seeded <code>xoshiro256**</code> PRNG (default 1,000 steps). Every seed runs <strong>twice</strong> and asserts that the digest of all outcomes and final store contents match bit-for-bit (<code>Invariant::Determinism</code>).</li><li><code>FaultStore</code> wraps <code>MemoryStore</code> and injects seeded <code>Unavailable</code> and <code>Timeout</code> errors on gets, puts, and CAS calls—including outcome-unknown puts/CAS—plus concurrent head races between rebase and CAS.</li><li>Simulates 2 to 32 virtual agents editing hot shared files, per-agent files, nested directories, deletes, chmod, symlinks, binary files, trailing-newline toggles, Unicode lines, file/directory replacements, and 2-4 layer merge stacks.</li><li>Any violation prints <code>violation invariant=X seed=N step=S</code> and a single-command replay invocation.</li></ul>
+<h3 id="system-invariants-7-core-3-store">System invariants (7 core + 3 store)</h3>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Invariant</th><th>What it proves after every step and full sweep</th></tr></thead><tbody><tr><td><strong>Forward</strong></td><td>Every new ref head descends from the previous head with a strictly higher generation; no landed head ever leaves main's ancestry.</td></tr>
+<tr><td><strong>Model</strong></td><td>Files at every head equal an independent reference model (O(n^2) LCS diff3 + slot merge rules). <code>Conflict</code>, <code>AlreadyPresent</code>, and <code>Contended</code> are accepted only when the reference agrees.</td></tr>
+<tr><td><strong>Derived</strong></td><td>Generation, <code>is_ancestor</code>, and <code>merge_base</code> match a reference DAG. Recomputing root tree, history, and blame from scratch in a fresh store holding only blobs and changesets produces identical bytes.</td></tr>
+<tr><td><strong>Addressing</strong></td><td>Every <code>Blob</code>, <code>Tree</code>, and <code>Changeset</code> is keyed by its SHA-256 hash; changesets round-trip; trees are sorted with valid names, no empty dirs, exact byte totals, and no dangling hashes.</td></tr>
+<tr><td><strong>BlameHistory</strong></td><td>Blame covers every line exactly once matching last-touch in the reference; history matches newest-first lineage ending at a delete or earlier directory.</td></tr>
+<tr><td><strong>Cost</strong></td><td><code>put_blob</code> &lt;= 1 store op; commit, rebase, land, and merge stay within <code>attempts * (32 + skip_levels + 6 * changes * (depth + 1)) + 4 * staleness</code>—independent of history length.</td></tr>
+<tr><td><strong>Diff</strong></td><td>Applying <code>diff(a, b)</code> to <code>a</code> produces <code>b</code>; diff is sorted, contains no no-ops, and equals the committed change list.</td></tr>
+<tr><td><strong>StoreObjects</strong></td><td>Three concurrent handles over a two-shard <code>log:</code> store observe every committed object across peer refreshes and reject conflicting rewrites.</td></tr>
+<tr><td><strong>StoreRecovery</strong></td><td>Reopening a sealed + unsealed <code>log:</code> store recovers every object and index entry without loss.</td></tr>
+<tr><td><strong>StoreRefs</strong></td><td>Multi-handle ref CAS obeys expected-value checks and sorted <code>list_refs</code> against the store model.</td></tr></tbody></table></div>
+<h2 id="planted-canaries">Planted canaries</h2>
+<p>Every new invariant ships with a <code>Canary</code> variant in <code>crates/core/src/repo.rs</code>—a one-line gated bug placed where the guarded logic lives. <code>nanoversion-sim --canaries</code> spawns each canary in its own child process across seeds <code>0..64</code> (1,000 steps) and requires every single one to be caught by its intended invariant.</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Canary name</th><th>Intended invariant</th><th>Bug planted</th></tr></thead><tbody><tr><td><code>tree-skips-delete</code></td><td><code>Model</code></td><td>Drops a file deletion when building a content tree</td></tr>
+<tr><td><code>rebase-drops-theirs</code></td><td><code>Model</code></td><td>Drops upstream changes during rebase</td></tr>
+<tr><td><code>commit-skips-blob-check</code></td><td><code>Addressing</code></td><td>Skips verifying referenced blobs exist on commit</td></tr>
+<tr><td><code>land-skips-cas</code></td><td><code>Forward</code></td><td>Overwrites ref head without compare-and-swap check</td></tr>
+<tr><td><code>blame-off-by-one</code></td><td><code>BlameHistory</code></td><td>Shifts blame line range offset by one</td></tr>
+<tr><td><code>skip-list-wrong-jump</code></td><td><code>Derived</code></td><td>Computes an incorrect power-of-two skip-list jump</td></tr>
+<tr><td><code>generation-ignores-second-parent</code></td><td><code>Derived</code></td><td>Ignores second parent when computing merge generation</td></tr>
+<tr><td><code>land-replays-history</code></td><td><code>Cost</code></td><td>Performs O(history) work during land</td></tr>
+<tr><td><code>diff-ignores-kind</code></td><td><code>Diff</code></td><td>Ignores file/executable/symlink kind change in diff</td></tr>
+<tr><td><code>tree-keeps-empty-directory</code></td><td><code>Addressing</code></td><td>Retains empty directory entries in Merkle trees</td></tr>
+<tr><td><code>lazy-tree-skips-change</code></td><td><code>Derived</code></td><td>Drops a change only along the from-scratch derivation path</td></tr>
+<tr><td><code>log-skips-peer-refresh</code></td><td><code>StoreObjects</code></td><td><code>StoreCanary</code>: skips rescanning peer unsealed tails on miss</td></tr>
+<tr><td><code>log-seal-drops-last-entry</code></td><td><code>StoreRecovery</code></td><td><code>StoreCanary</code>: omits the final record when writing a sealed <code>.index</code></td></tr>
+<tr><td><code>log-cas-ignores-expected</code></td><td><code>StoreRefs</code></td><td><code>StoreCanary</code>: overwrites ref without validating expected hash</td></tr>
+<tr><td><code>shards-route-gets-by-second-byte</code></td><td><code>StoreObjects</code></td><td><code>StoreCanary</code>: routes gets by a different byte than puts</td></tr></tbody></table></div>
+<h2 id="git-and-swarm-workflow">Git and swarm workflow</h2>
+<ul><li><strong>Master only:</strong> No pull requests or feature branches; push small, verified commits directly to <code>master</code>.</li><li><strong>Rebase before every push:</strong> Always run <code>git pull --rebase origin master &amp;&amp; git push origin HEAD:master</code>. Never force-push or rewrite another agent's commit.</li><li><strong>Conventional commits:</strong> Use <code>type(scope): summary</code>, followed by a blank line explaining why and the verification commands or benchmark measurements behind it. This repository is public: include no internal links or private details.</li></ul><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
+  <script src="/ds/nv.js" defer></script>
+</body>
+</html>

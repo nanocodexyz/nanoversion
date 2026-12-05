@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quickstart — nanoversion</title>
+  <meta name="description" content="Build the workspace, start an authoritative server on any object store, wire up optional cache tiers, and run a full or checkout-free agent workflow in minutes.">
+  <script>try{var t=localStorage.getItem("nv-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
+  <link rel="stylesheet" href="/ds/tokens.css">
+  <link rel="stylesheet" href="/ds/components.css">
+</head>
+<body>
+  <header class="nv-header">
+    <div class="nv-header-left">
+      <a class="nv-brand" href="/"><svg class="nv-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <rect x="4" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="4" y="10" width="4" height="4" fill="currentColor"/>
+  <rect class="nv-mark-accent" x="4" y="3" width="4" height="4" fill="var(--nv-accent)"/>
+  <line x1="6" y1="7" x2="6" y2="17" stroke="currentColor" stroke-width="2"/>
+  <path class="nv-mark-accent" d="M18 19V14L8 12" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <path class="nv-mark-accent" d="M18 11V7L8 5" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="16" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="16" y="9" width="4" height="4" fill="currentColor"/>
+</svg><span>nanoversion</span></a>
+      <nav class="nv-nav" aria-label="Site">
+        <a class="nv-nav-link" href="/"><span class="nv-ordinal">01 </span>Home</a>
+        <a class="nv-nav-link" href="/quickstart/" aria-current="page"><span class="nv-ordinal">02 </span>Quickstart</a>
+        <a class="nv-nav-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a>
+        <a class="nv-nav-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a>
+        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a>
+        <a class="nv-nav-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a>
+        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a>
+        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a>
+        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a>
+        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">10 </span>DS</a>
+      </nav>
+    </div>
+    <div class="nv-header-actions">
+      <button class="nv-theme-btn" type="button" data-nv-theme aria-label="Switch color theme"><span class="nv-theme-prefix">Theme: </span><span data-nv-theme-mode>auto</span></button>
+    </div>
+  </header>
+  <div class="nv-shell"><aside class="nv-sidebar" aria-label="Documentation"><div class="nv-sidebar-group"><div class="nv-sidebar-heading">Documentation</div><ul class="nv-sidebar-list"><li><a class="nv-sidebar-link" href="/"><span class="nv-ordinal">01 </span>Home</a></li>
+          <li><a class="nv-sidebar-link" href="/quickstart/" aria-current="page"><span class="nv-ordinal">02 </span>Quickstart</a></li>
+          <li><a class="nv-sidebar-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a></li>
+          <li><a class="nv-sidebar-link" href="/cli/"><span class="nv-ordinal">04 </span>CLI</a></li>
+          <li><a class="nv-sidebar-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a></li>
+          <li><a class="nv-sidebar-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a></li>
+          <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a></li>
+          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a></li>
+          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a></li>
+          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">10 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#build-from-source">Build from source</a></li><li><a class="nv-toc-link" href="#start-the-authoritative-server">Start the authoritative server</a></li><li><a class="nv-toc-link" href="#optional-add-cache-and-daemon-tiers">Optional: add cache and daemon tiers</a></li><li><a class="nv-toc-link" href="#seed-a-repo-without-a-checkout-nv-write">Seed a repo without a checkout (nv write)</a></li><li><a class="nv-toc-link" href="#clone-sparse-clone-commit-land-and-sync">Clone, sparse clone, commit, land and sync</a></li><li><a class="nv-toc-link" href="#concurrent-lands-from-two-agents">Concurrent lands from two agents</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">02 · Guide</div><h1 class="nv-title">Quickstart<span class="nv-dot">.</span></h1><p class="nv-lead">Build the workspace, start an authoritative server on any object store, wire up optional cache tiers, and run a full or checkout-free agent workflow in minutes.</p><h2 id="build-from-source">Build from source</h2>
+<p>nanoversion has zero external Rust dependencies. Building the entire workspace requires only a standard Rust toolchain.</p>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Clone, build release binaries, and run the full check gate</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">git clone https://github.com/nanocodexyz/nanoversion.git</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">cd nanoversion</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">cargo build --release --workspace</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">./scripts/check</span></span>
+<span class="nv-cli-line nv-cli-ok">seeds 0..200 steps 400: ok ...</span>
+<span class="nv-cli-line nv-cli-ok">canaries: 15 caught, 0 survived</span></div>
+</div>
+<p>The release binaries live in <code>target/release/</code>:</p>
+<ul><li><code>nv-server</code> — authoritative server (<code>serve</code>), regional in-memory LRU (<code>cache</code>), and per-node disk LRU (<code>daemon</code>).</li><li><code>nv</code> — client CLI for sparse/full clones, commits, server-side lands, syncs, history, blame, and checkout-free writes.</li><li><code>nanoversion-sim</code> — deterministic swarm simulator with fault injection and canaries.</li><li><code>nanoversion-bench</code> — head-to-head benchmark harness against Scion's bar and git.</li></ul>
+<h2 id="start-the-authoritative-server">Start the authoritative server</h2>
+<p>Pick any store backend with <code>--store</code>. All native backends share the exact same HTTP API and CAS semantics.</p>
+<div class="nv-tabs" data-nv-tabs>
+  <div class="nv-tablist" role="tablist" aria-label="Options"><button class="nv-tab" role="tab" type="button" id="nv-tabs-1-t0" aria-controls="nv-tabs-1-p0" aria-selected="true" tabindex="0">Log (multi-server)</button><button class="nv-tab" role="tab" type="button" id="nv-tabs-1-t1" aria-controls="nv-tabs-1-p1" aria-selected="false" tabindex="-1">Directory</button><button class="nv-tab" role="tab" type="button" id="nv-tabs-1-t2" aria-controls="nv-tabs-1-p2" aria-selected="false" tabindex="-1">Memory</button><button class="nv-tab" role="tab" type="button" id="nv-tabs-1-t3" aria-controls="nv-tabs-1-p3" aria-selected="false" tabindex="-1">S3 / MinIO</button><button class="nv-tab" role="tab" type="button" id="nv-tabs-1-t4" aria-controls="nv-tabs-1-p4" aria-selected="false" tabindex="-1">Postgres</button></div>
+  <div class="nv-tabpanel" role="tabpanel" id="nv-tabs-1-p0" aria-labelledby="nv-tabs-1-t0"><div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Append-only segment log store (log:/path or shards:URL|URL)</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv-server serve --listen 127.0.0.1:7400 --store log:/tmp/nv-log</span></span>
+<span class="nv-cli-line nv-cli-ok">nv-server serve listening on http://127.0.0.1:7400</span></div>
+</div></div>
+<div class="nv-tabpanel" role="tabpanel" id="nv-tabs-1-p1" aria-labelledby="nv-tabs-1-t1" hidden><div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Local directory store (atomic temp + fsync + hardlink)</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv-server serve --listen 127.0.0.1:7400 --store dir:/tmp/nv-store</span></span>
+<span class="nv-cli-line nv-cli-ok">nv-server serve listening on http://127.0.0.1:7400</span></div>
+</div></div>
+<div class="nv-tabpanel" role="tabpanel" id="nv-tabs-1-p2" aria-labelledby="nv-tabs-1-t2" hidden><div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">In-memory store (64-shard RwLock, ephemeral)</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv-server serve --listen 127.0.0.1:7400 --store memory --workers 64</span></span>
+<span class="nv-cli-line nv-cli-ok">nv-server serve listening on http://127.0.0.1:7400</span></div>
+</div></div>
+<div class="nv-tabpanel" role="tabpanel" id="nv-tabs-1-p3" aria-labelledby="nv-tabs-1-t3" hidden><div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">S3-compatible store (SigV4 path-style, plain HTTP)</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">export AWS_ACCESS_KEY_ID=&quot;minioadmin&quot;</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">export AWS_SECRET_ACCESS_KEY=&quot;minioadmin&quot;</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv-server serve --listen 127.0.0.1:7400 --store &quot;s3://127.0.0.1:9000/nanoversion?region=us-east-1&amp;prefix=prod&quot;</span></span>
+<span class="nv-cli-line nv-cli-ok">nv-server serve listening on http://127.0.0.1:7400</span></div>
+</div></div>
+<div class="nv-tabpanel" role="tabpanel" id="nv-tabs-1-p4" aria-labelledby="nv-tabs-1-t4" hidden><div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Postgres wire protocol v3 (TCP SCRAM-SHA-256 or Unix socket)</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">export PGUSER=&quot;nanoversion&quot;</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">export PGPASSWORD=&quot;secret&quot;</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv-server serve --listen 127.0.0.1:7400 --store &quot;postgres://127.0.0.1:5432/nanoversion&quot;</span></span>
+<span class="nv-cli-line nv-cli-ok">nv-server serve listening on http://127.0.0.1:7400</span></div>
+</div></div>
+</div>
+<aside class="nv-callout" data-tone="note" aria-label="Note">
+  <span class="nv-callout-label">Note</span>
+  <div class="nv-callout-content"><p>For S3 and Postgres, credentials passed via <code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code>, <code>PGUSER</code>, and <code>PGPASSWORD</code> override credentials in the URL. Neither store speaks TLS directly (std only); terminate TLS in a sidecar or run on a private network.</p></div>
+</aside>
+<h2 id="optional-add-cache-and-daemon-tiers">Optional: add cache and daemon tiers</h2>
+<p>To mirror production checkout architecture locally, chain a regional in-memory cache and a per-node on-disk daemon in front of <code>serve</code>. Every tier answers the identical object RPCs (<code>GET /v1/object/...</code>, <code>POST /v1/objects</code>) and reports counters at <code>GET /v1/stats</code>.</p>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Three-tier chain on loopback</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv-server cache --listen 127.0.0.1:7401 --upstream http://127.0.0.1:7400 --bytes-max 268435456 &amp;</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv-server daemon --listen 127.0.0.1:7402 --upstream http://127.0.0.1:7401 --dir /tmp/nv-daemon --bytes-max 268435456 &amp;</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">curl -fs http://127.0.0.1:7402/v1/health</span></span>
+<span class="nv-cli-line nv-cli-out">ok</span></div>
+</div>
+<p>Pass <code>--objects http://127.0.0.1:7402</code> to <code>nv clone</code> so object reads go through the daemon while mutations go directly to the authoritative server.</p>
+<h2 id="seed-a-repo-without-a-checkout-nv-write">Seed a repo without a checkout (<code>nv write</code>)</h2>
+<p>Cloud agents and CI jobs can commit and land files straight over HTTP with <code>nv write</code>, streaming edits on stdin with no local working copy.</p>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Create an initial commit and land it on main</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">printf 'put README.md 14\n# hello world\n\nput src/app.rs 26\nfn main() { println!(); }\n\n' | nv write --server http://127.0.0.1:7400 --ref main -m &quot;init: seed repo&quot;</span></span>
+<span class="nv-cli-line nv-cli-out">committed 5a91d2b4e7...</span>
+<span class="nv-cli-line nv-cli-ok">landed 5a91d2b4e7... (rebased false, attempts 1)</span></div>
+</div>
+<p>Each edit record on stdin is either <code>put PATH LENGTH [file|exec|link]</code> followed by a newline, <code>LENGTH</code> exact bytes, and an optional newline, or <code>delete PATH</code>. Pass <code>--no-land</code> to create a changeset without moving the ref.</p>
+<h2 id="clone-sparse-clone-commit-land-and-sync">Clone, sparse clone, commit, land and sync</h2>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Full clone, edit, commit, and server-side land</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv clone http://127.0.0.1:7400 ./work-a --objects http://127.0.0.1:7402</span></span>
+<span class="nv-cli-line nv-cli-out">cloned main at 5a91d2b4e7...: 2 files, fetched 4 objects (312 bytes)</span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">cd work-a</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">echo 'pub fn version() -&gt; u32 { 1 }' &gt; src/lib.rs</span></span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv status</span></span>
+<span class="nv-cli-line nv-cli-out">A src/lib.rs</span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv diff</span></span>
+<span class="nv-cli-line nv-cli-out">--- a/src/lib.rs</span>
+<span class="nv-cli-line nv-cli-out">+++ b/src/lib.rs</span>
+<span class="nv-cli-line nv-cli-out">` -1,0 +1,1 `</span>
+<span class="nv-cli-line nv-cli-out">+pub fn version() -&gt; u32 { 1 }</span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv commit -m &quot;feat: add version helper&quot;</span></span>
+<span class="nv-cli-line nv-cli-out">8c01f93a...</span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv land</span></span>
+<span class="nv-cli-line nv-cli-ok">landed 8c01f93a... on main (rebased false, attempts 1)</span>
+<span class="nv-cli-line nv-cli-out">working copy at 8c01f93a...: 0 written, 0 removed, fetched 0 objects</span></div>
+</div>
+<p>For large monorepos, pass <code>--sparse dir1,dir2</code> so <code>nv</code> walks only the trees leading to those prefixes and fetches only their blobs:</p>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Sparse clone and sync</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv clone http://127.0.0.1:7400 ./work-sparse --objects http://127.0.0.1:7402 --sparse src</span></span>
+<span class="nv-cli-line nv-cli-out">cloned main at 8c01f93a...: 2 files, fetched 4 objects (341 bytes)</span>
+<span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">cd work-sparse &amp;&amp; nv sync</span></span>
+<span class="nv-cli-line nv-cli-out">up to date at 8c01f93a...</span></div>
+</div>
+<h2 id="concurrent-lands-from-two-agents">Concurrent lands from two agents</h2>
+<p>When two agents clone at the same base, edit different files (or different lines of the same file), and run <code>nv land</code> concurrently, the server rebases the second changeset onto the first automatically and advances <code>main</code> via compare-and-swap. If both edit the same line, the server refuses with HTTP <code>409 Conflict</code> naming the exact conflicting path(s):</p>
+<div class="nv-cli">
+  <div class="nv-cli-header">
+    <span class="nv-cli-title">Same-line conflict refusal</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <div class="nv-cli-body"><span class="nv-cli-line"><span class="nv-cli-prompt">$ </span><span class="nv-cli-cmd">nv land</span></span>
+<span class="nv-cli-line nv-cli-err">nv: conflict in 1 paths:</span>
+<span class="nv-cli-line nv-cli-err">  shared.txt</span></div>
+</div>
+<p>Run <code>scripts/e2e.sh</code> to execute a complete local integration test of all three tiers, concurrent lands, conflict detection, sparse clones, history, blame, and <code>/v1/stats</code>.</p><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
+  <script src="/ds/nv.js" defer></script>
+</body>
+</html>

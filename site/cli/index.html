@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CLI Reference — nanoversion</title>
+  <meta name="description" content="Complete command, flag, environment variable, and wire-format reference for nv (client) and nv-server (authoritative server, regional cache, and per-node daemon), verified directly from bin/nv and bin/nv-server.">
+  <script>try{var t=localStorage.getItem("nv-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
+  <link rel="stylesheet" href="/ds/tokens.css">
+  <link rel="stylesheet" href="/ds/components.css">
+</head>
+<body>
+  <header class="nv-header">
+    <div class="nv-header-left">
+      <a class="nv-brand" href="/"><svg class="nv-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <rect x="4" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="4" y="10" width="4" height="4" fill="currentColor"/>
+  <rect class="nv-mark-accent" x="4" y="3" width="4" height="4" fill="var(--nv-accent)"/>
+  <line x1="6" y1="7" x2="6" y2="17" stroke="currentColor" stroke-width="2"/>
+  <path class="nv-mark-accent" d="M18 19V14L8 12" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <path class="nv-mark-accent" d="M18 11V7L8 5" stroke="var(--nv-accent)" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="16" y="17" width="4" height="4" fill="currentColor"/>
+  <rect x="16" y="9" width="4" height="4" fill="currentColor"/>
+</svg><span>nanoversion</span></a>
+      <nav class="nv-nav" aria-label="Site">
+        <a class="nv-nav-link" href="/"><span class="nv-ordinal">01 </span>Home</a>
+        <a class="nv-nav-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a>
+        <a class="nv-nav-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a>
+        <a class="nv-nav-link" href="/cli/" aria-current="page"><span class="nv-ordinal">04 </span>CLI</a>
+        <a class="nv-nav-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a>
+        <a class="nv-nav-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a>
+        <a class="nv-nav-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a>
+        <a class="nv-nav-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a>
+        <a class="nv-nav-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a>
+        <a class="nv-nav-link" href="/ds/"><span class="nv-ordinal">10 </span>DS</a>
+      </nav>
+    </div>
+    <div class="nv-header-actions">
+      <button class="nv-theme-btn" type="button" data-nv-theme aria-label="Switch color theme"><span class="nv-theme-prefix">Theme: </span><span data-nv-theme-mode>auto</span></button>
+    </div>
+  </header>
+  <div class="nv-shell"><aside class="nv-sidebar" aria-label="Documentation"><div class="nv-sidebar-group"><div class="nv-sidebar-heading">Documentation</div><ul class="nv-sidebar-list"><li><a class="nv-sidebar-link" href="/"><span class="nv-ordinal">01 </span>Home</a></li>
+          <li><a class="nv-sidebar-link" href="/quickstart/"><span class="nv-ordinal">02 </span>Quickstart</a></li>
+          <li><a class="nv-sidebar-link" href="/concepts/"><span class="nv-ordinal">03 </span>Concepts</a></li>
+          <li><a class="nv-sidebar-link" href="/cli/" aria-current="page"><span class="nv-ordinal">04 </span>CLI</a></li>
+          <li><a class="nv-sidebar-link" href="/api/"><span class="nv-ordinal">05 </span>HTTP API</a></li>
+          <li><a class="nv-sidebar-link" href="/stores/"><span class="nv-ordinal">06 </span>Stores</a></li>
+          <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">07 </span>Architecture</a></li>
+          <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">08 </span>Benchmarks</a></li>
+          <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">09 </span>Contributing</a></li>
+          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">10 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#nv-client-commands">nv client commands</a></li><li><a class="nv-toc-link" href="#nv-server-commands">nv-server commands</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">04 · Reference</div><h1 class="nv-title">CLI Reference<span class="nv-dot">.</span></h1><p class="nv-lead">Complete command, flag, environment variable, and wire-format reference for nv (client) and nv-server (authoritative server, regional cache, and per-node daemon), verified directly from bin/nv and bin/nv-server.</p><h2 id="nv-client-commands"><code>nv</code> client commands</h2>
+<p>Exit codes for <code>nv</code>: <code>0</code> on success, <code>1</code> on runtime/refusal/conflict/IO error, <code>2</code> on usage or argument error. Author identity for commits and writes is read from <code>NV_AUTHOR</code>, falling back to <code>USER</code>, then <code>&quot;nv&quot;</code>.</p>
+<h3 id="nv-clone"><code>nv clone</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv clone URL DIR [--sparse dir1,dir2] [--ref main] [--objects TIER_URL] [--cache-bytes-max N]</code></pre>
+</div>
+<p>Creates a working copy in <code>DIR</code> (must not exist or must be empty) pointing at authoritative server <code>URL</code>. Walks trees level by level and fetches only the trees and blobs needed.</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Flag</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>--sparse dir1,dir2</code></td><td>full repo</td><td>Comma-separated directory prefixes to materialize. Leading/trailing slashes are trimmed.</td></tr>
+<tr><td><code>--ref NAME</code></td><td><code>main</code></td><td>Ref to track and check out.</td></tr>
+<tr><td><code>--objects TIER_URL</code></td><td><code>URL</code></td><td>Upstream tier (<code>daemon</code> or <code>cache</code>) for <code>GET /v1/object</code> and <code>POST /v1/objects</code>.</td></tr>
+<tr><td><code>--cache-bytes-max N</code></td><td><code>268435456</code> (256 MiB)</td><td>Maximum byte budget for the local <code>.nv/cache</code> directory.</td></tr></tbody></table></div>
+<h3 id="nv-status"><code>nv status</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv status</code></pre>
+</div>
+<p>Scans the working copy (within <code>sparse</code> prefixes when configured), checking file kind, size, and <code>mtime_ns</code> against <code>.nv/index</code> before hashing changed files. Prints <code>A &lt;path&gt;</code>, <code>M &lt;path&gt;</code>, or <code>D &lt;path&gt;</code>, followed by the count of unlanded committed changesets if any are pending.</p>
+<h3 id="nv-diff"><code>nv diff</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv diff</code></pre>
+</div>
+<p>Prints a unified-style diff of local working-copy edits against the tracked blobs in <code>.nv/index</code>, fetching base blobs through the configured object tier if not in <code>.nv/cache</code>.</p>
+<h3 id="nv-commit"><code>nv commit</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv commit -m MSG</code></pre>
+</div>
+<p>Uploads blobs for added/modified files via <code>POST /v1/blob</code>, submits a <code>Changeset</code> via <code>POST /v1/commit</code> whose parent is the current local head (last pending changeset, or base), records the new changeset ID in <code>.nv/state</code> (<code>pending</code>), updates <code>.nv/index</code>, and prints the 64-char hex changeset ID. Requires <code>-m MSG</code> and at least one local change.</p>
+<h3 id="nv-land"><code>nv land</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv land [--ref REF]</code></pre>
+</div>
+<p>Lands every pending changeset in order via <code>POST /v1/land/{ref}/{changeset}</code>.</p>
+<ul><li>If the server returns <code>Landed</code>, prints <code>landed &lt;id&gt; on &lt;ref&gt; (rebased &lt;bool&gt;, attempts &lt;n&gt;)</code>.</li><li>If the server returns <code>Refusal::AlreadyPresent { onto }</code>, prints <code>&lt;id&gt; already present upstream at &lt;onto&gt;</code> and advances to <code>onto</code>.</li><li>When landing onto the clone's tracked ref, fetches <code>diff(head, landed)</code> and applies incoming changes to the working copy. If local uncommitted edits overlap incoming paths, the land has already succeeded on the server; <code>nv</code> exits <code>1</code> naming the conflicting paths so you can resolve them and run <code>nv sync</code>.</li><li>Passing <code>--ref REF</code> for a different ref lands there without mutating the working copy.</li></ul>
+<h3 id="nv-sync"><code>nv sync</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv sync</code></pre>
+</div>
+<p>Advances a clean working copy (zero pending unlanded changesets) to the current head of the tracked ref using <code>GET /v1/diff/{base}/{target}</code> and applying only the delta. Refuses with exit code <code>1</code> and lists overlapping paths if uncommitted local edits collide with incoming changes.</p>
+<h3 id="nv-log"><code>nv log</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv log PATH [--limit N]</code></pre>
+</div>
+<p>Queries <code>GET /v1/history/{head}/{path}?limit=N</code> (default <code>N = 50</code>), batch-fetches the changeset objects, and prints <code>&lt;12-hex&gt;  &lt;time_ms&gt;  &lt;author&gt;  &lt;summary&gt;</code> newest first.</p>
+<h3 id="nv-blame"><code>nv blame</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv blame PATH</code></pre>
+</div>
+<p>Reads the file at the current head via <code>GET /v1/file/{head}/{path}</code> and its line-owner ranges via <code>GET /v1/blame/{head}/{path}</code>, printing <code>&lt;12-hex&gt; &lt;line_no&gt; &lt;line&gt;</code>.</p>
+<h3 id="nv-cat"><code>nv cat</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv cat REV PATH</code></pre>
+</div>
+<p>Prints the raw bytes of <code>PATH</code> at <code>REV</code> to stdout. <code>REV</code> may be a 64-character hex changeset hash, <code>.</code> for the working copy's current head, or a ref name (such as <code>main</code>).</p>
+<h3 id="nv-write"><code>nv write</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv write [--server URL] [--ref main] [--parent REV] [--no-land] -m MSG &lt; edits</code></pre>
+</div>
+<p>Commits and optionally lands edits read from stdin with <strong>no local working copy required</strong> (if <code>--server</code> is omitted, reads server and ref from the enclosing <code>.nv/state</code>).</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Flag</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>--server URL</code></td><td>from <code>.nv/state</code></td><td>Authoritative <code>nv-server serve</code> base URL.</td></tr>
+<tr><td><code>--ref NAME</code></td><td><code>main</code> (or state)</td><td>Target ref to resolve parent from and land onto.</td></tr>
+<tr><td><code>--parent REV</code></td><td>head of <code>--ref</code></td><td>Explicit parent revision (hex hash, ref name, or <code>.</code>).</td></tr>
+<tr><td><code>--no-land</code></td><td>off</td><td>Create the changeset only; do not move <code>--ref</code>.</td></tr>
+<tr><td><code>-m MSG</code></td><td>required</td><td>Changeset commit message.</td></tr></tbody></table></div>
+<p><strong>Stdin edit format:</strong></p>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">nv write stdin protocol</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>put PATH LENGTH [file|exec|link]
+&lt;exact LENGTH raw bytes&gt;
+
+delete PATH</code></pre>
+</div>
+<p>Kind defaults to <code>file</code> when omitted. <code>LENGTH</code> is bounded by the server's <code>blob_bytes_max</code>.</p>
+<h3 id="working-copy-layout-nv">Working copy layout (<code>.nv/</code>)</h3>
+<ul><li><code>.nv/state</code> — plain text key-value lines: <code>server</code>, <code>objects</code>, <code>ref</code>, optional <code>base</code>, zero or more <code>pending</code>, zero or more <code>sparse</code>, and <code>cache-bytes-max</code>.</li><li><code>.nv/index</code> — sorted lines of <code>&lt;blob_hex&gt; &lt;file|exec|link&gt; &lt;bytes&gt; &lt;mtime_ns&gt; &lt;path&gt;</code>.</li><li><code>.nv/cache/{namespace}/{hex}</code> — local bounded object cache verified against SHA-256 on read.</li></ul>
+<h2 id="nv-server-commands"><code>nv-server</code> commands</h2>
+<p>Exit code is <code>2</code> on invalid flags or startup failure.</p>
+<h3 id="nv-server-serve"><code>nv-server serve</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv-server serve --listen ADDR --store URL [--workers N]</code></pre>
+</div>
+<p>Runs an authoritative stateless server implementing all object, query, and mutation endpoints in <code>crates/protocol</code>, plus <code>GET /v1/stats</code>.</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Flag</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>--listen ADDR</code></td><td>required</td><td>Socket address to bind, e.g. <code>127.0.0.1:7400</code> or <code>0.0.0.0:7400</code>.</td></tr>
+<tr><td><code>--store URL</code></td><td>required</td><td><code>memory</code>, <code>dir:PATH</code>, <code>log:PATH</code>, `shards:URL</td><td>URL</td><td>...<code>, </code>s3://HOST[:PORT]/BUCKET[?region=&amp;prefix=]<code>, or </code>postgres://HOST[:PORT]/DB`.</td></tr>
+<tr><td><code>--workers N</code></td><td><code>64</code></td><td>Fixed HTTP worker thread pool size (<code>&gt;= 1</code>).</td></tr></tbody></table></div>
+<p>Credential environment variables read by <code>serve</code> (override URL userinfo when non-empty): <code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code>, <code>PGUSER</code>, <code>PGPASSWORD</code>.</p>
+<h3 id="nv-server-cache"><code>nv-server cache</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]</code></pre>
+</div>
+<p>Runs a regional in-memory LRU object cache tier. Serves only <code>GET /v1/object/...</code>, <code>POST /v1/objects</code>, <code>GET /v1/health</code>, and <code>GET /v1/stats</code>. Coalesces concurrent misses for the same <code>(namespace, hash)</code> into one batched upstream request.</p>
+<h3 id="nv-server-daemon"><code>nv-server daemon</code></h3>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Syntax</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code>nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--workers N]</code></pre>
+</div>
+<p>Runs a per-node on-disk LRU object cache tier storing objects under <code>PATH</code> and rebuilding its index automatically on restart. Serves the exact same endpoints as <code>cache</code>.</p>
+<h3 id="tier-get-v1-stats-counters">Tier <code>GET /v1/stats</code> counters</h3>
+<p><code>GET /v1/stats</code> returns plain-text <code>key value</code> lines:</p>
+<div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Counter</th><th>Emitted by</th><th>Meaning</th></tr></thead><tbody><tr><td><code>hits</code></td><td><code>cache</code>, <code>daemon</code></td><td>Object lookups served from local cache.</td></tr>
+<tr><td><code>misses</code></td><td><code>cache</code>, <code>daemon</code></td><td>Distinct objects fetched from upstream.</td></tr>
+<tr><td><code>coalesced</code></td><td><code>cache</code>, <code>daemon</code></td><td>Concurrent in-flight misses merged onto an active leader fetch.</td></tr>
+<tr><td><code>served_objects</code> / <code>served_bytes</code></td><td>all roles</td><td>Total objects and bytes served to downstream clients.</td></tr>
+<tr><td><code>upstream_objects</code> / <code>upstream_bytes</code></td><td><code>cache</code>, <code>daemon</code></td><td>Objects and bytes fetched from upstream.</td></tr>
+<tr><td><code>cached_objects</code> / <code>cached_bytes</code> / <code>bytes_max</code> / <code>evictions</code></td><td><code>cache</code>, <code>daemon</code></td><td>Current cache occupancy, configured cap, and LRU evictions.</td></tr></tbody></table></div><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
+  <script src="/ds/nv.js" defer></script>
+</body>
+</html>
