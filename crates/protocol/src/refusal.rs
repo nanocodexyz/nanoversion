@@ -34,6 +34,7 @@ pub fn status_of(refusal: &Refusal) -> u16 {
         Refusal::Full { .. } => 413,
         Refusal::Conflict(_) => 409,
         Refusal::Contended { .. } => 429,
+        Refusal::AlreadyPresent { .. } => 409,
     }
 }
 
@@ -116,6 +117,10 @@ pub fn encode_refusal(refusal: &Refusal) -> Vec<u8> {
             writer.u8(7);
             writer.u32(*attempts);
         }
+        Refusal::AlreadyPresent { onto } => {
+            writer.u8(8);
+            writer.hash(onto);
+        }
     }
     writer.buf
 }
@@ -150,6 +155,7 @@ pub fn decode_refusal(bytes: &[u8], limits: &Limits) -> Result<Refusal, DecodeEr
             Refusal::Conflict(Conflict { paths })
         }
         7 => Refusal::Contended { attempts: reader.u32()? },
+        8 => Refusal::AlreadyPresent { onto: reader.hash()? },
         tag => return Err(DecodeError::Tag { offset, tag }),
     };
     reader.finish()?;

@@ -8,7 +8,7 @@ pub fn lines(bytes: &[u8]) -> Vec<&[u8]> {
 }
 
 pub fn is_text(bytes: &[u8]) -> bool {
-    !bytes.contains(&0)
+    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
 }
 
 pub fn check_lines(count: usize, lines_max: u64) -> Result<(), Refusal> {

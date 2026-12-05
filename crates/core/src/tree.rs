@@ -241,11 +241,8 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         let current_is_directory = current.as_ref().map(|entry| entry.kind == EntryKind::Directory);
         match leaf {
             Some(Change::Put { kind, blob, bytes, .. }) => {
-                if !deeper.is_empty() {
-                    return Err(invalid("path is both a file and a directory"));
-                }
-                if current_is_directory == Some(true) {
-                    return Err(invalid("put over a directory"));
+                if (current_is_directory == Some(true) || !deeper.is_empty()) && !self.empties(current.as_ref(), &deeper, depth, flavor)? {
+                    return Err(invalid("put over a directory that stays non-empty"));
                 }
                 let hash = match flavor {
                     Flavor::Content => *blob,
@@ -278,6 +275,18 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 Some(_) => Err(invalid("path under a file")),
             },
         }
+    }
+
+    fn empties(&self, current: Option<&Entry>, deeper: &[&Edit], depth: usize, flavor: Flavor) -> Result<bool, Refusal> {
+        let Some(entry) = current.filter(|entry| entry.kind == EntryKind::Directory) else {
+            return Ok(false);
+        };
+        if deeper.is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .rewrite_subdirectory(&entry.name, Some(&entry.hash), deeper, depth, flavor)?
+            .is_none())
     }
 
     fn rewrite_subdirectory(

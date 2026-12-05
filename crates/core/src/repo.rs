@@ -116,6 +116,7 @@ pub enum Refusal {
     Full { bound: &'static str, value: u64 },
     Conflict(Conflict),
     Contended { attempts: u32 },
+    AlreadyPresent { onto: Hash },
 }
 
 impl From<StoreError> for Refusal {

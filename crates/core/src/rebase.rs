@@ -39,6 +39,9 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             proposer: Proposer::Ours,
         };
         let changes = self.resolve(&sides, &loaded.changes)?;
+        if changes.is_empty() && !loaded.changes.is_empty() {
+            return Err(Refusal::AlreadyPresent { onto: *onto });
+        }
         let rebased = Changeset {
             parents: vec![*onto],
             author: loaded.author,
