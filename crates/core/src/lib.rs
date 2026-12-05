@@ -1,9 +1,18 @@
+pub mod ancestry;
+pub mod blame;
 pub mod codec;
+pub mod derived;
+pub mod diff;
 pub mod hash;
+pub mod land;
+pub mod lines;
 pub mod model;
+pub mod rebase;
 pub mod repo;
+pub mod scratch;
 pub mod sha256;
 pub mod store;
+pub mod tree;
 
 pub use hash::Hash;
 pub use model::{Change, Changeset, Kind, Path, PathError};

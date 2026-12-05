@@ -1,6 +1,7 @@
 use crate::hash::Hash;
-use crate::model::{Change, Changeset, Kind, Path};
-use crate::store::{ObjectStore, RefStore, StoreError};
+use crate::model::{Change, Changeset, ChangesetLimits, PARENTS_MAX};
+use crate::store::{Namespace, ObjectStore, RefStore, StoreError};
+use crate::tree::Flavor;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -15,15 +16,77 @@ pub struct Config {
     pub canary: Canary,
 }
 
+impl Config {
+    pub fn standard() -> Config {
+        Config {
+            author_bytes_max: 256,
+            message_bytes_max: 64 * 1024,
+            changes_max: 10_000,
+            blob_bytes_max: 64 * 1024 * 1024,
+            tree_entries_max: 65_536,
+            land_attempts_max: 16,
+            merge_lines_max: 200_000,
+            history_entries_max: 10_000,
+            canary: Canary::None,
+        }
+    }
+
+    pub fn changeset_limits(&self) -> ChangesetLimits {
+        ChangesetLimits {
+            author_bytes_max: self.author_bytes_max,
+            message_bytes_max: self.message_bytes_max,
+            changes_max: self.changes_max,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Canary {
     None,
+    TreeSkipsDelete,
+    CommitSkipsBlobCheck,
+    RebaseDropsTheirs,
+    LandSkipsCas,
+    BlameOffByOne,
+    SkipListWrongJump,
+    GenerationIgnoresSecondParent,
+}
+
+impl Canary {
+    pub const PLANTED: [Canary; 7] = [
+        Canary::TreeSkipsDelete,
+        Canary::CommitSkipsBlobCheck,
+        Canary::RebaseDropsTheirs,
+        Canary::LandSkipsCas,
+        Canary::BlameOffByOne,
+        Canary::SkipListWrongJump,
+        Canary::GenerationIgnoresSecondParent,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Canary::None => "none",
+            Canary::TreeSkipsDelete => "tree-skips-delete",
+            Canary::CommitSkipsBlobCheck => "commit-skips-blob-check",
+            Canary::RebaseDropsTheirs => "rebase-drops-theirs",
+            Canary::LandSkipsCas => "land-skips-cas",
+            Canary::BlameOffByOne => "blame-off-by-one",
+            Canary::SkipListWrongJump => "skip-list-wrong-jump",
+            Canary::GenerationIgnoresSecondParent => "generation-ignores-second-parent",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Canary> {
+        std::iter::once(Canary::None)
+            .chain(Canary::PLANTED)
+            .find(|canary| canary.name() == name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EntryKind {
     Directory,
-    File(Kind),
+    File(crate::model::Kind),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +104,7 @@ pub struct Tree {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
-    pub paths: Vec<Path>,
+    pub paths: Vec<crate::model::Path>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,55 +143,114 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     pub fn new(store: S, config: Config) -> Self {
         Self { store, config }
     }
-    pub fn put_blob(&self, _bytes: &[u8]) -> Result<Hash, Refusal> {
-        unimplemented!("core ops agent")
+
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<Hash, Refusal> {
+        if bytes.len() as u64 > self.config.blob_bytes_max {
+            return Err(Refusal::Full {
+                bound: "blob_bytes_max",
+                value: bytes.len() as u64,
+            });
+        }
+        let hash = Hash::of(bytes);
+        self.store.put(Namespace::Blob, &hash, bytes)?;
+        Ok(hash)
     }
-    pub fn get_blob(&self, _hash: &Hash) -> Result<Vec<u8>, Refusal> {
-        unimplemented!("core ops agent")
+
+    pub fn get_blob(&self, hash: &Hash) -> Result<Vec<u8>, Refusal> {
+        let bytes = self
+            .store
+            .get(Namespace::Blob, hash)?
+            .ok_or(Refusal::Missing { what: "blob", key: *hash })?;
+        if Hash::of(&bytes) != *hash {
+            return Err(Refusal::Corrupt { what: "blob", key: *hash });
+        }
+        Ok(bytes)
     }
-    pub fn changeset(&self, _id: &Hash) -> Result<Changeset, Refusal> {
-        unimplemented!("core ops agent")
+
+    pub fn changeset(&self, id: &Hash) -> Result<Changeset, Refusal> {
+        let bytes = self.store.get(Namespace::Changeset, id)?.ok_or(Refusal::Missing {
+            what: "changeset",
+            key: *id,
+        })?;
+        if Hash::of(&bytes) != *id {
+            return Err(Refusal::Corrupt {
+                what: "changeset",
+                key: *id,
+            });
+        }
+        Changeset::decode(&bytes, &self.config.changeset_limits()).map_err(|_| Refusal::Corrupt {
+            what: "changeset",
+            key: *id,
+        })
     }
-    pub fn commit(&self, _changeset: Changeset) -> Result<Hash, Refusal> {
-        unimplemented!("core ops agent")
+
+    pub fn commit(&self, changeset: Changeset) -> Result<Hash, Refusal> {
+        self.check_limits(&changeset)?;
+        for parent in &changeset.parents {
+            self.changeset(parent)?;
+        }
+        if self.config.canary != Canary::CommitSkipsBlobCheck {
+            for change in &changeset.changes {
+                if let Change::Put { blob, bytes, path, .. } = change {
+                    let found = self.get_blob(blob)?;
+                    if found.len() as u64 != *bytes {
+                        return Err(Refusal::Invalid {
+                            what: format!("put bytes {bytes} but blob holds {}: {}", found.len(), path.as_str()),
+                        });
+                    }
+                }
+            }
+        }
+        self.store_changeset(&changeset)
     }
-    pub fn root_tree(&self, _changeset: &Hash) -> Result<Hash, Refusal> {
-        unimplemented!("core ops agent")
+
+    pub(crate) fn check_limits(&self, changeset: &Changeset) -> Result<(), Refusal> {
+        let limits = [
+            ("author_bytes_max", changeset.author.len() as u64, self.config.author_bytes_max),
+            ("message_bytes_max", changeset.message.len() as u64, self.config.message_bytes_max),
+            ("changes_max", changeset.changes.len() as u64, self.config.changes_max),
+        ];
+        for (bound, value, value_max) in limits {
+            if value > value_max {
+                return Err(Refusal::Full { bound, value });
+            }
+        }
+        if changeset.parents.len() > PARENTS_MAX {
+            return Err(Refusal::Invalid {
+                what: format!("{} parents", changeset.parents.len()),
+            });
+        }
+        if changeset.parents.len() == 2 && changeset.parents[0] == changeset.parents[1] {
+            return Err(Refusal::Invalid {
+                what: "duplicate parent".to_string(),
+            });
+        }
+        for pair in changeset.changes.windows(2) {
+            if pair[0].path() >= pair[1].path() {
+                return Err(Refusal::Invalid {
+                    what: format!("changes not sorted and unique: {}", pair[1].path().as_str()),
+                });
+            }
+        }
+        Ok(())
     }
-    pub fn tree(&self, _hash: &Hash) -> Result<Tree, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn lookup(&self, _changeset: &Hash, _path: &Path) -> Result<Option<Entry>, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn read_file(&self, _changeset: &Hash, _path: &Path) -> Result<Option<Vec<u8>>, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn diff(&self, _from: &Hash, _to: &Hash) -> Result<Vec<Change>, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn generation(&self, _changeset: &Hash) -> Result<u64, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn is_ancestor(&self, _ancestor: &Hash, _descendant: &Hash) -> Result<bool, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn merge_base(&self, _a: &Hash, _b: &Hash) -> Result<Option<Hash>, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn rebase(&self, _changeset: &Hash, _onto: &Hash) -> Result<Hash, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn merge(&self, _ours: &Hash, _theirs: &Hash, _author: &str, _message: &str, _time_ms: u64) -> Result<Hash, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn land(&self, _ref_name: &str, _changeset: &Hash) -> Result<LandOutcome, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn history(&self, _changeset: &Hash, _path: &Path, _limit: u64) -> Result<Vec<Hash>, Refusal> {
-        unimplemented!("core ops agent")
-    }
-    pub fn blame(&self, _changeset: &Hash, _path: &Path) -> Result<Vec<(u64, u64, Hash)>, Refusal> {
-        unimplemented!("core ops agent")
+
+    pub(crate) fn store_changeset(&self, changeset: &Changeset) -> Result<Hash, Refusal> {
+        let bytes = changeset.encode();
+        let id = Hash::of(&bytes);
+        let (parent_root, parent_history) = match changeset.first_parent() {
+            Some(parent) => (self.root_tree(&parent)?, self.history_tree(&parent)?),
+            None => {
+                let empty = self.empty_tree()?;
+                (empty, empty)
+            }
+        };
+        let root = self.rewrite_root(&parent_root, &changeset.changes, Flavor::Content)?;
+        let history = self.rewrite_root(&parent_history, &changeset.changes, Flavor::History { changeset: id })?;
+        self.store.put(Namespace::Changeset, &id, &bytes)?;
+        self.put_derived_hash(crate::derived::DERIVED_ROOT_TREE, &id, &root)?;
+        self.put_derived_hash(crate::derived::DERIVED_HISTORY_TREE, &id, &history)?;
+        self.ancestry(&id)?;
+        Ok(id)
     }
 }
