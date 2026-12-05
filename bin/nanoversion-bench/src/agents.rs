@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::Instant;
 
 pub const READS_PER_CHANGE: u64 = 3;
-pub const PUSH_ATTEMPTS_MAX: u64 = 100;
+pub const PUSH_ATTEMPTS_MAX: u64 = 30;
 pub const SCION_BEFORE_MINUTES: f64 = 34.0;
 pub const SCION_AFTER_MINUTES: f64 = 3.7;
 
@@ -19,6 +19,7 @@ struct Phases {
     commit: f64,
     land: f64,
     retries: u64,
+    gave_up: u64,
 }
 
 pub struct AgentRun {
@@ -32,10 +33,11 @@ pub struct AgentRun {
     pub commit_ms: f64,
     pub land_ms: f64,
     pub retries: u64,
+    pub gave_up: u64,
     pub server_cpu_ms: u64,
 }
 
-pub const COLUMNS: [&str; 12] = [
+pub const COLUMNS: [&str; 13] = [
     "system",
     "agents",
     "changes",
@@ -46,6 +48,7 @@ pub const COLUMNS: [&str; 12] = [
     "commit",
     "land / push",
     "push retries",
+    "gave up",
     "changes/s",
     "server CPU per change",
 ];
@@ -64,6 +67,7 @@ impl AgentRun {
             measure::ms(self.commit_ms / changes),
             measure::ms(self.land_ms / changes),
             measure::count(self.retries),
+            measure::count(self.gave_up),
             format!("{:.1}", self.changes as f64 * 1000.0 / self.wall_ms),
             measure::ms(self.server_cpu_ms as f64 / changes),
         ]
@@ -185,11 +189,20 @@ fn one_change(
             let mut attempts = 0;
             loop {
                 attempts += 1;
-                if run(git(directory).args(["push", "-q", "origin", "HEAD:main"]), "git push").is_ok() {
+                let Err(error) = run(git(directory).args(["push", "-q", "origin", "HEAD:main"]), "git push") else {
                     break;
+                };
+                if !error.contains("[rejected]") && !error.contains("failed to update ref") {
+                    return Err(error);
                 }
                 if attempts >= PUSH_ATTEMPTS_MAX {
-                    return Err(format!("git push failed {attempts} times"));
+                    phases.gave_up += 1;
+                    run(git(directory).args(["fetch", "-q", "origin", "main"]), "git fetch after giving up")?;
+                    run(
+                        git(directory).args(["reset", "-q", "--hard", "FETCH_HEAD"]),
+                        "git reset after giving up",
+                    )?;
+                    return Ok(());
                 }
                 phases.retries += 1;
                 run(
@@ -257,6 +270,7 @@ pub fn run_agents(setup: &Setup) -> Fallible<AgentRun> {
         commit_ms: 0.0,
         land_ms: 0.0,
         retries: 0,
+        gave_up: 0,
         server_cpu_ms,
     };
     let mut latencies = Vec::new();
@@ -268,6 +282,7 @@ pub fn run_agents(setup: &Setup) -> Fallible<AgentRun> {
         out.commit_ms += phases.commit;
         out.land_ms += phases.land;
         out.retries += phases.retries;
+        out.gave_up += phases.gave_up;
     }
     out.changes = latencies.len() as u64;
     out.latencies_ms = measure::sorted(latencies);

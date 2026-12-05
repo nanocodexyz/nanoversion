@@ -33,7 +33,7 @@ const USAGE: &str = "usage: nanoversion-bench [--markdown] [--sections lands,reb
   [--rebase-over 1,100,1000,10000] [--runs 5]
   [--depths 1000,10000,100000] [--sizes 10000,100000] [--cost-depth 1000] [--cost-ops 200]
   [--store memory|dir:PATH] [--server-store memory|dir:PATH] [--no-http] [--no-git]
-  [--nodes 8] [--rounds 12] [--round-lands 5] [--agents 8] [--agent-changes 20]";
+  [--nodes 8] [--rounds 12] [--round-lands 5] [--agents 8] [--agent-changes 10]";
 
 struct Options {
     markdown: bool,
@@ -104,7 +104,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
         rounds: 12,
         round_lands: 5,
         agents: 8,
-        agent_changes: 20,
+        agent_changes: 10,
     };
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
