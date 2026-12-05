@@ -1,6 +1,6 @@
 mod tier;
 
-use nanoversion_core::{Canary, Config, Hash, Namespace, Refusal, Repo, StoreError};
+use nanoversion_core::{Config, Hash, Namespace, Refusal, Repo, StoreError};
 use nanoversion_http::{Handler, Request, Response, Server, ServerConfig};
 use nanoversion_protocol::{Limits, ObjectSource, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects};
 use nanoversion_stores::address::Credentials;
@@ -63,20 +63,6 @@ fn server_config(flags: &BTreeMap<String, String>) -> Result<ServerConfig, Strin
     Ok(config)
 }
 
-fn repo_config() -> Config {
-    Config {
-        author_bytes_max: 1024,
-        message_bytes_max: 64 * 1024,
-        changes_max: 100_000,
-        blob_bytes_max: 128 * 1024 * 1024,
-        tree_entries_max: 1_000_000,
-        land_attempts_max: 64,
-        merge_lines_max: 1_000_000,
-        history_entries_max: 10_000,
-        canary: Canary::None,
-    }
-}
-
 fn environment(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
@@ -100,7 +86,7 @@ fn serve(args: &[String]) -> Result<(), String> {
         .map_err(|error| format!("open store: {error:?}"))?;
     let limits = Limits::standard();
     let handler = ServeHandler {
-        service: RepoService::new(Repo::new(store, repo_config()), limits),
+        service: RepoService::new(Repo::new(store, Config::standard()), limits),
         counters: Counters::default(),
         limits,
     };

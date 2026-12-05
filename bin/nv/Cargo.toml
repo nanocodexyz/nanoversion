@@ -1,0 +1,11 @@
+[package]
+name = "nv"
+description = "The nanoversion client: sparse clones, status, commit, land and sync against an nv-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nanoversion-core = { path = "../../crates/core" }
+nanoversion-protocol = { path = "../../crates/protocol" }

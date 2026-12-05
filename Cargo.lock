@@ -27,6 +27,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv"
+version = "0.1.0"
+dependencies = [
+ "nanoversion-core",
+ "nanoversion-protocol",
+]
+
+[[package]]
 name = "nv-server"
 version = "0.1.0"
 dependencies = [
