@@ -247,8 +247,8 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             }
         };
         let root = self.rewrite_root(&parent_root, &changeset.changes, Flavor::Content)?;
-        let history = self.rewrite_root(&parent_history, &changeset.changes, Flavor::History { changeset: id })?;
         self.store.put(Namespace::Changeset, &id, &bytes)?;
+        let history = self.rewrite_root(&parent_history, &changeset.changes, Flavor::History { changeset: id })?;
         self.put_derived_hash(crate::derived::DERIVED_ROOT_TREE, &id, &root)?;
         self.put_derived_hash(crate::derived::DERIVED_HISTORY_TREE, &id, &history)?;
         self.ancestry(&id)?;

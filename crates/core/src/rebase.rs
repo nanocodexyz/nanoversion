@@ -102,6 +102,9 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                     Some((kind, merged)) => {
                         let bytes = merged.len() as u64;
                         let blob = self.put_blob(&merged)?;
+                        if matches!(&parent, Slot::Present(entry) if entry.kind == EntryKind::File(kind) && entry.hash == blob) {
+                            continue;
+                        }
                         changes.push(Change::Put {
                             path: path.clone(),
                             kind,
