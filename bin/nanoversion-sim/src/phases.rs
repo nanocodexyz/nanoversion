@@ -213,6 +213,9 @@ impl Sim {
     }
 
     pub fn land(&mut self, work: Work) -> Checked<Option<Work>> {
+        if !work.merge && self.prng.chance(self.batch_per_mille) {
+            return self.land_batched(work);
+        }
         let landing = work.landing.expect("committed before land");
         let before = self.head();
         let (result, counts) = self.op(|repo| repo.land(MAIN, &landing));
@@ -225,6 +228,11 @@ impl Sim {
             ..Cost::change(work.changes, work.depth, attempts)
         };
         self.check_cost("land", counts, cost)?;
+        self.land_result(work, result, mains)
+    }
+
+    pub fn land_result(&mut self, work: Work, result: Result<LandOutcome, Refusal>, mains: Vec<Hash>) -> Checked<Option<Work>> {
+        let before = mains[0];
         let message = work.message.clone();
         match result {
             Ok(LandOutcome::Landed { changeset, previous, .. }) => {

@@ -1,4 +1,5 @@
 mod agent;
+mod batch;
 mod check;
 mod edit;
 mod fault;
@@ -33,12 +34,16 @@ struct Options {
 fn caught_by(canary: Canary) -> Invariant {
     match canary {
         Canary::None => unreachable!("no planted bug"),
-        Canary::TreeSkipsDelete | Canary::RebaseDropsTheirs => Invariant::Model,
+        Canary::TreeSkipsDelete
+        | Canary::RebaseDropsTheirs
+        | Canary::CombinerDropsCandidate
+        | Canary::CombinerSkipsRebase
+        | Canary::CombinerMisreportsPrevious => Invariant::Model,
         Canary::CommitSkipsBlobCheck | Canary::TreeKeepsEmptyDirectory => Invariant::Addressing,
         Canary::LandSkipsCas => Invariant::Forward,
         Canary::BlameOffByOne => Invariant::BlameHistory,
         Canary::SkipListWrongJump | Canary::GenerationIgnoresSecondParent | Canary::LazyTreeSkipsChange => Invariant::Derived,
-        Canary::LandReplaysHistory => Invariant::Cost,
+        Canary::LandReplaysHistory | Canary::CombinerReplaysStack => Invariant::Cost,
         Canary::DiffIgnoresKind => Invariant::Diff,
         Canary::LzDistanceOffByOne | Canary::FrameSkipsBytesMax | Canary::SegmentSkipsChecksum | Canary::DeltaDepthUnbounded => {
             Invariant::Frame

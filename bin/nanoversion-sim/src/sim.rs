@@ -3,8 +3,8 @@ use crate::fault::{Counts, FaultRates, FaultStore, Race};
 use crate::prng::Prng;
 use crate::reference::{self, File, Files};
 use nanoversion_core::{
-    Canary, Change, Changeset, Config, FramedConfig, FramedStore, Hash, Kind, LandOutcome, MemoryStore, ObjectStore, Path, RefStore,
-    Refusal, Repo,
+    Canary, Change, Changeset, Config, FramedConfig, FramedStore, Hash, Kind, LandLog, LandOutcome, MemoryStore, ObjectStore, Path,
+    Prepared, RefStore, Refusal, Repo,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -89,6 +89,9 @@ pub struct Stats {
     pub faults: u64,
     pub landed_faults: u64,
     pub operations_max: u64,
+    pub rounds: u64,
+    pub batched: u64,
+    pub stacked_max: u64,
 }
 
 impl Stats {
@@ -109,6 +112,9 @@ impl Stats {
         self.faults += other.faults;
         self.landed_faults += other.landed_faults;
         self.operations_max = self.operations_max.max(other.operations_max);
+        self.rounds += other.rounds;
+        self.batched += other.batched;
+        self.stacked_max = self.stacked_max.max(other.stacked_max);
     }
 }
 
@@ -132,6 +138,10 @@ pub struct Sim {
     pub events: Vec<u8>,
     pub objects_checked: usize,
     pub stats: Stats,
+    pub queue: Vec<(String, Prepared)>,
+    pub log: LandLog,
+    pub batch_per_mille: u64,
+    pub flush_per_mille: u64,
 }
 
 pub fn file(kind: Kind, bytes: Vec<u8>) -> File {
@@ -163,6 +173,10 @@ pub fn to_changes(from: &Files, to: &Files) -> Vec<Change> {
 
 fn config(prng: &mut Prng, canary: Canary) -> Config {
     let land_attempts_max = [1, 2, 3, 8][prng.index(4)];
+    let land_batch_max = [1, 2, 4, 64][prng.index(4)];
+    let land_log_heads_max = [1, 2, 64][prng.index(3)];
+    let land_walk_changesets_max = [0, 1, 64][prng.index(3)];
+    let land_overlay_objects_max = [0, 1 << 16][prng.index(2)];
     Config {
         author_bytes_max: 256,
         message_bytes_max: 1024,
@@ -170,6 +184,10 @@ fn config(prng: &mut Prng, canary: Canary) -> Config {
         blob_bytes_max: 1 << 20,
         tree_entries_max: 4096,
         land_attempts_max,
+        land_batch_max,
+        land_log_heads_max,
+        land_walk_changesets_max,
+        land_overlay_objects_max,
         merge_lines_max: 1 << 20,
         history_entries_max: 1 << 20,
         canary,
@@ -217,6 +235,8 @@ impl Sim {
         let store = FaultStore::new(memory, prng.fork(), rates);
         let agents_count = prng.between(AGENTS_MIN, AGENTS_MAX);
         let agents = (0..agents_count).map(crate::agent::Agent::new).collect();
+        let batch_per_mille = [0, 300, 900, 1000][prng.index(4)];
+        let flush_per_mille = prng.between(50, 600);
         Sim {
             steps,
             prng,
@@ -237,6 +257,10 @@ impl Sim {
             events: Vec::new(),
             objects_checked: 0,
             stats: Stats::default(),
+            queue: Vec::new(),
+            log: LandLog::new(),
+            batch_per_mille,
+            flush_per_mille,
         }
     }
 
@@ -286,6 +310,10 @@ impl Sim {
             let agent = self.prng.index(self.agents.len());
             self.act(agent)?;
             self.observe()?;
+            if !self.queue.is_empty() && self.prng.chance(self.flush_per_mille) {
+                self.flush()?;
+                self.observe()?;
+            }
             self.check_step()?;
             if step % crate::check::FULL_CHECK_STEPS == 0 {
                 self.check_full()?;

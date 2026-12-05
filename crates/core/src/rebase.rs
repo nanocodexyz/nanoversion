@@ -28,6 +28,18 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         if loaded.first_parent() == Some(*onto) {
             return Ok(*changeset);
         }
+        let changes = self.rebased_changes(&loaded, onto, &mut Trees::default())?;
+        let rebased = Changeset {
+            parents: vec![*onto],
+            author: loaded.author,
+            message: loaded.message,
+            time_ms: loaded.time_ms,
+            changes,
+        };
+        self.store_changeset(&rebased)
+    }
+
+    pub(crate) fn rebased_changes(&self, loaded: &Changeset, onto: &Hash, trees: &mut Trees) -> Result<Vec<Change>, Refusal> {
         let base = match loaded.first_parent() {
             Some(parent) => self.root_tree(&parent)?,
             None => self.empty_tree()?,
@@ -38,18 +50,11 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             parent: &parent,
             proposer: Proposer::Ours,
         };
-        let changes = self.resolve(&sides, &loaded.changes)?;
+        let changes = self.resolve(&sides, &loaded.changes, trees)?;
         if changes.is_empty() && !loaded.changes.is_empty() {
             return Err(Refusal::AlreadyPresent { onto: *onto });
         }
-        let rebased = Changeset {
-            parents: vec![*onto],
-            author: loaded.author,
-            message: loaded.message,
-            time_ms: loaded.time_ms,
-            changes,
-        };
-        self.store_changeset(&rebased)
+        Ok(changes)
     }
 
     pub fn merge(&self, ours: &Hash, theirs: &Hash, author: &str, message: &str, time_ms: u64) -> Result<Hash, Refusal> {
@@ -64,7 +69,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             parent: &parent,
             proposer: Proposer::Theirs,
         };
-        let changes = self.resolve(&sides, &proposed)?;
+        let changes = self.resolve(&sides, &proposed, &mut Trees::default())?;
         let merged = Changeset {
             parents: vec![*ours, *theirs],
             author: author.to_string(),
@@ -76,14 +81,13 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         self.store_changeset(&merged)
     }
 
-    fn resolve(&self, sides: &Sides, proposed: &[Change]) -> Result<Vec<Change>, Refusal> {
-        let mut trees = Trees::default();
+    fn resolve(&self, sides: &Sides, proposed: &[Change], trees: &mut Trees) -> Result<Vec<Change>, Refusal> {
         let mut changes: Vec<Change> = Vec::with_capacity(proposed.len());
         let mut conflicts: Vec<Path> = Vec::new();
         for change in proposed {
             let path = change.path();
-            let base = self.slot(sides.base, path, &mut trees)?;
-            let parent = self.slot(sides.parent, path, &mut trees)?;
+            let base = self.slot(sides.base, path, trees)?;
+            let parent = self.slot(sides.parent, path, trees)?;
             let proposal = match change {
                 Change::Put { path, kind, blob, bytes } => Slot::Present(Entry {
                     name: path.components().last().expect("path has a component").to_string(),

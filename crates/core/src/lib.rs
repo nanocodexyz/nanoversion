@@ -2,6 +2,7 @@ pub mod ancestry;
 pub mod bits;
 pub mod blame;
 pub mod codec;
+pub mod combine;
 pub mod compress;
 pub mod derived;
 pub mod dictionary;
@@ -22,6 +23,7 @@ pub mod sha256;
 pub mod store;
 pub mod tree;
 
+pub use combine::{LandLog, Prepare, Prepared, Round, Touched};
 pub use framed::{FramedConfig, FramedStore};
 pub use hash::Hash;
 pub use model::{Change, Changeset, Kind, Path, PathError};

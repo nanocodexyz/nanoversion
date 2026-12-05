@@ -11,6 +11,10 @@ pub struct Config {
     pub blob_bytes_max: u64,
     pub tree_entries_max: u64,
     pub land_attempts_max: u32,
+    pub land_batch_max: u64,
+    pub land_log_heads_max: u64,
+    pub land_walk_changesets_max: u64,
+    pub land_overlay_objects_max: u64,
     pub merge_lines_max: u64,
     pub history_entries_max: u64,
     pub canary: Canary,
@@ -25,6 +29,10 @@ impl Config {
             blob_bytes_max: 64 * 1024 * 1024,
             tree_entries_max: 65_536,
             land_attempts_max: 16,
+            land_batch_max: 512,
+            land_log_heads_max: 1024,
+            land_walk_changesets_max: 256,
+            land_overlay_objects_max: 1 << 16,
             merge_lines_max: 200_000,
             history_entries_max: 10_000,
             canary: Canary::None,
@@ -58,10 +66,14 @@ pub enum Canary {
     FrameSkipsBytesMax,
     SegmentSkipsChecksum,
     DeltaDepthUnbounded,
+    CombinerDropsCandidate,
+    CombinerSkipsRebase,
+    CombinerMisreportsPrevious,
+    CombinerReplaysStack,
 }
 
 impl Canary {
-    pub const PLANTED: [Canary; 15] = [
+    pub const PLANTED: [Canary; 19] = [
         Canary::TreeSkipsDelete,
         Canary::CommitSkipsBlobCheck,
         Canary::RebaseDropsTheirs,
@@ -77,6 +89,10 @@ impl Canary {
         Canary::FrameSkipsBytesMax,
         Canary::SegmentSkipsChecksum,
         Canary::DeltaDepthUnbounded,
+        Canary::CombinerDropsCandidate,
+        Canary::CombinerSkipsRebase,
+        Canary::CombinerMisreportsPrevious,
+        Canary::CombinerReplaysStack,
     ];
 
     pub fn name(self) -> &'static str {
@@ -97,6 +113,10 @@ impl Canary {
             Canary::FrameSkipsBytesMax => "frame-skips-bytes-max",
             Canary::SegmentSkipsChecksum => "segment-skips-checksum",
             Canary::DeltaDepthUnbounded => "delta-depth-unbounded",
+            Canary::CombinerDropsCandidate => "combiner-drops-candidate",
+            Canary::CombinerSkipsRebase => "combiner-skips-rebase",
+            Canary::CombinerMisreportsPrevious => "combiner-misreports-previous",
+            Canary::CombinerReplaysStack => "combiner-replays-stack",
         }
     }
 

@@ -102,6 +102,7 @@ pub enum Flavor {
 pub struct Edit<'a> {
     pub parts: Vec<&'a str>,
     pub change: &'a Change,
+    pub changeset: Option<Hash>,
 }
 
 impl<'a> Edit<'a> {
@@ -111,6 +112,7 @@ impl<'a> Edit<'a> {
             .map(|change| Edit {
                 parts: change.path().components().collect(),
                 change,
+                changeset: None,
             })
             .collect()
     }
@@ -196,7 +198,10 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     }
 
     pub fn rewrite_root(&self, base: &Hash, changes: &[Change], flavor: Flavor) -> Result<Hash, Refusal> {
-        let edits = Edit::all(changes);
+        self.rewrite_root_edits(base, &Edit::all(changes), flavor)
+    }
+
+    pub fn rewrite_root_edits(&self, base: &Hash, edits: &[Edit], flavor: Flavor) -> Result<Hash, Refusal> {
         let refs: Vec<&Edit> = edits.iter().collect();
         let tree = self.rewrite_directory(Some(base), &refs, 0, flavor)?;
         self.put_tree_unless(&tree, Some(base))
@@ -240,7 +245,8 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         depth: usize,
         flavor: Flavor,
     ) -> Result<Option<Entry>, Refusal> {
-        let leaf = group.iter().find(|edit| edit.parts.len() == depth + 1).map(|edit| edit.change);
+        let leaf_edit = group.iter().find(|edit| edit.parts.len() == depth + 1);
+        let leaf = leaf_edit.map(|edit| edit.change);
         let deeper: Vec<&Edit> = group.iter().copied().filter(|edit| edit.parts.len() > depth + 1).collect();
         let invalid = |what: &str| Refusal::Invalid {
             what: format!("{what}: {}", group[0].change.path().as_str()),
@@ -253,7 +259,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 }
                 let hash = match flavor {
                     Flavor::Content => *blob,
-                    Flavor::History { changeset } => changeset,
+                    Flavor::History { changeset } => leaf_edit.and_then(|edit| edit.changeset).unwrap_or(changeset),
                 };
                 Ok(Some(Entry {
                     name: name.to_string(),

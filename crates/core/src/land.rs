@@ -52,7 +52,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         }
     }
 
-    fn landed_anyway(&self, ref_name: &str, candidate: &Hash) -> Result<bool, Refusal> {
+    pub(crate) fn landed_anyway(&self, ref_name: &str, candidate: &Hash) -> Result<bool, Refusal> {
         match self.store.get_ref(ref_name)? {
             None => Ok(false),
             Some(now) if now == *candidate => Ok(true),

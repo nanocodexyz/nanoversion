@@ -20,6 +20,7 @@ pub enum Phase {
     Land,
     Resolve,
     Race,
+    Queued,
 }
 
 pub struct Layer {
@@ -89,6 +90,7 @@ impl Sim {
                 Phase::Land => self.land(work)?,
                 Phase::Resolve => self.resolve(work)?,
                 Phase::Race => self.race(work)?,
+                Phase::Queued => Some(work),
             },
         };
         self.agents[agent].work = next;
