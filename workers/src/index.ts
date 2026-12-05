@@ -1,4 +1,4 @@
-import { BINARY_TYPE, isObjectPath } from "./codec";
+import { BINARY_TYPE, isObjectPath, rawFrame } from "./codec";
 import { ObjectCache, counters } from "./objects";
 import { type Env, dropEngine, engines, route, toResponse } from "./serve";
 import { type Call, flush, newContext, objectKey, run, unavailable } from "./steps";
@@ -34,9 +34,9 @@ export default {
       return new Response((await forwarded.text()) + edgeStats(env), { headers: { "content-type": "text/plain" } });
     }
     const call: Call = { method: request.method, target: routed.path + url.search, body: new Uint8Array(await request.arrayBuffer()) };
-    if (request.method === "GET" && endpoint === "object") {
+    if (request.method === "GET" && (endpoint === "object" || endpoint === "frame")) {
       const [, , , namespace, hex] = routed.path.split("/");
-      if (isObjectPath(namespace, hex)) return objectGet(request, env, context, routed.repo, namespace + "/" + hex, call);
+      if (isObjectPath(namespace, hex)) return objectGet(request, env, context, routed.repo, endpoint, namespace + "/" + hex, call);
     }
     return stateless(env, routed.repo, call);
   },
@@ -56,9 +56,9 @@ async function stateless(env: Env, repo: string, call: Call): Promise<Response> 
   }
 }
 
-async function objectGet(request: Request, env: Env, context: ExecutionContext, repo: string, id: string, call: Call): Promise<Response> {
+async function objectGet(request: Request, env: Env, context: ExecutionContext, repo: string, endpoint: string, id: string, call: Call): Promise<Response> {
   const edge = caches.default;
-  const key = new Request(new URL("/" + repo + "/v1/object/" + id, request.url).toString());
+  const key = new Request(new URL("/" + repo + "/v1/" + endpoint + "/" + id, request.url).toString());
   const hit = await edge.match(key);
   if (hit !== undefined) {
     totals.edgeHits++;
@@ -74,7 +74,8 @@ async function objectGet(request: Request, env: Env, context: ExecutionContext, 
     bytes = new Uint8Array(await object.arrayBuffer());
     isolateCache(env).set(id, bytes);
   }
-  const response = new Response(bytes, { headers: { "content-type": BINARY_TYPE, "cache-control": IMMUTABLE, etag: '"' + id.split("/")[1] + '"' } });
+  const body = endpoint === "frame" ? rawFrame(bytes) : bytes;
+  const response = new Response(body, { headers: { "content-type": BINARY_TYPE, "cache-control": IMMUTABLE, etag: '"' + id.split("/")[1] + '"' } });
   context.waitUntil(edge.put(key, response.clone()));
   return response;
 }

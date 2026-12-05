@@ -182,3 +182,19 @@ export function decodeAnswers(bytes: Uint8Array): Answer[] {
   reader.finish();
   return answers;
 }
+
+export const FRAME_MAGIC = 0xf7;
+
+export function rawFrame(bytes: Uint8Array): Uint8Array {
+  const header = [FRAME_MAGIC, 0];
+  let length = bytes.length;
+  while (length >= 0x80) {
+    header.push((length & 0x7f) | 0x80);
+    length = Math.floor(length / 0x80);
+  }
+  header.push(length);
+  const out = new Uint8Array(header.length + bytes.length);
+  out.set(header, 0);
+  out.set(bytes, header.length);
+  return out;
+}

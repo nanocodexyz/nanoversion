@@ -65,8 +65,15 @@ pub fn step<H: Host>(host: H, config: &StepConfig, call: Call) -> Outcome {
         body: call.body,
     };
     let service = RepoService::new(Repo::new(Overlay::new(host), config.repo.clone()), config.limits);
-    let response = if request.method == "POST" && request.path() == "/v1/objects" {
-        objects(&service.repo.store, &request.body, config, call.round)
+    let batch = match request.path() {
+        "/v1/objects" => Some(false),
+        "/v1/frames" => Some(true),
+        _ => None,
+    };
+    let response = if request.method == "POST"
+        && let Some(framed) = batch
+    {
+        objects(&service.repo.store, &request.body, config, call.round, framed)
     } else if request.method == "POST" && request.path() == ROUND_PATH {
         match decode_calls(&request.body, &config.limits) {
             Ok(calls) => {
@@ -144,7 +151,7 @@ fn changeset_hints(changeset: &Changeset) -> Vec<(Namespace, Hash)> {
     parents.chain(blobs).collect()
 }
 
-fn objects<H: Host>(store: &Overlay<H>, body: &[u8], config: &StepConfig, round: u32) -> Response {
+fn objects<H: Host>(store: &Overlay<H>, body: &[u8], config: &StepConfig, round: u32, framed: bool) -> Response {
     let wants = match decode_wants(body, config.limits.objects_wants_max) {
         Ok(wants) => wants,
         Err(DecodeError::Length { length_max, .. }) => {
@@ -168,6 +175,7 @@ fn objects<H: Host>(store: &Overlay<H>, body: &[u8], config: &StepConfig, round:
             break;
         }
         let object = match store.lookup(*namespace, key) {
+            Lookup::Found(bytes) if framed => Some(nanoversion_core::frame::raw(&bytes)),
             Lookup::Found(bytes) => Some(bytes),
             Lookup::Absent => None,
             Lookup::Unknown => {
