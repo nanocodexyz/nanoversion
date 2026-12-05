@@ -2,7 +2,9 @@ pub mod address;
 pub mod crypto;
 pub mod dir;
 pub mod postgres;
+pub mod s3;
 pub mod scram;
+pub mod sigv4;
 pub mod wire;
 
 use address::{Address, AddressError, Credentials};
@@ -10,6 +12,7 @@ use nanoversion_core::{Hash, MemoryStore, Namespace, ObjectStore, RefStore, Stor
 
 pub use dir::DirStore;
 pub use postgres::PostgresStore;
+pub use s3::S3Store;
 use wire::PostgresError;
 
 #[derive(Debug, Clone)]
@@ -72,6 +75,7 @@ pub enum AnyStore {
     Memory(MemoryStore),
     Directory(DirStore),
     Postgres(PostgresStore),
+    S3(S3Store),
 }
 
 pub fn open(text: &str, credentials: &Credentials, config: Config) -> Result<AnyStore, OpenError> {
@@ -79,7 +83,7 @@ pub fn open(text: &str, credentials: &Credentials, config: Config) -> Result<Any
         Address::Memory => Ok(AnyStore::Memory(MemoryStore::new())),
         Address::Directory { root } => Ok(AnyStore::Directory(DirStore::open(&root, config)?)),
         Address::Postgres(address) => Ok(AnyStore::Postgres(PostgresStore::open(address, config)?)),
-        Address::S3(_) => Err(OpenError::Address(AddressError::Unsupported { what: "s3 backend" })),
+        Address::S3(address) => Ok(AnyStore::S3(S3Store::open(address, config)?)),
     }
 }
 
@@ -107,6 +111,7 @@ impl AnyStore {
             AnyStore::Memory(store) => store,
             AnyStore::Directory(store) => store,
             AnyStore::Postgres(store) => store,
+            AnyStore::S3(store) => store,
         }
     }
     fn refs(&self) -> &dyn RefStore {
@@ -114,6 +119,7 @@ impl AnyStore {
             AnyStore::Memory(store) => store,
             AnyStore::Directory(store) => store,
             AnyStore::Postgres(store) => store,
+            AnyStore::S3(store) => store,
         }
     }
 }

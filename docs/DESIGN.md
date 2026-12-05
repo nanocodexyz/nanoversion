@@ -60,10 +60,12 @@ Clients never say what they have. They ask for objects they want, by hash: start
 
 ## Stores
 
+`nanoversion_stores::open(url, credentials, config)` picks a backend from a URL: `memory`, `dir:/path`, `s3://KEY:SECRET@host:port/bucket?region=R&prefix=P`, `postgres://user:pass@host:port/db` or `postgres:///db?host=/var/run/postgresql`. Credentials passed explicitly override the URL's, and no error or `Debug` output carries a secret. A put whose key already holds different bytes is `StoreError::Corrupt`, because the backend is outside input.
+
 - `MemoryStore` (core): for the simulator and tests.
-- Directory: objects as files, written with rename; refs with a lock file and rename.
-- S3-compatible: objects as keys, refs with conditional writes (`If-Match` / `If-None-Match`), SigV4 signing. Plain HTTP: put TLS in a sidecar or use a private network.
-- Postgres: one objects table and one refs table, CAS as a conditional UPDATE or INSERT, wire protocol v3 with SCRAM-SHA-256. Plain TCP or a Unix socket.
+- Directory: objects at `ROOT/{namespace}/{hex[0..2]}/{hex}`, written to a temp file, fsynced and hard-linked into place so a put never overwrites. Refs at `ROOT/refs/{escaped name}`; CAS holds an `O_EXCL` lock file, reads, writes a temp file and renames it over the ref. A lock held past `ref_lock_wait_ms` (a crashed writer) is `StoreError::Timeout`, never broken silently.
+- S3-compatible: path-style requests signed with SigV4. Objects at `{prefix}/{namespace}/{hex}` put with `If-None-Match: *`; refs at `{prefix}/refs/{name}` as 32 raw bytes, created with `If-None-Match: *` and moved with `If-Match` on the ETag of the version read; 412 or 409 is a lost CAS. `list_refs` pages ListObjectsV2. Plain HTTP only (std has no TLS): put TLS in a sidecar or use a private network.
+- Postgres: `nv_object(namespace, key, bytes)` and `nv_ref(name, hash)`, created on open. Put is `INSERT ... ON CONFLICT DO NOTHING`; CAS is a conditional `UPDATE` (or that insert when the ref is new), won when CommandComplete reports one row. Wire protocol v3 with trust, cleartext or SCRAM-SHA-256 auth (md5 is refused), binary bytea parameters and a pool bounded by `pool_connections_max`. Plain TCP or a Unix socket, no TLS.
 
 ## Toward production
 
