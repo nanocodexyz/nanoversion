@@ -25,15 +25,15 @@ nice -n 19 target/release/nanoversion-bench --markdown --sections scale --scale-
   --scale-checkpoints 1000,10000,100000,300000,600000,1000000 --scale-store log:/tmp/scale/big
 ```
 
-`--sizes` adds commit-cost rows at 10,000 and 1,000,000 files; `--help` lists the other knobs. The conntrack, backlog and process limits matter on small VMs: with a conntrack table of 1,024 entries loopback SYNs are dropped under connection churn, and 1,024 agents against four servers need about 9,500 threads. The default sections take about 11 minutes here, fleet 2, fanout 2.5, and scale 3 minutes to import 10,000,000 files and 18 more to reach 600,000 changesets (`--framed` stores a third of the bytes and builds about 2.5x slower).
+`--sizes` adds commit-cost rows at 10,000 and 1,000,000 files; `--help` lists the other knobs. The conntrack, backlog and process limits matter on small VMs: with a conntrack table of 1,024 entries loopback SYNs are dropped under connection churn, and 1,024 agents against four servers need about 9,500 threads. The default sections take about 11 minutes here, fleet 2, fanout 2.5, and scale 3 minutes to import 10,000,000 files and 32 more to reach 1,000,000 changesets (`--framed` stores a third of the bytes and builds about 2.5x slower).
 
 ### This wave against the previous measurement
 
 | | previous (cfc0e67) | now |
 | --- | --- | --- |
-| Largest repository built and queried | 100,000 files with 100,000 changesets of history; 1,000,000 files with 1,000 | 10,000,000 files with 602,000 changesets on a durable log: store (45.4 GiB raw, 39.4 million objects, 1.0 GiB of index in memory) |
-| Commit+land cost at the deepest point | 210 µs p50, 57.1 store reads per change at 100,000 changesets (memory store) | 2.0 ms p50 with two fsyncs per land, 64.6 store reads per change at 600,000 changesets on 10,000,000 files |
-| is_ancestor and merge_base over the whole history | not measured | is_ancestor 8 µs (1.4 ms from disk), merge_base 12 µs, CI diff 8 µs over 600,000 changesets |
+| Largest repository built and queried | 100,000 files with 100,000 changesets of history; 1,000,000 files with 1,000 | 10,000,000 files with 1,002,200 changesets on a durable log: store (60.9 GiB raw, 56.6 million objects, 2.0 GiB of index in memory, 2.2 GiB process RSS) |
+| Commit+land cost at the deepest point | 210 µs p50, 57.1 store reads per change at 100,000 changesets (memory store) | 2.4 ms p50 with two fsyncs per land, 63.1 store reads per change at 1,000,000 changesets on 10,000,000 files |
+| is_ancestor and merge_base over the whole history | not measured | is_ancestor 12 µs (1.6 ms from disk), merge_base 13 µs, CI diff 8 µs over 1,000,000 changesets |
 | One hot ref, 128 agents over HTTP | 2,253 lands/s, 681 Contended, 33,452 CAS retries (memory store) | 1,509 lands/s on a durable log: store, 0 Contended, 0 retries (land combiner; machine shared) |
 | Agents on one ref | up to 128 | 1,024: 1,470 lands/s, 0 Contended |
 | Authoritative servers over one store | 1 | 1, 2 and 4 nv-server processes over one log: store; no aggregate gain on these 4 shared cores (see bottlenecks) |
@@ -49,10 +49,10 @@ nice -n 19 target/release/nanoversion-bench --markdown --sections scale --scale-
 | Changes merged per day | 30,000+ | one ref: 6,635 lands/s in-process (8 agents), 1,509/s over HTTP on a durable log: store with 128 agents and 1,470/s with 1,024, none Contended: 127 million a day | 8 agents pushing to one branch land 0.3 changes/s; 4 of 80 changes gave up after 30 rejected pushes |
 | Developer rebase | 2.7 s | 198 µs over HTTP for a 3-file change over 10,000 upstream changes, flat from 1 to 10,000 | `git rebase` 2.5 s in a full clone; `git merge-tree` + `commit-tree` 22 ms |
 | Agent source control time per change | 3.7 min, from 34 min (9.2x) | 319 ms p50 (sync, edit, commit, land through the nv CLI) | 3,178 ms p50, 82.9 s p99: 10x |
-| CI checkout time | seconds, from minutes | CI diff of head against its merge base via API: 7.9 ms, 6.0 KiB; sparse checkout of 6,250 files: 263 ms warm; at 10,000,000 files and 600,000 changesets, merge base + diff 8 µs warm, 516 µs from disk | depth-2 partial clone + `git diff`: 1,126 ms, 2.8 MiB; partial sparse clone: 3.7 s |
+| CI checkout time | seconds, from minutes | CI diff of head against its merge base via API: 7.9 ms, 6.0 KiB; sparse checkout of 6,250 files: 263 ms warm; at 10,000,000 files and 1,000,000 changesets, merge base + diff 8 µs warm, 29 µs first | depth-2 partial clone + `git diff`: 1,126 ms, 2.8 MiB; partial sparse clone: 3.7 s |
 | Cache hit rate per tier | over 99% | per-node daemon 99.97% after its cold round; regional cache 99.00% with 100 nodes behind it (96.9% with 32, 87.5% with 8) | no cache tier |
 | Infrastructure CPU and memory | 200x less than git mirrors | agent loop: 2.4 s of server CPU per 1,000 changes, 150x less than git; full checkout: 3.5 s cold across three tiers, 0.18 s with a warm daemon against git's 0.62 s | 357 s per 1,000 agent changes; 0.62 s per full clone |
-| Commit cost | scales with the change | 49.9 store reads per change at 1,000 changesets of history on 100,000 files, 57.1 at 100,000; at 10,000,000 files 56.7 at 1,000 changesets and 64.6 at 600,000, commit+land 2.0 ms p50 with durable writes | git has no server-side commit to compare |
+| Commit cost | scales with the change | 49.9 store reads per change at 1,000 changesets of history on 100,000 files, 57.1 at 100,000; at 10,000,000 files 56.7 at 1,000 changesets and 63.1 at 1,000,000, commit+land 2.4 ms p50 with durable writes | git has no server-side commit to compare |
 
 Not measured here: naive git traffic avoided and CI capacity freed, which need a fleet.
 
@@ -60,7 +60,7 @@ Not measured here: naive git traffic avoided and CI capacity freed, which need a
 
 - **Full checkout, server CPU when cold:** git upload-pack with a bitmap spends 0.62 s; the three tiers spend 3.5 s cold (serve 0.35 s, cache 1.5 s, daemon 1.6 s), most of it framing, verifying and storing 109,119 objects one by one. With a warm daemon nanoversion spends 0.18 s, below git.
 - **Cold full checkout, wall time:** 8.7 s for git, 9.1 s for nanoversion (4.7 s once the node's daemon is warm).
-- **Storage:** git's pack for the 100,000-file repository with 20,010 changesets is 128.2 MiB. nanoversion keeps derived data git does not (content trees, history trees, ancestry): 628 MiB of raw objects, and 214 MiB through FramedStore (compressed frames, trained dictionary, tree deltas) on a log: store for 100,000 files and 20,000 changesets of the scale workload, 1.7x git's pack. At 10,000,000 files and 600,000 changesets the raw log: store holds 45.4 GiB.
+- **Storage:** git's pack for the 100,000-file repository with 20,010 changesets is 128.2 MiB. nanoversion keeps derived data git does not (content trees, history trees, ancestry): 628 MiB of raw objects, and 214 MiB through FramedStore (compressed frames, trained dictionary, tree deltas) on a log: store for 100,000 files and 20,000 changesets of the scale workload, 1.7x git's pack. At 10,000,000 files and 1,000,000 changesets the raw log: store holds 60.9 GiB.
 - **Write path CPU:** framing every object with the trained dictionary costs CPU on each put: building the 100,000-file repository through nv-server took 26.4 s against 6.4 s raw.
 
 ### Bottlenecks seen
@@ -68,8 +68,8 @@ Not measured here: naive git traffic avoided and CI capacity freed, which need a
 1. **More servers do not add throughput on four shared cores.** In table 11 one server lands 1,509/s on the hot ref and serves 60,506 reads/s to 128 agents; with 2 and 4 servers the totals are lower, because the agent threads and every server share the same 4 cores (and other agents' runs), and server CPU per 1,000 lands rises from 1.3 s with one server to 1.9 to 3.0 s with four. Part of that is the log store's refresh: every get that misses, including the existence check in each put, stats the segment directory and every peer's unsealed tail, and with N writers there are N - 1 tails. Showing linear scaling needs servers on separate machines and a cheaper refresh (a shared change counter, or skipping it for derived data).
 2. **One ref is one lane.** The land combiner removed Contended (0 at 128 and 1,024 agents, against 681 before) and CAS retries, but one ref's lands go through one lane thread in one process: about 1,500 lands/s here, with p50 latency growing with the queue (79 ms at 128 agents, 629 ms at 1,024).
 3. **Thread per connection.** nv-server's HTTP server gives each connection a worker thread, so 1,024 agents with two connections each need 2,112 workers per server.
-4. **History of a very hot file is linear in its changes.** At 600,000 changesets, the history of a file changed more than 10,000 times stops at the history_entries_max bound of 10,000 entries after 5.8 s cold (316 ms warm, 8 store reads per entry). Blame is computed once per change and stored: 3.5 s the first time, 16 µs after.
-5. **Store reads per commit grow with the log of history depth:** 56.7 at 1,000 changesets, 62.4 at 100,000, 64.6 at 600,000 (10,000,000 files), from the skip-list ancestry and deeper history trees. Puts stay at 42 to 44.
+4. **History of a very hot file is linear in its changes.** At 1,000,000 changesets, the history of a file changed more than 10,000 times stops at the history_entries_max bound of 10,000 entries after 5.5 s from disk (294 ms warm, 8 store reads per entry). Blame is computed once per change and stored: 4.4 s the first time, 15 µs after.
+5. **Commit cost is flat, not constant:** store reads per change rise from 56.7 at 1,000 changesets to 62.4 at 100,000 (skip-list ancestry, deeper history trees) and stay between 62 and 65 up to 1,000,000; puts stay at 41 to 44 and commit+land at 1.9 to 3.1 ms p50 with two fsyncs.
 6. **The regional cache's hit rate is 1 - 1/nodes** by construction: it misses once per new object. Scion's "over 99%" needs about 100 nodes per cache, which table 12 shows.
 
 These are single-machine, loopback numbers on a synthetic repository on a shared machine. They show how cost scales, not production capacity.
@@ -172,50 +172,77 @@ git / nanoversion per change at p50: 10.0x; Scion reports 34 min → 3.7 min (9.
 
 git server peak RSS is sampled every 5 ms over git daemon's children. nanoversion's serve RSS includes the whole repository when the server runs over the memory store; over dir:, S3 or Postgres it holds none of it.
 
-Measured on commit a538c5a with `nanoversion-bench --markdown --sections scale --scale-files 10000000 --scale-history 1000000 --scale-checkpoints 1000,10000,100000,300000,600000,1000000 --scale-store log:/tmp/scale/big`:
+Measured with a binary built from commit a538c5a, `nanoversion-bench --markdown --sections scale --scale-files 10000000 --scale-history 1000000 --scale-checkpoints 1000,10000,100000,300000,600000,1000000 --scale-store log:/tmp/scale/big --work /tmp/scale/w` on 4 cores (nproc), AMD EPYC 9554 64-Core Processor, 30 GiB RAM, Linux 6.18.56, in 2090 s.
 
 #### 8. Scale: building a large repository through Repo::commit
 
-| files | changesets | import | import files/s | history | history changesets/s | objects | on disk | index in memory | process RSS |
+| files | changesets | import | import files/s | history | history changesets/s | objects | on disk | index in memory | process RSS (peak) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 10,000,000 | 602,000 | 185.9 s | 53,792 | 1,085 s for 600,000 | 553 | 39,373,009 | 45.4 GiB | 1.0 GiB | 1.2 GiB |
+| 10,000,000 | 1,002,200 | 187.2 s | 53423 | 1903.2 s | 525 | 56,596,932 | 60.9 GiB | 2.0 GiB | 2.2 GiB (3.2 GiB) |
 
-Store log:/tmp/scale/big (raw objects, durable writes), seed 1: 10,000,000 files of about 2 KB imported 10,000 per changeset with blobs put from 2 threads, then changesets of 1 to 5 files each, one pick in 8 on one of 16 hot files. Every changeset goes through Repo::commit (validation, blob checks, content and history trees, ancestry); main moves by compare-and-swap every 1,000 changesets. The history rate includes the checkpoint measurements and shares the machine. The rows are the run's checkpoints, logged as each finished: the shared machine restarted under load before earlier attempts reached 1,000,000 changesets, so the section now measures and logs every checkpoint on the way.
+Store log:/tmp/scale/big, seed 1: 10,000,000 files of about 2 KB imported 10,000 per changeset with blobs put from 2 threads, then 1,000,000 changesets of 1 to 5 files each, one in 8 picking one of 16 hot files. Every changeset goes through Repo::commit (validation, blob checks, content and history trees, ancestry); main moves by compare-and-swap every 1,000 changesets. The history rate includes the checkpoint measurements and shares the machine with other agents' runs.
 
 #### 9. Scale: commit+land cost as history grows
 
 | files | history depth | changesets in repo | commit+land p50 | p99 | store gets/change | puts/change | bytes read/change | bytes written/change |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 10,000,000 | 1,000 | 2,200 | 1.9 ms | 7.0 ms | 56.7 | 42.9 | 42.4 KiB | 37.5 KiB |
-| 10,000,000 | 10,000 | 11,400 | 1.9 ms | 4.2 ms | 58.1 | 42.1 | 44.0 KiB | 37.1 KiB |
-| 10,000,000 | 100,000 | 101,600 | 1.9 ms | 4.5 ms | 62.4 | 43.4 | 48.3 KiB | 38.3 KiB |
-| 10,000,000 | 300,000 | 301,800 | 3.1 ms | 11.5 ms | 65.0 | 44.0 | 51.2 KiB | 39.1 KiB |
-| 10,000,000 | 600,000 | 602,000 | 2.0 ms | 7.5 ms | 64.6 | 42.6 | 51.1 KiB | 37.7 KiB |
+| 10,000,000 | 1,000 | 2,000 | 1.9 ms | 7.0 ms | 56.7 | 42.9 | 42.4 KiB | 37.5 KiB |
+| 10,000,000 | 10,000 | 11,200 | 1.9 ms | 4.2 ms | 58.1 | 42.1 | 44.0 KiB | 37.1 KiB |
+| 10,000,000 | 100,000 | 101,400 | 1.9 ms | 4.5 ms | 62.4 | 43.4 | 48.3 KiB | 38.3 KiB |
+| 10,000,000 | 300,000 | 301,600 | 3.1 ms | 11.5 ms | 65.0 | 44.0 | 51.2 KiB | 39.1 KiB |
+| 10,000,000 | 600,000 | 601,800 | 2.0 ms | 7.5 ms | 64.6 | 42.6 | 51.1 KiB | 37.7 KiB |
+| 10,000,000 | 1,000,000 | 1,002,000 | 2.4 ms | 7.3 ms | 63.1 | 41.1 | 50.0 KiB | 36.5 KiB |
 
-200 commit+land operations per row on the head of main, in-process over the log: store with durable writes (each land fsyncs the segment and then the ref).
+200 commit+land operations per row on the head of main, in-process over log:/tmp/scale/big with durable writes (each land fsyncs the segment and the ref).
 
-#### 10. Scale: queries over the whole history
+#### 10. Scale: queries over the whole history at each checkpoint
 
 | history depth | query | first run | repeat (median of 5) | store gets (first run) | result |
 | --- | --- | --- | --- | --- | --- |
 | 1,000 | is_ancestor(first import, head) | 11 µs | 4 µs | 7 | true |
-| 1,000 | history of a hot file | 549 µs | 400 µs | 192 | 24 changes |
+| 1,000 | merge_base(head, a branch off the first import) | 6 µs | 4 µs | 8 | the first import |
+| 1,000 | history of a hot file (t00/a0/b0/c0/e2/f3.rs) | 549 µs | 400 µs | 192 | 24 changes |
 | 1,000 | blame of the same hot file | 1.7 ms | 15 µs | 408 | 28 ranges |
+| 1,000 | sparse read of t00/a0/b0/ (trees and blobs) | 339 ms | 25.0 ms | 10,586 | 9,775 files, 18.0 MiB |
+| 1,000 | CI diff: merge_base(head, CI change), then diff | 26 µs | 7 µs | 8 | 1 changed path |
+| 1,000 | read one file at head | 31 µs | 16 µs | 10 | 1.6 KiB |
+| 10,000 | is_ancestor(first import, head) | 17 µs | 5 µs | 8 | true |
+| 10,000 | merge_base(head, a branch off the first import) | 7 µs | 5 µs | 9 | the first import |
+| 10,000 | history of a hot file (t00/a0/b0/c0/e2/f3.rs) | 19.8 ms | 3.7 ms | 1,648 | 206 changes |
+| 10,000 | blame of the same hot file | 20.1 ms | 18 µs | 3,110 | 39 ranges |
+| 10,000 | sparse read of t00/a0/b0/ (trees and blobs) | 351 ms | 24.1 ms | 10,586 | 9,775 files, 18.0 MiB |
+| 10,000 | CI diff: merge_base(head, CI change), then diff | 22 µs | 8 µs | 8 | 1 changed path |
+| 10,000 | read one file at head | 370 µs | 17 µs | 10 | 1.6 KiB |
 | 100,000 | is_ancestor(first import, head) | 30 µs | 7 µs | 12 | true |
-| 100,000 | history of a hot file | 584 ms | 64 ms | 18,752 | 2,344 changes |
+| 100,000 | merge_base(head, a branch off the first import) | 10 µs | 8 µs | 13 | the first import |
+| 100,000 | history of a hot file (t00/a0/b0/c0/e2/f3.rs) | 584 ms | 64.0 ms | 18,752 | 2,344 changes |
 | 100,000 | blame of the same hot file | 623 ms | 15 µs | 36,362 | 39 ranges |
+| 100,000 | sparse read of t00/a0/b0/ (trees and blobs) | 366 ms | 24.4 ms | 10,586 | 9,775 files, 18.0 MiB |
+| 100,000 | CI diff: merge_base(head, CI change), then diff | 23 µs | 7 µs | 8 | 1 changed path |
+| 100,000 | read one file at head | 391 µs | 17 µs | 10 | 1.6 KiB |
 | 300,000 | is_ancestor(first import, head) | 1.4 ms | 8 µs | 12 | true |
-| 300,000 | history of a hot file | 4.4 s | 210 ms | 56,576 | 7,072 changes |
-| 300,000 | blame of the same hot file | 2.1 s | 15 µs | 80,392 | 39 ranges |
+| 300,000 | merge_base(head, a branch off the first import) | 10 µs | 8 µs | 13 | the first import |
+| 300,000 | history of a hot file (t00/a0/b0/c0/e2/f3.rs) | 4404 ms | 210 ms | 56,576 | 7,072 changes |
+| 300,000 | blame of the same hot file | 2137 ms | 15 µs | 80,392 | 39 ranges |
+| 300,000 | sparse read of t00/a0/b0/ (trees and blobs) | 473 ms | 23.6 ms | 10,586 | 9,775 files, 18.0 MiB |
+| 300,000 | CI diff: merge_base(head, CI change), then diff | 26 µs | 7 µs | 8 | 1 changed path |
+| 300,000 | read one file at head | 697 µs | 17 µs | 10 | 1.6 KiB |
 | 600,000 | is_ancestor(first import, head) | 1.4 ms | 8 µs | 13 | true |
 | 600,000 | merge_base(head, a branch off the first import) | 12 µs | 9 µs | 14 | the first import |
-| 600,000 | history of a hot file (t00/a0/b0/c0/e2/f3.rs) | 5.8 s | 316 ms | 80,000 | 10,000 changes (history_entries_max) |
-| 600,000 | blame of the same hot file | 3.5 s | 16 µs | 115,667 | 39 ranges |
-| 600,000 | sparse read of t00/a0/b0/ (trees and blobs) | 594 ms | 27 ms | 10,586 | 9,775 files, 18.0 MiB |
+| 600,000 | history of a hot file (t00/a0/b0/c0/e2/f3.rs) | 5762 ms | 316 ms | 80,000 | 10,000 changes |
+| 600,000 | blame of the same hot file | 3547 ms | 16 µs | 115,667 | 39 ranges |
+| 600,000 | sparse read of t00/a0/b0/ (trees and blobs) | 594 ms | 27.2 ms | 10,586 | 9,775 files, 18.0 MiB |
 | 600,000 | CI diff: merge_base(head, CI change), then diff | 516 µs | 8 µs | 8 | 1 changed path |
 | 600,000 | read one file at head | 895 µs | 16 µs | 10 | 1.6 KiB |
+| 1,000,000 | is_ancestor(first import, head) | 1.6 ms | 12 µs | 14 | true |
+| 1,000,000 | merge_base(head, a branch off the first import) | 17 µs | 13 µs | 15 | the first import |
+| 1,000,000 | history of a hot file (t00/a0/b0/c0/e2/f3.rs) | 5485 ms | 294 ms | 80,000 | 10,000 changes |
+| 1,000,000 | blame of the same hot file | 4435 ms | 15 µs | 157,164 | 39 ranges |
+| 1,000,000 | sparse read of t00/a0/b0/ (trees and blobs) | 667 ms | 25.2 ms | 10,586 | 9,775 files, 18.0 MiB |
+| 1,000,000 | CI diff: merge_base(head, CI change), then diff | 29 µs | 8 µs | 8 | 1 changed path |
+| 1,000,000 | read one file at head | 748 µs | 17 µs | 10 | 1.6 KiB |
 
-In-process over the log: store right after the commit+land row at the same depth, on the head of main. First runs read from disk: during this run the page cache was dropped (`sync; echo 1 > /proc/sys/vm/drop_caches`) whenever it passed 4 GiB, to keep this shared VM's memory in bounds. The merge-base, sparse read, CI diff and file read queries at depths 1,000 to 300,000 have the same repeat times as at 600,000 (8 µs, 24 to 27 ms, 7 to 8 µs, 16 to 17 µs).
+In-process over log:/tmp/scale/big, right after the commit+land row at the same depth, on the head of main. First runs read from disk: during this run the page cache was dropped (`sync; echo 1 > /proc/sys/vm/drop_caches`) whenever it passed 4 GiB, to keep this shared VM's memory in bounds. The history of the hot file stops at the history_entries_max bound of 10,000 entries from 600,000 changesets on.
 
 Measured on commit f19e1c2:
 
