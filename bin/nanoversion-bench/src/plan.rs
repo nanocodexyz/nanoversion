@@ -7,6 +7,7 @@ pub const TOP_DIRECTORIES: u64 = 16;
 pub const RESERVED_FILES: u64 = 3;
 pub const FILES_MIN: u64 = 64;
 pub const IMPORT_BATCH_FILES: u64 = 10_000;
+pub const DEEP_LEAVES_FIRST: u64 = 8_192;
 pub const TIME_BASE_MS: u64 = 1_700_000_000_000;
 const HISTORY_SALT: u64 = 0x4849_5354_4f52_5900;
 const WORDS: [&str; 64] = [
@@ -57,6 +58,9 @@ pub fn path(seed: u64, file: u64) -> String {
         (leaf / 128) % 8,
         (leaf / 1024) % 8
     );
+    if leaf >= DEEP_LEAVES_FIRST {
+        write!(path, "/d{}", leaf / DEEP_LEAVES_FIRST).expect("write to string");
+    }
     let extra = mix(seed ^ 0xD1, leaf) % 3;
     for level in 0..extra {
         write!(path, "/e{}", mix(seed ^ 0xE0, leaf * 4 + level) % 4).expect("write to string");

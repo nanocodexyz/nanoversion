@@ -9,6 +9,7 @@ mod plan;
 mod procs;
 mod rebase;
 mod report;
+mod scale;
 
 use api::Counting;
 use checkout::{Fetch, HitPlan, Tiers};
@@ -25,15 +26,18 @@ use std::time::{Duration, Instant};
 pub type Fallible<T> = Result<T, String>;
 
 pub const TIER_BYTES_MAX: u64 = 8 << 30;
-pub const SECTIONS: [&str; 5] = ["lands", "rebase", "cost", "checkout", "agents"];
+pub const SECTIONS: [&str; 6] = ["lands", "rebase", "cost", "checkout", "agents", "scale"];
+pub const DEFAULT_SECTIONS: [&str; 5] = ["lands", "rebase", "cost", "checkout", "agents"];
 
-const USAGE: &str = "usage: nanoversion-bench [--markdown] [--sections lands,rebase,cost,checkout,agents]
+const USAGE: &str = "usage: nanoversion-bench [--markdown] [--sections lands,rebase,cost,checkout,agents,scale]
   [--files 100000] [--history 10000] [--seed 1] [--work DIR]
   [--seconds 5] [--threads 1,8,32,128] [--server-workers 64]
   [--rebase-over 1,100,1000,10000] [--runs 5]
   [--depths 1000,10000,100000] [--sizes 10000,100000] [--cost-depth 1000] [--cost-ops 200]
   [--store memory|dir:PATH] [--server-store memory|dir:PATH] [--no-http] [--no-git]
-  [--nodes 8] [--rounds 12] [--round-lands 5] [--agents 8] [--agent-changes 10]";
+  [--nodes 8] [--rounds 12] [--round-lands 5] [--agents 8] [--agent-changes 10]
+  [--scale-files 1000000] [--scale-history 100000] [--scale-store log:WORK/scale-repo] [--scale-hot 16]
+  [--scale-threads 2] [--scale-checkpoints 1000,10000,100000] [--scale-ref-every 1000] [--scale-sparse t00/a0/b0]";
 
 struct Options {
     markdown: bool,
@@ -60,6 +64,14 @@ struct Options {
     round_lands: u64,
     agents: u64,
     agent_changes: u64,
+    scale_files: u64,
+    scale_history: u64,
+    scale_store: Option<String>,
+    scale_hot: u64,
+    scale_threads: u64,
+    scale_checkpoints: Vec<u64>,
+    scale_ref_every: u64,
+    scale_sparse: String,
 }
 
 impl Options {
@@ -82,7 +94,7 @@ fn number(text: &str) -> Fallible<u64> {
 fn parse(args: &[String]) -> Fallible<Options> {
     let mut options = Options {
         markdown: false,
-        sections: SECTIONS.iter().map(|name| name.to_string()).collect(),
+        sections: DEFAULT_SECTIONS.iter().map(|name| name.to_string()).collect(),
         files: 100_000,
         history: 10_000,
         seed: 1,
@@ -105,6 +117,14 @@ fn parse(args: &[String]) -> Fallible<Options> {
         round_lands: 5,
         agents: 8,
         agent_changes: 10,
+        scale_files: 1_000_000,
+        scale_history: 100_000,
+        scale_store: None,
+        scale_hot: 16,
+        scale_threads: 2,
+        scale_checkpoints: vec![1_000, 10_000, 100_000],
+        scale_ref_every: 1_000,
+        scale_sparse: "t00/a0/b0".to_string(),
     };
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -142,6 +162,14 @@ fn parse(args: &[String]) -> Fallible<Options> {
                     "--round-lands" => options.round_lands = number(value)?,
                     "--agents" => options.agents = number(value)?,
                     "--agent-changes" => options.agent_changes = number(value)?,
+                    "--scale-files" => options.scale_files = number(value)?,
+                    "--scale-history" => options.scale_history = number(value)?,
+                    "--scale-store" => options.scale_store = Some(value.clone()),
+                    "--scale-hot" => options.scale_hot = number(value)?,
+                    "--scale-threads" => options.scale_threads = number(value)?,
+                    "--scale-checkpoints" => options.scale_checkpoints = numbers(value)?,
+                    "--scale-ref-every" => options.scale_ref_every = number(value)?,
+                    "--scale-sparse" => options.scale_sparse = value.clone(),
                     _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
                 }
             }
@@ -155,6 +183,12 @@ fn parse(args: &[String]) -> Fallible<Options> {
     }
     if options.threads.contains(&0) || options.agents == 0 || options.agents > plan::TOP_DIRECTORIES {
         return Err(format!("--threads positive, --agents in 1..={}", plan::TOP_DIRECTORIES));
+    }
+    if options.scale_threads == 0 || options.scale_ref_every == 0 || options.scale_files < plan::FILES_MIN + options.scale_hot {
+        return Err(format!(
+            "--scale-threads and --scale-ref-every positive, --scale-files at least {} plus --scale-hot",
+            plan::FILES_MIN
+        ));
     }
     Ok(options)
 }
@@ -275,6 +309,35 @@ fn start_tiers<'a>(binary: &Path, server: &'a Process, work: &Path, name: &str) 
         work,
     )?;
     Ok(Tiers { server, cache, daemon })
+}
+
+fn scale_section(options: &Options, work: &Path) -> Fallible<Vec<Table>> {
+    let store = options
+        .scale_store
+        .clone()
+        .unwrap_or_else(|| format!("log:{}", work.join("scale-repo").display()));
+    let repo = Repo::new(Counting::new(open_store(&store)?), Config::standard());
+    let plan = scale::ScalePlan {
+        seed: options.seed,
+        files: options.scale_files,
+        history: options.scale_history,
+        hot: options.scale_hot,
+        threads: options.scale_threads,
+        checkpoints: options.scale_checkpoints.clone(),
+        ops: options.cost_ops,
+        ref_every: options.scale_ref_every,
+    };
+    let built = scale::build(&repo, &plan)?;
+    let queries = scale::queries(&repo, &built, &options.scale_sparse)?;
+    let usage = repo.store.inner.log_usage();
+    let footprint = scale::Footprint {
+        disk_bytes: scale::store_directories(&store).iter().map(|path| scale::disk_bytes(path)).sum(),
+        objects: usage.objects,
+        index_bytes: usage.index_bytes,
+        rss_kb: measure::rss_kb("self"),
+        peak_rss_kb: measure::peak_rss_kb("self"),
+    };
+    Ok(scale::tables(&plan, &store, &built, &queries, &footprint))
 }
 
 fn next_run(runs: &mut u64) -> u64 {
@@ -406,7 +469,7 @@ fn run(args: &[String]) -> Fallible<()> {
         }
     }
 
-    let http_needed = options.http && SECTIONS.iter().any(|section| *section != "cost" && options.has(section));
+    let http_needed = options.http && ["lands", "rebase", "checkout", "agents"].iter().any(|section| options.has(section));
     if http_needed {
         let server_binary = procs::sibling("nv-server")?;
         let nv_binary = procs::sibling("nv")?;
@@ -689,6 +752,9 @@ fn run(args: &[String]) -> Fallible<()> {
         tables.entry(4).or_default().push(table);
     }
 
+    if options.has("scale") {
+        tables.entry(8).or_default().extend(scale_section(&options, &work)?);
+    }
     tables.entry(1).or_default().push(build);
     if !land_table.rows.is_empty() {
         land_table.note(format!(

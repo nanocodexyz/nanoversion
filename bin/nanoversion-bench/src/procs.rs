@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-pub const START_WAIT_MS: u64 = 10_000;
+pub const START_WAIT_MS: u64 = 300_000;
 pub const START_POLL_MS: u64 = 20;
 pub const SETTLE_WAIT_MS: u64 = 5_000;
 
