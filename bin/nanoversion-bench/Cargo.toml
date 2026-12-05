@@ -1,0 +1,13 @@
+[package]
+name = "nanoversion-bench"
+description = "Measures nanoversion against Scion's numbers and head to head against git on the same workload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nanoversion-core = { path = "../../crates/core" }
+nanoversion-http = { path = "../../crates/http" }
+nanoversion-protocol = { path = "../../crates/protocol" }
+nanoversion-stores = { path = "../../crates/stores" }

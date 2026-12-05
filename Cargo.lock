@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "nanoversion-bench"
+version = "0.1.0"
+dependencies = [
+ "nanoversion-core",
+ "nanoversion-http",
+ "nanoversion-protocol",
+ "nanoversion-stores",
+]
+
+[[package]]
 name = "nanoversion-core"
 version = "0.1.0"
 

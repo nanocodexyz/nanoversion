@@ -1,0 +1,188 @@
+use crate::Fallible;
+use crate::measure;
+use nanoversion_http::{Client, ClientConfig};
+use std::collections::BTreeMap;
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+pub const START_WAIT_MS: u64 = 10_000;
+pub const START_POLL_MS: u64 = 20;
+pub const SETTLE_WAIT_MS: u64 = 5_000;
+
+pub struct Process {
+    child: Child,
+    pub pid: u32,
+    pub url: String,
+}
+
+impl Process {
+    pub fn cpu_ms(&self) -> u64 {
+        measure::cpu_ms(&self.pid.to_string()).unwrap_or(0)
+    }
+
+    pub fn rss_kb(&self) -> u64 {
+        measure::rss_kb(&self.pid.to_string())
+    }
+
+    pub fn peak_rss_kb(&self) -> u64 {
+        measure::peak_rss_kb(&self.pid.to_string())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn free_port() -> Fallible<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| format!("bind a free port: {error}"))?;
+    Ok(listener.local_addr().map_err(|error| format!("local addr: {error}"))?.port())
+}
+
+fn wait_until(name: &str, ready: &dyn Fn() -> bool) -> Fallible<()> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(START_WAIT_MS) {
+        if ready() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(START_POLL_MS));
+    }
+    Err(format!("{name} did not come up within {START_WAIT_MS} ms"))
+}
+
+fn spawn(name: &str, command: &mut Command, log: &Path) -> Fallible<Child> {
+    let log = std::fs::File::create(log).map_err(|error| format!("create {}: {error}", log.display()))?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .map_err(|error| format!("spawn {name}: {error}"))
+}
+
+pub fn nv_server(binary: &Path, name: &str, args: &[String], work: &Path) -> Fallible<Process> {
+    let port = free_port()?;
+    let url = format!("http://127.0.0.1:{port}");
+    let mut command = Command::new(binary);
+    command.args(args).arg("--listen").arg(format!("127.0.0.1:{port}"));
+    let child = spawn(name, &mut command, &work.join(format!("{name}.log")))?;
+    let process = Process {
+        pid: child.id(),
+        child,
+        url: url.clone(),
+    };
+    let client = Client::new(&url, ClientConfig::standard()).map_err(|error| format!("{error:?}"))?;
+    wait_until(name, &|| client.get("/v1/health").is_ok_and(|response| response.status == 200))?;
+    Ok(process)
+}
+
+pub fn stats(url: &str) -> Fallible<BTreeMap<String, u64>> {
+    let client = Client::new(url, ClientConfig::standard()).map_err(|error| format!("{error:?}"))?;
+    let response = client.get("/v1/stats").map_err(|error| format!("stats {url}: {error:?}"))?;
+    let text = String::from_utf8_lossy(&response.body).to_string();
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            Some((key.to_string(), value.trim().parse::<u64>().ok()?))
+        })
+        .collect())
+}
+
+pub fn git_daemon(root: &Path, work: &Path) -> Fallible<Process> {
+    let port = free_port()?;
+    let exec_path = run(Command::new("git").arg("--exec-path"), "git --exec-path")?;
+    let exec_path = PathBuf::from(String::from_utf8_lossy(&exec_path.stdout).trim());
+    let mut command = Command::new(exec_path.join("git-daemon"));
+    command
+        .arg("--reuseaddr")
+        .arg("--export-all")
+        .arg("--enable=receive-pack")
+        .arg("--listen=127.0.0.1")
+        .arg(format!("--port={port}"))
+        .arg(format!("--base-path={}", root.display()))
+        .arg(root);
+    let child = spawn("git-daemon", &mut command, &work.join("git-daemon.log"))?;
+    let process = Process {
+        pid: child.id(),
+        child,
+        url: format!("git://127.0.0.1:{port}"),
+    };
+    wait_until("git daemon", &|| TcpStream::connect(("127.0.0.1", port)).is_ok())?;
+    Ok(process)
+}
+
+pub fn run(command: &mut Command, what: &str) -> Fallible<Output> {
+    let output = command.output().map_err(|error| format!("{what}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{what}: {}\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(output)
+}
+
+pub fn git(directory: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(directory)
+        .args(["-c", "user.name=bench", "-c", "user.email=bench@example.com", "-c", "gc.auto=0"])
+        .args(["-c", "advice.detachedHead=false", "-c", "core.fsync=none"])
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+pub fn sibling(name: &str) -> Fallible<PathBuf> {
+    let exe = std::env::current_exe().map_err(|error| format!("current exe: {error}"))?;
+    let path = exe.parent().ok_or("exe has no directory")?.join(name);
+    if !path.exists() {
+        return Err(format!("{} not built: cargo build --release -p {name}", path.display()));
+    }
+    Ok(path)
+}
+
+pub fn settle(root: u32) {
+    let start = Instant::now();
+    while measure::has_descendants(u64::from(root)) && start.elapsed() < Duration::from_millis(SETTLE_WAIT_MS) {
+        std::thread::sleep(Duration::from_millis(START_POLL_MS));
+    }
+}
+
+pub fn count_files(directory: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == ".git" || name == ".nv" {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => total += count_files(&entry.path()),
+            Ok(_) => total += 1,
+            Err(_) => {}
+        }
+    }
+    total
+}
+
+pub fn directory_bytes(path: &Path, suffix: &str) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(suffix))
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
