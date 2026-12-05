@@ -1,7 +1,10 @@
 use crate::hash::Hash;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+
+pub const MEMORY_SHARDS_COUNT: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Namespace {
@@ -46,16 +49,54 @@ pub struct MemoryStore {
     inner: Arc<MemoryInner>,
 }
 
-type ObjectMap = BTreeMap<(Namespace, Hash), Arc<[u8]>>;
-
 #[derive(Default)]
+struct KeyHasher {
+    state: u64,
+}
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.state
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(prefix) = bytes.first_chunk::<8>() {
+            self.state ^= u64::from_le_bytes(*prefix);
+            return;
+        }
+        for byte in bytes {
+            self.state = self.state.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+}
+
+type ObjectMap = HashMap<(Namespace, Hash), Arc<[u8]>, BuildHasherDefault<KeyHasher>>;
+
 struct MemoryInner {
-    objects: Mutex<ObjectMap>,
+    shards: Vec<RwLock<ObjectMap>>,
     refs: Mutex<BTreeMap<String, Hash>>,
     puts: AtomicU64,
     gets: AtomicU64,
     bytes_put: AtomicU64,
     bytes_got: AtomicU64,
+}
+
+impl Default for MemoryInner {
+    fn default() -> Self {
+        MemoryInner {
+            shards: (0..MEMORY_SHARDS_COUNT).map(|_| RwLock::new(ObjectMap::default())).collect(),
+            refs: Mutex::new(BTreeMap::new()),
+            puts: AtomicU64::new(0),
+            gets: AtomicU64::new(0),
+            bytes_put: AtomicU64::new(0),
+            bytes_got: AtomicU64::new(0),
+        }
+    }
+}
+
+impl MemoryInner {
+    fn shard(&self, key: &Hash) -> &RwLock<ObjectMap> {
+        &self.shards[key.0[0] as usize % MEMORY_SHARDS_COUNT]
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,7 +118,12 @@ impl MemoryStore {
             gets: self.inner.gets.load(Ordering::Relaxed),
             bytes_put: self.inner.bytes_put.load(Ordering::Relaxed),
             bytes_got: self.inner.bytes_got.load(Ordering::Relaxed),
-            objects: self.inner.objects.lock().expect("memory store lock").len() as u64,
+            objects: self
+                .inner
+                .shards
+                .iter()
+                .map(|shard| shard.read().expect("memory store lock").len() as u64)
+                .sum(),
         }
     }
 }
@@ -86,7 +132,7 @@ impl ObjectStore for MemoryStore {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
         self.inner.puts.fetch_add(1, Ordering::Relaxed);
         self.inner.bytes_put.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        let mut objects = self.inner.objects.lock().expect("memory store lock");
+        let mut objects = self.inner.shard(key).write().expect("memory store lock");
         if let Some(existing) = objects.get(&(namespace, *key)) {
             assert_eq!(&existing[..], bytes, "immutable object rewritten with different bytes");
             return Ok(());
@@ -96,8 +142,14 @@ impl ObjectStore for MemoryStore {
     }
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.gets.fetch_add(1, Ordering::Relaxed);
-        let objects = self.inner.objects.lock().expect("memory store lock");
-        let found = objects.get(&(namespace, *key)).map(|bytes| bytes.to_vec());
+        let shared = self
+            .inner
+            .shard(key)
+            .read()
+            .expect("memory store lock")
+            .get(&(namespace, *key))
+            .map(Arc::clone);
+        let found = shared.map(|bytes| bytes.to_vec());
         if let Some(bytes) = &found {
             self.inner.bytes_got.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
