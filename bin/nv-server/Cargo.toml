@@ -1,0 +1,13 @@
+[package]
+name = "nv-server"
+description = "The nanoversion server and its identical-RPC cache tiers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nanoversion-core = { path = "../../crates/core" }
+nanoversion-http = { path = "../../crates/http" }
+nanoversion-protocol = { path = "../../crates/protocol" }
+nanoversion-stores = { path = "../../crates/stores" }
