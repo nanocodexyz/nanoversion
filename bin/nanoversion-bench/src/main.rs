@@ -6,6 +6,7 @@ mod fanout;
 mod fleet;
 mod git;
 mod lands;
+mod layer;
 mod measure;
 mod plan;
 mod procs;
@@ -31,7 +32,7 @@ pub const TIER_BYTES_MAX: u64 = 8 << 30;
 pub const SECTIONS: [&str; 8] = ["lands", "rebase", "cost", "checkout", "agents", "scale", "fleet", "fanout"];
 pub const DEFAULT_SECTIONS: [&str; 5] = ["lands", "rebase", "cost", "checkout", "agents"];
 
-const USAGE: &str = "usage: nanoversion-bench [--markdown] [--sections lands,rebase,cost,checkout,agents,scale,fleet,fanout]
+const USAGE: &str = "usage: nanoversion-bench [--markdown] [--framed] [--sections lands,rebase,cost,checkout,agents,scale,fleet,fanout]
   [--files 100000] [--history 10000] [--seed 1] [--work DIR]
   [--seconds 5] [--threads 1,8,32,128] [--server-workers 64]
   [--rebase-over 1,100,1000,10000] [--runs 5]
@@ -44,6 +45,7 @@ const USAGE: &str = "usage: nanoversion-bench [--markdown] [--sections lands,reb
 
 struct Options {
     markdown: bool,
+    framed: bool,
     sections: Vec<String>,
     files: u64,
     history: u64,
@@ -101,6 +103,7 @@ fn number(text: &str) -> Fallible<u64> {
 fn parse(args: &[String]) -> Fallible<Options> {
     let mut options = Options {
         markdown: false,
+        framed: false,
         sections: DEFAULT_SECTIONS.iter().map(|name| name.to_string()).collect(),
         files: 100_000,
         history: 10_000,
@@ -143,6 +146,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
             "--markdown" => options.markdown = true,
             "--no-http" => options.http = false,
             "--no-git" => options.git = false,
+            "--framed" => options.framed = true,
             "--help" | "-h" => return Err(USAGE.to_string()),
             _ => {
                 let value = rest.next().ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
@@ -338,7 +342,8 @@ fn scale_section(options: &Options, work: &Path) -> Fallible<Vec<Table>> {
         .scale_store
         .clone()
         .unwrap_or_else(|| format!("log:{}", work.join("scale-repo").display()));
-    let repo = Repo::new(Counting::new(open_store(&store)?), Config::standard());
+    let layer = layer::Layer::new(open_store(&store)?, options.framed).map_err(|error| format!("framed store: {error:?}"))?;
+    let repo = Repo::new(Counting::new(layer), Config::standard());
     let plan = scale::ScalePlan {
         seed: options.seed,
         files: options.scale_files,
@@ -359,7 +364,11 @@ fn scale_section(options: &Options, work: &Path) -> Fallible<Vec<Table>> {
         rss_kb: measure::rss_kb("self"),
         peak_rss_kb: measure::peak_rss_kb("self"),
     };
-    Ok(scale::tables(&plan, &store, &built, &queries, &footprint))
+    let label = match options.framed {
+        true => format!("FramedStore over {store}"),
+        false => store,
+    };
+    Ok(scale::tables(&plan, &label, &built, &queries, &footprint))
 }
 
 fn next_run(runs: &mut u64) -> u64 {

@@ -58,6 +58,12 @@ Clients never say what they have. They ask for objects they want, by hash: start
 
 `nv-server` (authoritative, over a store), `nv-server cache` (regional, bounded in-memory, forwards misses upstream) and `nv-server daemon` (per node, bounded on-disk) answer the identical object RPC, so a client never knows the topology. Mutations and queries go to an authoritative server; any number of them can run over one store because all writes are immutable puts or a ref CAS.
 
+## Horizontal scale
+
+An authoritative server keeps no state of its own: every object is an immutable put and every mutation ends in a ref compare-and-swap, so any number of `nv-server serve` processes run over one store (`log:` on a shared disk, S3 or Postgres, or `shards:` of them). They need no coordination: a server that misses an object another one wrote finds it on its next refresh of the store, and two servers landing on one ref race only on its compare-and-swap. A client spreads reads over the servers and sends every land for a ref to the server that owns it (the hash of the ref name modulo the server count), so one ref's lands meet in one process and never race a compare-and-swap across processes; different refs land on different servers in parallel. The memory a serve process holds is its store's index (`log_index_entries_max` 16-byte slots, refused as full past the bound), the framed store's bounded decoded cache, and the requests in flight on its workers; over `memory` it also holds the whole repository, which is why that store is for tests.
+
+`nanoversion-bench` measures this: `--sections scale` streams a repository of tens of millions of objects through `Repo::commit` and times queries across its whole history, `--sections fleet` runs N serve processes over one log store under hundreds of agents, and `--sections fanout` puts one regional cache in front of up to a hundred node daemons.
+
 ## Stores
 
 `nanoversion_stores::open(url, credentials, config)` picks a backend from a URL: `memory`, `dir:/path`, `log:/path`, `shards:URL|URL|...`, `s3://KEY:SECRET@host:port/bucket?region=R&prefix=P`, `postgres://user:pass@host:port/db` or `postgres:///db?host=/var/run/postgresql`. Credentials passed explicitly override the URL's, and no error or `Debug` output carries a secret. A put whose key already holds different bytes is `StoreError::Corrupt`, because the backend is outside input.

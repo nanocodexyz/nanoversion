@@ -4,7 +4,6 @@ use crate::measure;
 use crate::plan::{IMPORT_BATCH_FILES, RESERVED_FILES, Rng, TIME_BASE_MS, content, mix, path, rewrite_line};
 use crate::report::Table;
 use nanoversion_core::{Change, Changeset, Hash, Kind, LandOutcome, Path, RefStore, Refusal, Repo};
-use nanoversion_stores::AnyStore;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -16,7 +15,7 @@ pub const PROGRESS_STEPS: u64 = 50_000;
 pub const OP_STEP_FIRST: u64 = 1 << 40;
 const SCALE_SALT: u64 = 0x5343_414c_4500_0000;
 
-pub type ScaleRepo = Repo<Counting<AnyStore>>;
+pub type ScaleRepo = Repo<Counting<crate::layer::Layer>>;
 
 pub struct ScalePlan {
     pub seed: u64,

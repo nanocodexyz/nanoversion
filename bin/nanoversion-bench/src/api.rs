@@ -128,6 +128,19 @@ impl<S: ObjectStore> ObjectStore for Counting<S> {
         }
         Ok(found)
     }
+    fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        self.bytes_put.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.inner.put_delta(namespace, key, bytes, base)
+    }
+    fn get_frame(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        let found = self.inner.get_frame(namespace, key)?;
+        if let Some(bytes) = &found {
+            self.bytes_got.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        Ok(found)
+    }
 }
 
 impl<S: RefStore> RefStore for Counting<S> {
