@@ -1,0 +1,242 @@
+use crate::refusal::refusal_response;
+use crate::source::serve_objects;
+use crate::url::{percent_decode, query_param};
+use crate::wire::{
+    Limits, MergeRequest, WriteRequest, WriteResponse, decode_cas, encode_blame, encode_bool, encode_changes, encode_file, encode_hash,
+    encode_hashes, encode_land, encode_option_hash, encode_refs,
+};
+use nanoversion_core::codec::DecodeError;
+use nanoversion_core::{Change, Changeset, Hash, ObjectStore, Path, RefStore, Refusal, Repo};
+use nanoversion_http::{Handler, Request, Response};
+use std::collections::BTreeMap;
+
+pub struct RepoService<S> {
+    pub repo: Repo<S>,
+    pub limits: Limits,
+}
+
+impl<S: ObjectStore + RefStore + 'static> Handler for RepoService<S> {
+    fn handle(&self, request: Request) -> Response {
+        if let Some(response) = serve_objects(&self.repo, &request, &self.limits) {
+            return response;
+        }
+        let result = if request.method == "POST" {
+            self.route_post(&request)
+        } else if request.method == "GET" {
+            self.route_get(&request)
+        } else {
+            Err(Refusal::Invalid {
+                what: format!("method {}", request.method),
+            })
+        };
+        match result {
+            Ok(body) => Response::new(200, body).with_header("content-type", crate::BINARY_TYPE),
+            Err(refusal) => refusal_response(&refusal),
+        }
+    }
+}
+
+pub fn ref_name_check(name: &str) -> Result<(), Refusal> {
+    let valid = !name.is_empty()
+        && name.len() <= crate::REF_NAME_BYTES_MAX
+        && name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/'));
+    if !valid {
+        return Err(Refusal::Invalid {
+            what: format!("ref name {name:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn decoded<T>(result: Result<T, DecodeError>, bound: &'static str) -> Result<T, Refusal> {
+    result.map_err(|error| match error {
+        DecodeError::Length { length_max, .. } => Refusal::Full { bound, value: length_max },
+        error => Refusal::Invalid {
+            what: format!("decode: {error:?}"),
+        },
+    })
+}
+
+fn hash_arg(text: &str) -> Result<Hash, Refusal> {
+    Hash::from_hex(text).map_err(|error| Refusal::Invalid {
+        what: format!("hash {text:?}: {error:?}"),
+    })
+}
+
+fn two_hashes(rest: &str) -> Result<(Hash, Hash), Refusal> {
+    let (first, second) = rest.split_once('/').ok_or_else(|| Refusal::Invalid {
+        what: format!("two hashes {rest:?}"),
+    })?;
+    Ok((hash_arg(first)?, hash_arg(second)?))
+}
+
+fn hash_and_path(rest: &str) -> Result<(Hash, Path), Refusal> {
+    let (hash, path) = rest.split_once('/').ok_or_else(|| Refusal::Invalid {
+        what: format!("hash and path {rest:?}"),
+    })?;
+    let text = percent_decode(path).ok_or_else(|| Refusal::Invalid {
+        what: format!("path encoding {path:?}"),
+    })?;
+    let path = Path::new(&text).map_err(|error| Refusal::Invalid {
+        what: format!("path {text:?}: {error:?}"),
+    })?;
+    Ok((hash_arg(hash)?, path))
+}
+
+fn ref_arg(text: &str) -> Result<String, Refusal> {
+    let name = percent_decode(text).ok_or_else(|| Refusal::Invalid {
+        what: format!("ref encoding {text:?}"),
+    })?;
+    ref_name_check(&name)?;
+    Ok(name)
+}
+
+fn split(request: &Request) -> Result<(&str, &str), Refusal> {
+    let path = request.path().strip_prefix("/v1/").ok_or_else(|| Refusal::Invalid {
+        what: format!("path {}", request.path()),
+    })?;
+    Ok(path.split_once('/').unwrap_or((path, "")))
+}
+
+impl<S: ObjectStore + RefStore> RepoService<S> {
+    pub fn new(repo: Repo<S>, limits: Limits) -> Self {
+        Self { repo, limits }
+    }
+
+    fn route_get(&self, request: &Request) -> Result<Vec<u8>, Refusal> {
+        let (endpoint, rest) = split(request)?;
+        let repo = &self.repo;
+        match endpoint {
+            "health" => Ok(b"ok".to_vec()),
+            "changeset" => Ok(repo.changeset(&hash_arg(rest)?)?.encode()),
+            "root-tree" => Ok(encode_hash(&repo.root_tree(&hash_arg(rest)?)?)),
+            "diff" => {
+                let (from, to) = two_hashes(rest)?;
+                Ok(encode_changes(&repo.diff(&from, &to)?))
+            }
+            "merge-base" => {
+                let (a, b) = two_hashes(rest)?;
+                Ok(encode_option_hash(repo.merge_base(&a, &b)?.as_ref()))
+            }
+            "is-ancestor" => {
+                let (a, b) = two_hashes(rest)?;
+                Ok(encode_bool(repo.is_ancestor(&a, &b)?))
+            }
+            "ref" => Ok(encode_option_hash(repo.store.get_ref(&ref_arg(rest)?)?.as_ref())),
+            "refs" => {
+                let prefix = query_param(request.query(), "prefix").unwrap_or_default();
+                let refs = repo.store.list_refs(&prefix)?;
+                if refs.len() as u64 > self.limits.list_entries_max {
+                    return Err(Refusal::Full {
+                        bound: "list_entries_max",
+                        value: self.limits.list_entries_max,
+                    });
+                }
+                Ok(encode_refs(&refs))
+            }
+            "history" => {
+                let (changeset, path) = hash_and_path(rest)?;
+                let limit = match query_param(request.query(), "limit") {
+                    Some(text) => text.parse::<u64>().map_err(|_| Refusal::Invalid {
+                        what: format!("limit {text:?}"),
+                    })?,
+                    None => repo.config.history_entries_max,
+                };
+                Ok(encode_hashes(&repo.history(&changeset, &path, limit)?))
+            }
+            "blame" => {
+                let (changeset, path) = hash_and_path(rest)?;
+                Ok(encode_blame(&repo.blame(&changeset, &path)?))
+            }
+            "file" => {
+                let (changeset, path) = hash_and_path(rest)?;
+                Ok(encode_file(repo.read_file(&changeset, &path)?.as_deref()))
+            }
+            _ => Err(Refusal::Invalid {
+                what: format!("no endpoint GET {}", request.path()),
+            }),
+        }
+    }
+
+    fn route_post(&self, request: &Request) -> Result<Vec<u8>, Refusal> {
+        let (endpoint, rest) = split(request)?;
+        let repo = &self.repo;
+        let body = &request.body;
+        match endpoint {
+            "blob" => Ok(encode_hash(&repo.put_blob(body)?)),
+            "commit" => {
+                let changeset = decoded(Changeset::decode(body, &self.limits.changeset()), "changes_max")?;
+                Ok(encode_hash(&repo.commit(changeset)?))
+            }
+            "rebase" => {
+                let (changeset, onto) = two_hashes(rest)?;
+                Ok(encode_hash(&repo.rebase(&changeset, &onto)?))
+            }
+            "merge" => {
+                let merge = decoded(MergeRequest::decode(body, &self.limits), "text_bytes_max")?;
+                Ok(encode_hash(&repo.merge(
+                    &merge.ours,
+                    &merge.theirs,
+                    &merge.author,
+                    &merge.message,
+                    merge.time_ms,
+                )?))
+            }
+            "land" => {
+                let (name, changeset) = rest.rsplit_once('/').ok_or_else(|| Refusal::Invalid {
+                    what: format!("land {rest:?}"),
+                })?;
+                Ok(encode_land(&repo.land(&ref_arg(name)?, &hash_arg(changeset)?)?))
+            }
+            "ref" => {
+                let name = ref_arg(rest)?;
+                let (expected, new) = decoded(decode_cas(body), "ref")?;
+                Ok(encode_bool(repo.store.compare_and_swap(&name, expected, new)?))
+            }
+            "write" => self.write(body),
+            _ => Err(Refusal::Invalid {
+                what: format!("no endpoint POST {}", request.path()),
+            }),
+        }
+    }
+
+    fn write(&self, body: &[u8]) -> Result<Vec<u8>, Refusal> {
+        let request = decoded(WriteRequest::decode(body, &self.limits), "changes_max")?;
+        if let Some(name) = &request.land {
+            ref_name_check(name)?;
+        }
+        let mut changes: BTreeMap<Path, Change> = BTreeMap::new();
+        for edit in request.edits {
+            let change = match edit.content {
+                Some((kind, bytes)) => Change::Put {
+                    path: edit.path.clone(),
+                    kind,
+                    blob: self.repo.put_blob(&bytes)?,
+                    bytes: bytes.len() as u64,
+                },
+                None => Change::Delete { path: edit.path.clone() },
+            };
+            if changes.insert(edit.path, change).is_some() {
+                return Err(Refusal::Invalid {
+                    what: "write names a path twice".to_string(),
+                });
+            }
+        }
+        let changeset = Changeset {
+            parents: request.parent.into_iter().collect(),
+            author: request.author,
+            message: request.message,
+            time_ms: request.time_ms,
+            changes: changes.into_values().collect(),
+        };
+        let id = self.repo.commit(changeset)?;
+        let landed = match &request.land {
+            Some(name) => Some(self.repo.land(name, &id)?),
+            None => None,
+        };
+        Ok(WriteResponse { changeset: id, landed }.encode())
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "nanoversion-protocol"
+description = "The nanoversion RPC over HTTP: server routing, the remote client and the object source tiers share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nanoversion-core = { path = "../core" }
+nanoversion-http = { path = "../http" }
