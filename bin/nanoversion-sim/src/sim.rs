@@ -211,6 +211,7 @@ pub fn framed_config(prng: &mut Prng, canary: Canary) -> FramedConfig {
         train_sample_bytes,
         dictionary_content_bytes_max: prng.between(256, 8192) as usize,
         compress: !prng.chance(100),
+        compress_bytes_min: [0, 64, 128][prng.index(3)],
         canary: if canary == Canary::LzDistanceOffByOne {
             Canary::None
         } else {

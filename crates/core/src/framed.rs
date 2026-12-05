@@ -22,6 +22,7 @@ pub struct FramedConfig {
     pub train_sample_bytes: u64,
     pub dictionary_content_bytes_max: usize,
     pub compress: bool,
+    pub compress_bytes_min: u64,
     pub canary: Canary,
 }
 
@@ -36,6 +37,7 @@ impl FramedConfig {
             train_sample_bytes: 2 * 1024 * 1024,
             dictionary_content_bytes_max: DICTIONARY_CONTENT_BYTES_MAX,
             compress: true,
+            compress_bytes_min: 128,
             canary: Canary::None,
         }
     }
@@ -282,6 +284,10 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         Ok(Some((Arc::from(bytes), depth)))
     }
 
+    pub fn compressible(&self, namespace: Namespace, bytes: &[u8]) -> bool {
+        self.config.compress && !matches!(namespace, Namespace::Derived(_)) && bytes.len() as u64 >= self.config.compress_bytes_min
+    }
+
     pub fn depth_allowed(&self, depth: u8) -> bool {
         depth < self.config.delta_depth_max || self.config.canary == Canary::DeltaDepthUnbounded
     }
@@ -292,7 +298,7 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
         if namespace != Namespace::Derived(DERIVED_DICTIONARY) {
             self.sample(namespace, bytes)?;
         }
-        let frame = match self.config.compress {
+        let frame = match self.compressible(namespace, bytes) {
             true => encode(bytes, &self.encoding(self.current_dictionary().as_deref(), None)),
             false => raw(bytes),
         };
@@ -302,7 +308,7 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
     }
 
     fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
-        if !self.config.compress {
+        if !self.compressible(namespace, bytes) {
             return self.put(namespace, key, bytes);
         }
         let Some((base_bytes, base_depth)) = self.delta_base(namespace, base)? else {
