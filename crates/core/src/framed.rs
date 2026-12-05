@@ -33,7 +33,7 @@ impl FramedConfig {
             delta_depth_max: 16,
             delta_base_bytes_max: 1024 * 1024,
             decoded_cache_bytes_max: 64 * 1024 * 1024,
-            train_sample_bytes: 4 * 1024 * 1024,
+            train_sample_bytes: 2 * 1024 * 1024,
             dictionary_content_bytes_max: DICTIONARY_CONTENT_BYTES_MAX,
             compress: true,
             canary: Canary::None,
@@ -52,6 +52,7 @@ struct DecodedShard {
 }
 
 pub const SAMPLE_CLASSES_COUNT: usize = 3;
+pub const TRAIN_CLASSES_REQUIRED: usize = 2;
 
 #[derive(Default)]
 struct Samples {
@@ -161,7 +162,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             samples.objects.push((class.min(1), bytes.to_vec()));
             samples.bytes[class] += bytes.len() as u64;
         }
-        if samples.bytes.iter().any(|bytes| *bytes < class_bytes_max) {
+        if samples.bytes[..TRAIN_CLASSES_REQUIRED].iter().any(|bytes| *bytes < class_bytes_max) {
             return Ok(());
         }
         samples.done = true;
@@ -296,9 +297,7 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
             false => raw(bytes),
         };
         self.put_frame(namespace, key, bytes, &frame)?;
-        if namespace == Namespace::Tree {
-            self.remember(namespace, key, Arc::from(bytes), 0);
-        }
+        self.remember(namespace, key, Arc::from(bytes), 0);
         Ok(())
     }
 

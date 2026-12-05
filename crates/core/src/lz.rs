@@ -5,7 +5,7 @@ const HASH_BITS_MIN: u32 = 8;
 const HASH_BITS_MAX: u32 = 16;
 const NONE: u32 = u32::MAX;
 const HASH_MULTIPLIER: u32 = 2_654_435_761;
-pub const MISS_STEP_SHIFT: u32 = 5;
+pub const MISS_STEP_SHIFT: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sequence {
@@ -139,11 +139,13 @@ impl Matcher<'_> {
             if distance > WINDOW_BYTES {
                 return;
             }
-            let length = common_length(prefix.bytes, start, self.local, position, limit);
-            if length > best.0 {
-                *best = (length, distance);
-                if length == limit {
-                    return;
+            if prefix.bytes.get(start + best.0) == self.local.get(position + best.0) {
+                let length = common_length(prefix.bytes, start, self.local, position, limit);
+                if length > best.0 {
+                    *best = (length, distance);
+                    if length == limit {
+                        return;
+                    }
                 }
             }
             let next = prefix.chains.next(candidate);
