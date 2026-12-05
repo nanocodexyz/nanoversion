@@ -183,34 +183,38 @@ impl<S: ObjectStore + RefStore> Api for Repo<S> {
     }
 }
 
+pub fn remote_write(remote: &RemoteRepo, parent: Option<Hash>, step: &Step, land: Option<&str>) -> Fallible<Written> {
+    let mut edits = Vec::with_capacity(step.files.len());
+    for (path, bytes) in &step.files {
+        edits.push(Edit {
+            path: path_of(path)?,
+            content: Some((Kind::File, bytes.clone())),
+        });
+    }
+    let request = WriteRequest {
+        parent,
+        author: AUTHOR.to_string(),
+        message: step.message.clone(),
+        time_ms: step.time_ms,
+        edits,
+        land: land.map(str::to_string),
+    };
+    match RemoteRepo::write(remote, &request) {
+        Ok(response) => match response.landed {
+            None => Ok(Written::Committed(response.changeset)),
+            Some(outcome) => written(Ok(outcome)),
+        },
+        Err(refusal) => written(Err(refusal)),
+    }
+}
+
 impl Api for RemoteRepo {
     fn head(&self) -> Fallible<Option<Hash>> {
         self.get_ref(REF_MAIN).map_err(refused)
     }
 
     fn write(&self, parent: Option<Hash>, step: &Step, land: bool) -> Fallible<Written> {
-        let mut edits = Vec::with_capacity(step.files.len());
-        for (path, bytes) in &step.files {
-            edits.push(Edit {
-                path: path_of(path)?,
-                content: Some((Kind::File, bytes.clone())),
-            });
-        }
-        let request = WriteRequest {
-            parent,
-            author: AUTHOR.to_string(),
-            message: step.message.clone(),
-            time_ms: step.time_ms,
-            edits,
-            land: land.then(|| REF_MAIN.to_string()),
-        };
-        match RemoteRepo::write(self, &request) {
-            Ok(response) => match response.landed {
-                None => Ok(Written::Committed(response.changeset)),
-                Some(outcome) => written(Ok(outcome)),
-            },
-            Err(refusal) => written(Err(refusal)),
-        }
+        remote_write(self, parent, step, land.then_some(REF_MAIN))
     }
 
     fn read(&self, at: &Hash, path: &str) -> Fallible<Vec<u8>> {

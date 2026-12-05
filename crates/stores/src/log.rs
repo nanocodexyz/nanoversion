@@ -31,6 +31,8 @@ pub struct LogStore {
     segments: RwLock<Vec<Arc<File>>>,
     peers: Mutex<Peers>,
     writer: Mutex<Option<Writer>>,
+    appended_bytes: AtomicU64,
+    synced: Mutex<u64>,
     refs: Mutex<()>,
     sequence: AtomicU64,
     refreshes: AtomicU64,
@@ -53,7 +55,6 @@ struct Writer {
     name: String,
     file: Arc<File>,
     bytes: u64,
-    dirty: bool,
     entries: Vec<[u64; 2]>,
 }
 
@@ -130,6 +131,8 @@ impl LogStore {
             segments: RwLock::new(Vec::new()),
             peers: Mutex::new(Peers::default()),
             writer: Mutex::new(None),
+            appended_bytes: AtomicU64::new(0),
+            synced: Mutex::new(0),
             refs: Mutex::new(()),
             sequence: AtomicU64::new(0),
             refreshes: AtomicU64::new(0),

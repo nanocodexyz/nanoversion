@@ -1,4 +1,6 @@
 use super::{FILE_NAME_BYTES_MAX, LogStore, REF_FILE_BYTES, checksum, escape, unavailable, unescape};
+
+pub const REF_READ_ATTEMPTS: u64 = 8;
 use crate::{StoreCanary, check_ref_name};
 use nanoversion_core::{Hash, RefStore, StoreError};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -64,7 +66,12 @@ impl LogStore {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(unavailable("open", path, &error)),
         };
-        self.lock_ref(&file, path, false)?;
+        for _ in 1..REF_READ_ATTEMPTS {
+            if let Ok(found) = self.read_ref(&file, path) {
+                return Ok(found);
+            }
+            std::thread::yield_now();
+        }
         self.read_ref(&file, path)
     }
 }
@@ -76,22 +83,26 @@ impl RefStore for LogStore {
 
     fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
         let path = self.ref_path(name)?;
-        let _local = self.refs.lock().expect("log refs lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|error| unavailable("open", &path, &error))?;
-        self.lock_ref(&file, &path, true)?;
-        if self.read_ref(&file, &path)? != expected && self.config.canary != StoreCanary::LogCasIgnoresExpected {
-            return Ok(false);
-        }
         self.sync_objects()?;
-        let mut record = new.0.to_vec();
-        record.extend_from_slice(&checksum(&[&new.0]).to_le_bytes());
-        file.write_all_at(&record, 0).map_err(|error| unavailable("write", &path, &error))?;
+        let file = {
+            let _local = self.refs.lock().expect("log refs lock");
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|error| unavailable("open", &path, &error))?;
+            self.lock_ref(&file, &path, true)?;
+            if self.read_ref(&file, &path)? != expected && self.config.canary != StoreCanary::LogCasIgnoresExpected {
+                return Ok(false);
+            }
+            let mut record = new.0.to_vec();
+            record.extend_from_slice(&checksum(&[&new.0]).to_le_bytes());
+            file.write_all_at(&record, 0).map_err(|error| unavailable("write", &path, &error))?;
+            file.unlock().map_err(|error| unavailable("unlock", &path, &error))?;
+            file
+        };
         if self.config.sync_writes {
             file.sync_data().map_err(|error| unavailable("sync", &path, &error))?;
         }

@@ -3,13 +3,15 @@ mod tier;
 use nanoversion_core::{Config, Hash, Namespace, Refusal, Repo, StoreError};
 use nanoversion_http::{Handler, Request, Response, Server, ServerConfig};
 use nanoversion_protocol::{Limits, ObjectSource, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects};
+use nanoversion_stores::AnyStore;
 use nanoversion_stores::address::Credentials;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tier::{Cache, Counters, DiskCache, MemoryCache, Tier};
 
 const USAGE: &str = "usage:
-  nv-server serve --listen ADDR --store memory|dir:PATH|s3://HOST/BUCKET|postgres://HOST/DB [--workers N]
+  nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
+    [--workers N] [--sync-writes 1|0] [--log-index-entries-max N]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
   nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--workers N]";
 
@@ -82,8 +84,22 @@ fn serve(args: &[String]) -> Result<(), String> {
         user: environment("PGUSER"),
         password: environment("PGPASSWORD"),
     };
-    let store = nanoversion_stores::open(required(&flags, "store")?, &credentials, nanoversion_stores::Config::default())
-        .map_err(|error| format!("open store: {error:?}"))?;
+    let defaults = nanoversion_stores::Config::default();
+    let config = nanoversion_stores::Config {
+        sync_writes: number(&flags, "sync-writes", u64::from(defaults.sync_writes))? != 0,
+        log_index_entries_max: number(&flags, "log-index-entries-max", defaults.log_index_entries_max)?,
+        ..defaults
+    };
+    if config.log_index_entries_max == 0 {
+        return Err("--log-index-entries-max must be at least 1".to_string());
+    }
+    let store =
+        nanoversion_stores::open(required(&flags, "store")?, &credentials, config).map_err(|error| format!("open store: {error:?}"))?;
+    let usage = store.log_usage();
+    eprintln!(
+        "nv-server serve: store holds {} indexed objects in {} segments, index {} bytes",
+        usage.objects, usage.segments, usage.index_bytes
+    );
     let limits = Limits::standard();
     let handler = ServeHandler {
         service: RepoService::new(Repo::new(store, Config::standard()), limits),
@@ -137,16 +153,28 @@ impl<O: ObjectSource> ObjectSource for Counted<'_, O> {
     }
 }
 
-struct ServeHandler<S> {
-    service: RepoService<S>,
+struct ServeHandler {
+    service: RepoService<AnyStore>,
     counters: Counters,
     limits: Limits,
 }
 
-impl<S: nanoversion_core::ObjectStore + nanoversion_core::RefStore + 'static> Handler for ServeHandler<S> {
+impl Handler for ServeHandler {
     fn handle(&self, request: Request) -> Response {
         if request.method == "GET" && request.path() == "/v1/stats" {
-            return stats_response(self.counters.lines());
+            let usage = self.service.repo.store.log_usage();
+            return stats_response(format!(
+                "{}store_objects {}
+store_index_bytes {}
+store_segments {}
+store_refreshes {}
+",
+                self.counters.lines(),
+                usage.objects,
+                usage.index_bytes,
+                usage.segments,
+                usage.refreshes
+            ));
         }
         let counted = Counted {
             inner: &self.service.repo,

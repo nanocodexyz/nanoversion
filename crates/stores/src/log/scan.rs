@@ -25,11 +25,14 @@ impl LogStore {
         };
         let path = self.segment_path(&writer.name, SEGMENT_SUFFIX);
         if let Err(error) = (&*writer.file).write_all(&record) {
+            if self.config.sync_writes {
+                let _ = writer.file.sync_data();
+            }
             *slot = None;
             return Err(unavailable("append", &path, &error));
         }
         writer.bytes += record.len() as u64;
-        writer.dirty = true;
+        self.appended_bytes.fetch_add(record.len() as u64, Ordering::Relaxed);
         let tag = tag(namespace, key);
         writer.entries.push([tag, location.pack()]);
         self.index.write().expect("log index lock").insert(tag, location)
@@ -66,7 +69,6 @@ impl LogStore {
             name,
             file: Arc::new(file),
             bytes: 0,
-            dirty: false,
             entries: Vec::new(),
         })
     }
@@ -97,18 +99,27 @@ impl LogStore {
         if !self.config.sync_writes {
             return Ok(());
         }
-        let (file, name) = {
-            let mut slot = self.writer.lock().expect("log writer lock");
-            match slot.as_mut() {
-                Some(writer) if writer.dirty => {
-                    writer.dirty = false;
-                    (Arc::clone(&writer.file), writer.name.clone())
+        let target = self.appended_bytes.load(Ordering::Acquire);
+        let mut synced = self.synced.lock().expect("log sync lock");
+        if *synced >= target {
+            return Ok(());
+        }
+        let (file, name, appended) = {
+            let slot = self.writer.lock().expect("log writer lock");
+            let appended = self.appended_bytes.load(Ordering::Acquire);
+            match slot.as_ref() {
+                Some(writer) => (Arc::clone(&writer.file), writer.name.clone(), appended),
+                None => {
+                    *synced = appended;
+                    return Ok(());
                 }
-                _ => return Ok(()),
             }
         };
         file.sync_data()
-            .map_err(|error| unavailable("sync", &self.segment_path(&name, SEGMENT_SUFFIX), &error))
+            .map_err(|error| unavailable("sync", &self.segment_path(&name, SEGMENT_SUFFIX), &error))?;
+        assert!(appended >= target);
+        *synced = appended;
+        Ok(())
     }
 
     pub(super) fn refresh(&self) -> Result<bool, StoreError> {
