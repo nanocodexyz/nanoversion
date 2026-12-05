@@ -44,7 +44,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 what: format!("history of a directory: {}", path.as_str()),
             }),
             Slot::Present(entry) => Ok(Some(entry.hash)),
-            Slot::Absent | Slot::UnderFile => Ok(None),
+            Slot::Absent | Slot::UnderFile { .. } => Ok(None),
         }
     }
 

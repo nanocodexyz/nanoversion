@@ -153,7 +153,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         let root = self.root_tree(changeset)?;
         match self.slot(&root, path, &mut Trees::default())? {
             Slot::Present(entry) => Ok(Some(entry)),
-            Slot::Absent | Slot::UnderFile => Ok(None),
+            Slot::Absent | Slot::UnderFile { .. } => Ok(None),
         }
     }
 

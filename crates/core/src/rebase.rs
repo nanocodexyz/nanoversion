@@ -154,7 +154,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
 
 fn holds_no_file(slot: &Slot) -> bool {
     match slot {
-        Slot::UnderFile => true,
+        Slot::UnderFile { .. } => true,
         Slot::Present(entry) => entry.kind == EntryKind::Directory,
         Slot::Absent => false,
     }

@@ -90,7 +90,7 @@ impl Tree {
 pub enum Slot {
     Absent,
     Present(Entry),
-    UnderFile,
+    UnderFile { depth: usize, entry: Entry },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +182,12 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             }
             match entry.kind {
                 EntryKind::Directory => current = entry.hash,
-                EntryKind::File(_) => return Ok(Slot::UnderFile),
+                EntryKind::File(_) => {
+                    return Ok(Slot::UnderFile {
+                        depth: index,
+                        entry: entry.clone(),
+                    });
+                }
             }
         }
         unreachable!("paths have at least one component")
