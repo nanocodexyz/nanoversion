@@ -1,6 +1,7 @@
 use crate::Fallible;
 use crate::api::{self, Api, Written};
 use crate::lands::{self, LandPlan, LandRun};
+use crate::layer::Layer;
 use crate::measure;
 use crate::plan::{Plan, RESERVED_FILES, Rng, Step, content, mix};
 use crate::procs::{self, Process};
@@ -81,7 +82,7 @@ pub fn build_repository(seed: u64, files: u64, history: u64, url: &str) -> Falli
         ..nanoversion_stores::Config::default()
     };
     let store = nanoversion_stores::open(url, &Default::default(), config).map_err(refused)?;
-    let repo = Repo::new(store, Config::standard());
+    let repo = Repo::new(Layer::new(store, true).map_err(refused)?, Config::standard());
     let synthetic = Plan {
         seed,
         files,
