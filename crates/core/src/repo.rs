@@ -50,10 +50,14 @@ pub enum Canary {
     BlameOffByOne,
     SkipListWrongJump,
     GenerationIgnoresSecondParent,
+    LandReplaysHistory,
+    DiffIgnoresKind,
+    TreeKeepsEmptyDirectory,
+    LazyTreeSkipsChange,
 }
 
 impl Canary {
-    pub const PLANTED: [Canary; 7] = [
+    pub const PLANTED: [Canary; 11] = [
         Canary::TreeSkipsDelete,
         Canary::CommitSkipsBlobCheck,
         Canary::RebaseDropsTheirs,
@@ -61,6 +65,10 @@ impl Canary {
         Canary::BlameOffByOne,
         Canary::SkipListWrongJump,
         Canary::GenerationIgnoresSecondParent,
+        Canary::LandReplaysHistory,
+        Canary::DiffIgnoresKind,
+        Canary::TreeKeepsEmptyDirectory,
+        Canary::LazyTreeSkipsChange,
     ];
 
     pub fn name(self) -> &'static str {
@@ -73,6 +81,10 @@ impl Canary {
             Canary::BlameOffByOne => "blame-off-by-one",
             Canary::SkipListWrongJump => "skip-list-wrong-jump",
             Canary::GenerationIgnoresSecondParent => "generation-ignores-second-parent",
+            Canary::LandReplaysHistory => "land-replays-history",
+            Canary::DiffIgnoresKind => "diff-ignores-kind",
+            Canary::TreeKeepsEmptyDirectory => "tree-keeps-empty-directory",
+            Canary::LazyTreeSkipsChange => "lazy-tree-skips-change",
         }
     }
 

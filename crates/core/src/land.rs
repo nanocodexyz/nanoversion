@@ -28,6 +28,9 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                     Err(refusal) => return Err(refusal),
                 },
             };
+            if self.config.canary == Canary::LandReplaysHistory {
+                self.files_from_scratch(&candidate)?;
+            }
             match self.store.compare_and_swap(ref_name, head, candidate) {
                 Ok(true) => return Ok(landed(candidate, head, rebased)),
                 Ok(false) => store_error = None,

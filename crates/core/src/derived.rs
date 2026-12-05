@@ -137,13 +137,16 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 },
             }
         };
+        let skipped = (self.config.canary == Canary::LazyTreeSkipsChange && pending.len() > 1).then_some(*changeset);
         for (id, loaded) in pending.iter().rev() {
             let flavor = if kind == DERIVED_ROOT_TREE {
                 Flavor::Content
             } else {
                 Flavor::History { changeset: *id }
             };
-            base = self.rewrite_root(&base, &loaded.changes, flavor)?;
+            if skipped != Some(*id) {
+                base = self.rewrite_root(&base, &loaded.changes, flavor)?;
+            }
             self.put_derived_hash(kind, id, &base)?;
         }
         Ok(base)

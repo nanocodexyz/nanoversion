@@ -1,6 +1,6 @@
 use crate::hash::Hash;
 use crate::model::{Change, Path};
-use crate::repo::{Entry, EntryKind, Refusal, Repo, Tree};
+use crate::repo::{Canary, Entry, EntryKind, Refusal, Repo, Tree};
 use crate::store::{ObjectStore, RefStore};
 use std::cmp::Ordering;
 
@@ -51,6 +51,9 @@ impl<S: ObjectStore + RefStore> Repo<S> {
 
     fn diff_entry(&self, prefix: &str, old: Option<&Entry>, new: Option<&Entry>, out: &mut Vec<Change>) -> Result<(), Refusal> {
         if old == new {
+            return Ok(());
+        }
+        if self.config.canary == Canary::DiffIgnoresKind && old.zip(new).is_some_and(|(old, new)| old.hash == new.hash) {
             return Ok(());
         }
         let name = old.or(new).map(|entry| entry.name.as_str()).expect("an entry on one side");

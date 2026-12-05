@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 pub const STEPS_DEFAULT: u64 = 1000;
 pub const CANARY_SEEDS_MAX: u64 = 64;
-pub const CANARY_STEPS: u64 = 400;
+pub const CANARY_STEPS: u64 = 1000;
 
 static REPLAY: Mutex<String> = Mutex::new(String::new());
 
@@ -30,10 +30,12 @@ fn caught_by(canary: Canary) -> Invariant {
     match canary {
         Canary::None => unreachable!("no planted bug"),
         Canary::TreeSkipsDelete | Canary::RebaseDropsTheirs => Invariant::Model,
-        Canary::CommitSkipsBlobCheck => Invariant::Addressing,
+        Canary::CommitSkipsBlobCheck | Canary::TreeKeepsEmptyDirectory => Invariant::Addressing,
         Canary::LandSkipsCas => Invariant::Forward,
         Canary::BlameOffByOne => Invariant::BlameHistory,
-        Canary::SkipListWrongJump | Canary::GenerationIgnoresSecondParent => Invariant::Derived,
+        Canary::SkipListWrongJump | Canary::GenerationIgnoresSecondParent | Canary::LazyTreeSkipsChange => Invariant::Derived,
+        Canary::LandReplaysHistory => Invariant::Cost,
+        Canary::DiffIgnoresKind => Invariant::Diff,
     }
 }
 

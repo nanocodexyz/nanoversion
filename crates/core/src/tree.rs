@@ -304,7 +304,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     ) -> Result<Option<Entry>, Refusal> {
         assert!(!edits.is_empty());
         let tree = self.rewrite_directory(base, edits, depth + 1, flavor)?;
-        if tree.entries.is_empty() {
+        if tree.entries.is_empty() && self.config.canary != Canary::TreeKeepsEmptyDirectory {
             return Ok(None);
         }
         let hash = self.put_tree_unless(&tree, base)?;
