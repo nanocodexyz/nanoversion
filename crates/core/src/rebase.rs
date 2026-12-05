@@ -95,7 +95,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             };
             if parent == base {
                 changes.push(change.clone());
-            } else if proposal == parent || proposal == base {
+            } else if proposal == parent || proposal == base || (proposal == Slot::Absent && parent == Slot::UnderFile) {
                 continue;
             } else {
                 match self.merge_file(sides.proposer, &base, &parent, &proposal)? {
