@@ -18,6 +18,10 @@ export { RepoObject } from "./repo";
 export { HubObject } from "./ui/hub";
 
 const IMMUTABLE = "public, max-age=31536000, immutable";
+const SEED_LANE_CACHE_CONTROL = "public, max-age=60";
+const LOOKASIDE_RETRY_MAX = 3;
+const LOOKASIDE_RETRY_BASE_MS = 15;
+const LOOKASIDE_CONCURRENCY = 16;
 const DICTIONARY_RECHECK_MS = 5_000;
 const OBJECTS_WANTS_MAX = 4096;
 const OBJECTS_RESPONSE_BYTES_MAX = 32 * 1024 * 1024;
@@ -95,22 +99,60 @@ async function lanesOf(env: Env, repo: string, spent: Cost): Promise<number> {
   }
 }
 
+function seedLaneKey(repo: string, origin: string): Request {
+  return new Request(new URL("/" + repo + "/_nv_seed_lane", origin).toString());
+}
+
+function recordSeedLane(repo: string, lane: number, spent: Cost): void {
+  seedLanes.set(repo, lane);
+  spent.background(
+    caches.default
+      .put(seedLaneKey(repo, spent.origin), new Response(String(lane), { headers: { "cache-control": SEED_LANE_CACHE_CONTROL } }))
+      .catch(() => {}),
+  );
+}
+
+async function seedLaneOf(repo: string, lanes: number, spent: Cost): Promise<number | undefined> {
+  const known = seedLanes.get(repo);
+  if (known !== undefined && known < lanes) return known;
+  try {
+    const hit = await caches.default.match(seedLaneKey(repo, spent.origin));
+    if (hit !== undefined) {
+      const cached = Number(await hit.text());
+      if (Number.isInteger(cached) && cached >= 0 && cached < lanes) {
+        seedLanes.set(repo, cached);
+        return cached;
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
 function lookaside(env: Env, repo: string, spent: Cost, lanes: number, preferred: number | null): Lookaside {
   const ask = async (lane: number, ids: string[]): Promise<[string, Uint8Array][]> => {
-    spent.durable++;
-    totals.durableCalls++;
-    totals.lookasides++;
-    return (await laneStub(env, repo, lane).objects(scopeOf(repo, lanes, lane), ids, true)) as [string, Uint8Array][];
+    for (let attempt = 0; attempt < LOOKASIDE_RETRY_MAX; attempt++) {
+      try {
+        spent.durable++;
+        totals.durableCalls++;
+        totals.lookasides++;
+        return (await laneStub(env, repo, lane).objects(scopeOf(repo, lanes, lane), ids, true)) as [string, Uint8Array][];
+      } catch (error) {
+        if (attempt + 1 < LOOKASIDE_RETRY_MAX) {
+          const delayMs = LOOKASIDE_RETRY_BASE_MS * (1 << attempt) + Math.floor(Math.random() * LOOKASIDE_RETRY_BASE_MS);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        } else {
+          console.error("lookaside read from lane " + lane + " failed: " + String(error));
+        }
+      }
+    }
+    return [];
   };
   return async (ids) => {
     const found: [string, Uint8Array][] = [];
     const have = new Set<string>();
     let rest = ids;
     const tried = new Set<number>();
-    const tryLane = async (lane: number): Promise<void> => {
-      if (tried.has(lane) || rest.length === 0) return;
-      tried.add(lane);
-      const answer = await ask(lane, rest);
+    const accept = (lane: number, answer: [string, Uint8Array][]): void => {
       if (answer.length === 0) return;
       lastHitLanes.set(repo, lane);
       for (const [id, bytes] of answer) {
@@ -120,22 +162,52 @@ function lookaside(env: Env, repo: string, spent: Cost, lanes: number, preferred
       }
       rest = rest.filter((id) => !have.has(id));
     };
+    const tryLane = async (lane: number): Promise<void> => {
+      if (tried.has(lane) || rest.length === 0) return;
+      tried.add(lane);
+      accept(lane, await ask(lane, rest));
+    };
     if (preferred !== null) await tryLane(preferred);
     const hinted = lastHitLanes.get(repo);
     if (hinted !== undefined && rest.length > 0) await tryLane(hinted);
+    const seeded = await seedLaneOf(repo, lanes, spent);
+    if (seeded !== undefined && rest.length > 0) await tryLane(seeded);
     if (rest.length > 0) await tryLane(laneOf("main", lanes));
     if (lanes === 1 || rest.length === 0) return found;
     const others = Array.from({ length: lanes }, (_, lane) => lane).filter((lane) => !tried.has(lane));
     if (others.length === 0) return found;
-    const answers = await Promise.all(others.map(async (lane) => [lane, await ask(lane, rest)] as const));
-    for (const [lane, answer] of answers) {
-      if (answer.length > 0) lastHitLanes.set(repo, lane);
-      for (const [id, bytes] of answer) {
-        if (have.has(id)) continue;
-        have.add(id);
-        found.push([id, bytes]);
-      }
-    }
+    await new Promise<void>((resolve) => {
+      let nextIndex = 0;
+      let active = 0;
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const pump = (): void => {
+        while (!settled && active < LOOKASIDE_CONCURRENCY && nextIndex < others.length) {
+          const lane = others[nextIndex++];
+          const wanted = rest;
+          active++;
+          void ask(lane, wanted)
+            .then((answer) => {
+              if (!settled && answer.length > 0) {
+                accept(lane, answer);
+                if (rest.length === 0) finish();
+              }
+            })
+            .finally(() => {
+              active--;
+              if (settled) return;
+              if (nextIndex < others.length) pump();
+              else if (active === 0) finish();
+            });
+        }
+        if (!settled && active === 0) finish();
+      };
+      pump();
+    });
     return found;
   };
 }
@@ -282,11 +354,17 @@ async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<R
   const lanes = await lanesOf(env, repo, spent);
   const prepared = performance.now();
   const lane = laneOf(landsOn, lanes);
-  if (call.body[0] === 0 || !seedLanes.has(repo)) seedLanes.set(repo, lane);
+  let hint: number | undefined;
+  if (call.body[0] === 0) {
+    recordSeedLane(repo, lane, spent);
+    hint = lane;
+  } else {
+    hint = await seedLaneOf(repo, lanes, spent);
+  }
   spent.durable++;
   totals.durableCalls++;
   const handed = performance.now();
-  const written = await laneStub(env, repo, lane).write(scopeOf(repo, lanes, lane, seedLanes.get(repo)), call.body);
+  const written = await laneStub(env, repo, lane).write(scopeOf(repo, lanes, lane, hint), call.body);
   const answered = performance.now();
   const timing = written.timing;
   const phases: Record<string, number> = {
@@ -323,7 +401,13 @@ async function wsUpgrade(request: Request, url: URL, env: Env, repo: string, spe
     lane = Number(laneParam);
     if (!Number.isInteger(lane) || lane < 0 || lane >= lanes) return new Response("invalid lane", { status: 400 });
   }
-  const hint = seedLanes.get(repo);
+  const hintParam = url.searchParams.get("hint");
+  let hint: number | undefined;
+  if (hintParam !== null) {
+    const parsed = Number(hintParam);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed < lanes) hint = parsed;
+  }
+  if (hint === undefined) hint = await seedLaneOf(repo, lanes, spent);
   const headers = new Headers(request.headers);
   headers.set(WS_LANES_HEADER, String(lanes));
   headers.set(WS_LANE_HEADER, String(lane));
@@ -389,11 +473,14 @@ async function writesPost(request: Request, env: Env, repo: string, spent: Cost)
   let maxDurable = 0;
   let maxBatch = 0;
   let hasTiming = false;
+  for (const [lane, items] of byLane) {
+    if (items.some((item) => item.body[0] === 0)) recordSeedLane(repo, lane, spent);
+  }
+  const batchHint = await seedLaneOf(repo, lanes, spent);
   await Promise.all([
     ...[...byLane].map(async ([lane, items]) => {
-      if (!seedLanes.has(repo)) seedLanes.set(repo, lane);
       const written = await laneStub(env, repo, lane).writeBatchRpc(
-        scopeOf(repo, lanes, lane, seedLanes.get(repo)),
+        scopeOf(repo, lanes, lane, batchHint),
         items.map((item) => item.body),
       );
       for (let i = 0; i < items.length; i++) answers[items[i].index] = { status: written.answers[i].status, body: written.answers[i].body };

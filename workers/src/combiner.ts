@@ -5,7 +5,7 @@ import { DICTIONARY_REF, RefOverlay } from "./refs";
 import { type Bucket, type Call, type Engines, type Held, type Lookaside, newContext, run, unavailable } from "./steps";
 import { Histogram, type LandTiming } from "./timing";
 
-export const BATCH_CALLS_MAX = 256;
+export const BATCH_CALLS_MAX = 512;
 export const BATCH_WAIT_MS = 2;
 export const PIPELINE_BATCHES_MAX = 8;
 export const ROUND_PATH = "/v1/edge/round";
@@ -67,7 +67,7 @@ export class Combiner {
     get: (id) => this.inflight.get(id),
     has: (id) => this.inflight.has(id),
   };
-  onPublish: ((changes: Map<string, Uint8Array>, batch: Call[], answers: Answer[]) => void) | null = null;
+  onPublish: ((changes: Map<string, Uint8Array>, batch: Call[], answers: Answer[], objects: Pending[]) => void) | null = null;
   onSamples: ((samples: [string, number][]) => void) | null = null;
   trainer: ((ids: string[]) => void) | null = null;
   private trained: Uint8Array | null = null;
@@ -93,6 +93,10 @@ export class Combiner {
 
   dictionary(): Uint8Array | null {
     return this.published.get(DICTIONARY_REF) ?? null;
+  }
+
+  isIdle(): boolean {
+    return this.queue.length === 0 && !this.draining && this.commits.size === 0;
   }
 
   read(call: Call): Promise<Answer> {
@@ -127,7 +131,8 @@ export class Combiner {
     return Promise.all(promises);
   }
 
-  adopt(dictionary: Uint8Array): void {
+  adopt(dictionary: Uint8Array, objects: Seed[] = []): void {
+    for (const object of objects) this.cache.set(object.id, object.bytes);
     if (this.dictionary() !== null) return;
     this.published.set(DICTIONARY_REF, dictionary);
     this.speculative.set(DICTIONARY_REF, dictionary);
@@ -166,6 +171,14 @@ export class Combiner {
     if (!this.draining) void this.drain();
   }
 
+  async trainOffline(ids: string[]): Promise<void> {
+    if (this.dictionary() !== null || ids.length === 0 || !this.isIdle()) return;
+    const context = newContext(this.repo, this.cache, new RefOverlay(this.published));
+    context.index = this.storage.readIndexed;
+    const answer = await run(this.engines, this.bucket, context, { method: "POST", target: TRAIN_BYTES_PATH, body: encodeWants(ids) });
+    if (answer.status === 200 && answer.body.length > 0) this.offerTrained(answer.body);
+  }
+
   async settled(): Promise<void> {
     while (this.draining || this.commits.size > 0) {
       await Promise.all([...this.commits]);
@@ -178,6 +191,12 @@ export class Combiner {
     try {
       while (this.queue.length > 0 || this.trainReady() || this.trained !== null) {
         while (this.commits.size >= PIPELINE_BATCHES_MAX) await Promise.race(this.commits);
+        if (this.queue.length > 0) {
+          if (this.queue.length < BATCH_CALLS_MAX) await this.waitForBatch();
+          const batch = this.queue.splice(0, BATCH_CALLS_MAX);
+          await this.combine(batch, ROUND_PATH, encodeCalls(batch));
+          continue;
+        }
         if (this.trained !== null) {
           const trained = this.trained;
           this.trained = null;
@@ -187,16 +206,9 @@ export class Combiner {
         if (this.trainReady()) {
           this.samples.requested = true;
           this.samples.requestedMs = Date.now();
-          if (this.trainer !== null) {
-            this.trainer([...this.samples.ids]);
-            continue;
-          }
-          await this.combine([], TRAIN_PATH, encodeWants(this.samples.ids));
+          this.trainer?.([...this.samples.ids]);
           continue;
         }
-        if (this.queue.length < BATCH_CALLS_MAX) await this.waitForBatch();
-        const batch = this.queue.splice(0, BATCH_CALLS_MAX);
-        await this.combine(batch, ROUND_PATH, encodeCalls(batch));
       }
     } finally {
       this.draining = false;
@@ -278,7 +290,7 @@ export class Combiner {
         this.inflight.delete(object.id);
       }
       if (overlay.changes.size > 0) this.storage.mirror(overlay.changes);
-      if (overlay.changes.size > 0) this.onPublish?.(overlay.changes, batch, answers);
+      if (overlay.changes.size > 0) this.onPublish?.(overlay.changes, batch, answers, objects);
       if (this.dictionary() === null && !this.samples.requested) this.sample(objects.filter((object) => object.id.startsWith("blob/") || object.id.startsWith("tree/")).map((object) => [object.id, object.bytes.length]));
     })();
     this.chain = commit.catch(() => {});
