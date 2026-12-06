@@ -4,13 +4,20 @@ const REPO_KEY_PREFIX = "repo/";
 const FEED_KEY = "feed";
 const HUB_FEED_MAX = FEED_LANDS_MAX * 2;
 
-interface RepoRecord {
+export interface RepoRecord {
   name: string;
   heads: Record<string, string>;
   lands: number;
   updated: number;
   last: LandEvent | null;
   rates?: number[];
+}
+
+export interface HubSnapshot {
+  type: "hello";
+  repos: RepoRecord[];
+  feed: LandEvent[];
+  now: number;
 }
 
 export class HubObject implements DurableObject {
@@ -20,6 +27,7 @@ export class HubObject implements DurableObject {
   private pending = new Map<string, LiveItem>();
   private dirty = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private lastFlush = 0;
   private lastPersist = 0;
 
@@ -35,7 +43,13 @@ export class HubObject implements DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path === "/hub/live") return upgrade(this.state, request, () => ({ type: "hello", repos: this.list(), feed: this.feed }));
+    if (path === "/hub/live") {
+      const hello: HubSnapshot = { type: "hello", repos: this.list(), feed: this.feed, now: Date.now() };
+      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+        return Response.json(hello, { headers: { "cache-control": "no-store" } });
+      }
+      return upgrade(this.state, request, () => hello);
+    }
     if (path === "/hub/list") return Response.json(this.list());
     if (path === "/hub/publish" && request.method === "POST") {
       this.publish((await request.json()) as LiveItem);
@@ -92,14 +106,20 @@ export class HubObject implements DurableObject {
     }
     if (this.feed.length > HUB_FEED_MAX) this.feed.splice(0, this.feed.length - HUB_FEED_MAX);
     if (items.length > 0) broadcast(this.state, { type: "lands", items, repos: items.map((item) => this.withRates(this.repos.get(item.repo)!)) });
-    if (Date.now() - this.lastPersist >= PERSIST_INTERVAL_MS) {
-      this.lastPersist = Date.now();
-      const entries: Record<string, unknown> = { [FEED_KEY]: this.feed };
-      for (const name of this.dirty) entries[REPO_KEY_PREFIX + name] = this.repos.get(name);
-      this.dirty.clear();
-      void this.state.storage.put(entries, { allowUnconfirmed: true });
-    } else if (this.dirty.size > 0 && this.timer === null) {
-      this.timer = setTimeout(() => this.flush(), PERSIST_INTERVAL_MS);
+    if (this.dirty.size > 0) {
+      const due = this.lastPersist + PERSIST_INTERVAL_MS - Date.now();
+      if (due <= 0) this.persist();
+      else if (this.persistTimer === null) this.persistTimer = setTimeout(() => this.persist(), due);
     }
+  }
+
+  private persist(): void {
+    this.persistTimer = null;
+    if (this.dirty.size === 0) return;
+    this.lastPersist = Date.now();
+    const entries: Record<string, unknown> = { [FEED_KEY]: this.feed };
+    for (const name of this.dirty) entries[REPO_KEY_PREFIX + name] = this.repos.get(name);
+    this.dirty.clear();
+    void this.state.storage.put(entries, { allowUnconfirmed: true });
   }
 }

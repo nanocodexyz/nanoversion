@@ -4,7 +4,7 @@ import { HUB_NAME, type Summary, summarize } from "./api";
 import { Reader, decodeChangeset, decodeLand, decodeWriteResponse, writeLandRef } from "./wire";
 
 export const LIVE_PATH = "/v1/ui/live";
-export const FLUSH_INTERVAL_MS = 250;
+export const FLUSH_INTERVAL_MS = 100;
 export const DETAIL_LANDS_MAX = 12;
 export const RELAY_LANDS_MAX = 24;
 export const FEED_LANDS_MAX = 60;
