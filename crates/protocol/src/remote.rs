@@ -73,6 +73,11 @@ impl RemoteRepo {
         })
     }
 
+    pub fn with_token(mut self, token: &str) -> RemoteRepo {
+        self.client = self.client.with_authorization(format!("{}{token}", nanoversion_auth::BEARER));
+        self
+    }
+
     pub fn limits(&self) -> &Limits {
         &self.limits
     }

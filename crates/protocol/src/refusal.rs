@@ -35,6 +35,8 @@ pub fn status_of(refusal: &Refusal) -> u16 {
         Refusal::Conflict(_) => 409,
         Refusal::Contended { .. } => 429,
         Refusal::AlreadyPresent { .. } => 409,
+        Refusal::Unauthenticated { .. } => 401,
+        Refusal::Forbidden { .. } => 403,
     }
 }
 
@@ -121,6 +123,14 @@ pub fn encode_refusal(refusal: &Refusal) -> Vec<u8> {
             writer.u8(8);
             writer.hash(onto);
         }
+        Refusal::Unauthenticated { reason } => {
+            writer.u8(9);
+            writer.str(reason);
+        }
+        Refusal::Forbidden { reason } => {
+            writer.u8(10);
+            writer.str(reason);
+        }
     }
     writer.buf
 }
@@ -156,6 +166,12 @@ pub fn decode_refusal(bytes: &[u8], limits: &Limits) -> Result<Refusal, DecodeEr
         }
         7 => Refusal::Contended { attempts: reader.u32()? },
         8 => Refusal::AlreadyPresent { onto: reader.hash()? },
+        9 => Refusal::Unauthenticated {
+            reason: intern(reader.str(NAME_INTERNED_BYTES_MAX)?),
+        },
+        10 => Refusal::Forbidden {
+            reason: intern(reader.str(NAME_INTERNED_BYTES_MAX)?),
+        },
         tag => return Err(DecodeError::Tag { offset, tag }),
     };
     reader.finish()?;
@@ -163,7 +179,11 @@ pub fn decode_refusal(bytes: &[u8], limits: &Limits) -> Result<Refusal, DecodeEr
 }
 
 pub fn refusal_response(refusal: &Refusal) -> Response {
-    Response::new(status_of(refusal), encode_refusal(refusal))
+    let response = Response::new(status_of(refusal), encode_refusal(refusal))
         .with_header(REFUSAL_HEADER, "1")
-        .with_header("content-type", crate::BINARY_TYPE)
+        .with_header("content-type", crate::BINARY_TYPE);
+    match refusal {
+        Refusal::Unauthenticated { .. } => response.with_header("www-authenticate", "Bearer realm=\"nanoversion\""),
+        _ => response,
+    }
 }

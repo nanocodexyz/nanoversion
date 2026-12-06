@@ -1,4 +1,5 @@
 mod agent;
+mod auth;
 mod batch;
 mod check;
 mod edge;
@@ -50,6 +51,7 @@ fn caught_by(canary: Canary) -> Invariant {
             Invariant::Frame
         }
         Canary::StepAnswersOnMiss => Invariant::Edge,
+        Canary::TokenSkipsMac | Canary::TokenIgnoresExpiry | Canary::TokenIgnoresScope => Invariant::Auth,
     }
 }
 
@@ -147,6 +149,7 @@ fn run_seed(seed: u64, steps: u64, canary: Canary, store_canary: StoreCanary) ->
     if store_canary != StoreCanary::None {
         return Ok(Stats::default());
     }
+    twice(steps, &|| auth::run(seed, steps, canary))?;
     let stats = std::cell::RefCell::new(Stats::default());
     twice(steps, &|| {
         let (digest, run_stats) = Sim::new(seed, steps, canary).run()?;

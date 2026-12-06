@@ -29,6 +29,7 @@ pub enum Invariant {
     StoreRefs,
     Frame,
     Edge,
+    Auth,
 }
 
 #[derive(Debug)]

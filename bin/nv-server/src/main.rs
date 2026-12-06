@@ -1,9 +1,12 @@
 mod segments;
 mod tier;
 
-use nanoversion_core::{Config, FramedConfig, FramedStore, Hash, Namespace, Refusal, Repo, StoreError};
+use nanoversion_auth::{Claims, Keyring, Scope, hex_encode};
+use nanoversion_core::{Canary, Config, FramedConfig, FramedStore, Hash, Namespace, Refusal, Repo, StoreError};
 use nanoversion_http::{Handler, Request, Response, Server, ServerConfig};
-use nanoversion_protocol::{CombinerConfig, Limits, ObjectSource, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects};
+use nanoversion_protocol::{
+    Auth, CombinerConfig, Gate, Limits, ObjectSource, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects,
+};
 use nanoversion_stores::AnyStore;
 use nanoversion_stores::address::Credentials;
 use segments::SegmentCache;
@@ -16,7 +19,12 @@ const USAGE: &str = "usage:
     [--workers N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
   nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--workers N]
-  serve also takes [--compress on|off]; cache and daemon take [--verify on|off] (default on for cache, off for daemon)";
+  nv-server keygen [--id ID]
+  nv-server token --scope read|land|admin [--repo NAME] [--ttl-s N] [--refs PREFIX] [--subject S] [--key-id ID]
+  serve also takes [--compress on|off]; cache and daemon take [--verify on|off] (default on for cache, off for daemon)
+  serve, cache and daemon take [--repo NAME] [--auth on|off]: with keys in NV_AUTH_KEYS or --auth-keys FILE
+    ('id:hex' entries, the first signs, all verify) every request but /v1/health needs a token of the right scope;
+    without keys a server listens only on loopback unless --auth off; cache and daemon send NV_TOKEN upstream";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,6 +32,8 @@ fn main() {
         Some("serve") => serve(&args[1..]),
         Some("cache") => tier(&args[1..], false),
         Some("daemon") => tier(&args[1..], true),
+        Some("keygen") => keygen(&args[1..]),
+        Some("token") => token(&args[1..]),
         _ => Err(USAGE.to_string()),
     };
     if let Err(error) = result {
@@ -83,11 +93,101 @@ fn environment(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+pub const REPO_DEFAULT: &str = "default";
+pub const TOKEN_TTL_S_DEFAULT: u64 = 3600;
+pub const KEY_SECRET_BYTES: usize = 32;
+
+fn keyring(flags: &BTreeMap<String, String>) -> Result<Option<Keyring>, String> {
+    let text = match flags.get("auth-keys") {
+        Some(path) => Some(std::fs::read_to_string(path).map_err(|error| format!("read --auth-keys {path}: {error}"))?),
+        None => environment("NV_AUTH_KEYS"),
+    };
+    text.map(|text| Keyring::parse(&text).map_err(|error| format!("auth keys: {error:?}")))
+        .transpose()
+}
+
+fn loopback(address: &std::net::SocketAddr) -> bool {
+    address.ip().is_loopback()
+}
+
+fn auth(flags: &BTreeMap<String, String>, address: &std::net::SocketAddr) -> Result<Option<Auth>, String> {
+    let enabled = switch(flags, "auth", true)?;
+    let keys = keyring(flags)?;
+    match (enabled, keys) {
+        (false, _) => Ok(None),
+        (true, Some(keyring)) => Ok(Some(Auth {
+            keyring,
+            repo: flags.get("repo").cloned().unwrap_or_else(|| REPO_DEFAULT.to_string()),
+            canary: Canary::None,
+        })),
+        (true, None) if loopback(address) => Ok(None),
+        (true, None) => Err(format!(
+            "{address} is not loopback and no auth keys are set: set NV_AUTH_KEYS or --auth-keys FILE, or pass --auth off"
+        )),
+    }
+}
+
 fn listen<H: Handler>(flags: &BTreeMap<String, String>, role: &str, handler: H) -> Result<(), String> {
     let server = Server::bind(required(flags, "listen")?, server_config(flags)?).map_err(|error| format!("{error:?}"))?;
     let address = server.local_addr().map_err(|error| format!("{error:?}"))?;
-    eprintln!("nv-server {role} listening on http://{address}");
-    server.serve(Arc::new(handler)).map_err(|error| format!("{error:?}"))
+    let auth = auth(flags, &address)?;
+    let mode = match &auth {
+        Some(auth) => format!(
+            "tokens for repository {} with keys {:?}",
+            auth.repo,
+            auth.keyring.ids().collect::<Vec<_>>()
+        ),
+        None => "no auth".to_string(),
+    };
+    eprintln!("nv-server {role} listening on http://{address} ({mode})");
+    server
+        .serve(Arc::new(Gate::new(handler, auth, Limits::standard())))
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn keygen(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(args)?;
+    let id = flags.get("id").map_or("k1", String::as_str);
+    let mut secret = [0u8; KEY_SECRET_BYTES];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut secret))
+        .map_err(|error| format!("read /dev/urandom: {error}"))?;
+    let entry = format!("{id}:{}", hex_encode(&secret));
+    Keyring::parse(&entry).map_err(|error| format!("key: {error:?}"))?;
+    println!("{entry}");
+    Ok(())
+}
+
+fn token(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(args)?;
+    let keyring = keyring(&flags)?.ok_or("token needs keys in NV_AUTH_KEYS or --auth-keys FILE")?;
+    let scope_name = required(&flags, "scope")?;
+    let scope = Scope::from_name(scope_name).ok_or_else(|| format!("--scope {scope_name:?} is not read, land or admin"))?;
+    let ttl_s = number(&flags, "ttl-s", TOKEN_TTL_S_DEFAULT)?;
+    if ttl_s == 0 {
+        return Err("--ttl-s must be positive".to_string());
+    }
+    let key_id = flags.get("key-id").cloned().unwrap_or_else(|| keyring.signing().id.clone());
+    if !keyring.ids().any(|id| id == key_id) {
+        return Err(format!("--key-id {key_id:?} is not in the keyring"));
+    }
+    let claims = Claims {
+        key_id,
+        repo: flags.get("repo").cloned().unwrap_or_else(|| REPO_DEFAULT.to_string()),
+        scope,
+        refs_prefix: flags.get("refs").cloned().unwrap_or_default(),
+        expires_s: nanoversion_protocol::system_now_s().saturating_add(ttl_s),
+        subject: flags.get("subject").cloned().unwrap_or_default(),
+    };
+    let bounded = !claims.repo.is_empty()
+        && claims.repo.len() <= nanoversion_auth::REPO_BYTES_MAX
+        && claims.refs_prefix.len() <= nanoversion_auth::REFS_PREFIX_BYTES_MAX
+        && claims.subject.len() <= nanoversion_auth::SUBJECT_BYTES_MAX;
+    if !bounded {
+        return Err("--repo, --refs or --subject is empty or too long".to_string());
+    }
+    println!("{}", keyring.mint(&claims));
+    Ok(())
 }
 
 fn serve(args: &[String]) -> Result<(), String> {
@@ -146,7 +246,11 @@ fn tier(args: &[String], on_disk: bool) -> Result<(), String> {
     if bytes_max == 0 {
         return Err(format!("--bytes-max is required and positive\n{USAGE}"));
     }
-    let upstream = RemoteRepo::connect(required(&flags, "upstream")?, RemoteConfig::standard()).map_err(|error| format!("{error:?}"))?;
+    let mut upstream =
+        RemoteRepo::connect(required(&flags, "upstream")?, RemoteConfig::standard()).map_err(|error| format!("{error:?}"))?;
+    if let Some(token) = environment("NV_TOKEN") {
+        upstream = upstream.with_token(&token);
+    }
     let limits = Limits::standard();
     let verify = switch(&flags, "verify", !on_disk)?;
     if on_disk {

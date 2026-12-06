@@ -1,7 +1,9 @@
+use crate::auth::{authorize_call, decode_edge_auth};
 use crate::codec::{decode_call, encode_outcome, namespace_code};
 use crate::host::{Host, Lookup};
 use crate::step::{Outcome, StepConfig, step};
-use nanoversion_core::{Hash, Namespace, Refusal, StoreError};
+use nanoversion_core::codec::Reader;
+use nanoversion_core::{Canary, Hash, Namespace, Refusal, StoreError};
 use nanoversion_protocol::refusal_response;
 use nanoversion_protocol::wire::decode_refs;
 
@@ -121,4 +123,25 @@ pub unsafe extern "C" fn nv_unavailable(pointer: *const u8, bytes: u32) -> *mut 
         what: String::from_utf8_lossy(input).into_owned(),
     };
     framed(encode_outcome(&Outcome::Response(refusal_response(&Refusal::Store(error)))))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_authorize(pointer: *const u8, bytes: u32) -> *mut u8 {
+    let input = unsafe { std::slice::from_raw_parts(pointer, bytes as usize) };
+    let config = StepConfig::standard();
+    let mut reader = Reader::new(input);
+    let decoded = decode_edge_auth(&mut reader).and_then(|edge| {
+        let call = decode_call(&input[reader.offset()..], &config.limits)?;
+        Ok((edge, call))
+    });
+    let refused = match decoded {
+        Ok((edge, call)) => authorize_call(&edge, call, &config.limits, Canary::None).err(),
+        Err(error) => Some(refusal_response(&Refusal::Invalid {
+            what: format!("authorize: {error:?}"),
+        })),
+    };
+    match refused {
+        None => framed(Vec::new()),
+        Some(response) => framed(encode_outcome(&Outcome::Response(response))),
+    }
 }

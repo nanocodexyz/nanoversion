@@ -29,6 +29,7 @@ pub struct Client {
     authority: String,
     base_path: String,
     config: ClientConfig,
+    authorization: Option<String>,
     idle: Mutex<Vec<BufReader<TcpStream>>>,
 }
 
@@ -61,8 +62,15 @@ impl Client {
             authority,
             base_path: base_path.to_string(),
             config,
+            authorization: None,
             idle: Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn with_authorization(mut self, value: String) -> Client {
+        assert!(!value.contains(['\r', '\n']), "authorization is one header line");
+        self.authorization = Some(value);
+        self
     }
 
     pub fn authority(&self) -> &str {
@@ -161,9 +169,14 @@ impl Client {
                 stale: false,
             });
         }
-        let mut all = Vec::with_capacity(headers.len() + 1);
+        let mut all = Vec::with_capacity(headers.len() + 2);
         if header(headers, "host").is_none() {
             all.push(("host".to_string(), self.authority.clone()));
+        }
+        if let Some(value) = &self.authorization
+            && header(headers, "authorization").is_none()
+        {
+            all.push(("authorization".to_string(), value.clone()));
         }
         all.extend_from_slice(headers);
         let start = format!("{method} {}{target} HTTP/1.1", self.base_path);

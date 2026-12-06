@@ -1,10 +1,11 @@
 mod error;
+mod remote;
 mod state;
 mod work;
 
 use error::{NvError, io, state};
 use nanoversion_core::{Change, Changeset, Hash, Kind, LandOutcome, Namespace, Path};
-use nanoversion_protocol::{Edit, RemoteConfig, RemoteRepo, WriteRequest};
+use nanoversion_protocol::{Edit, RemoteRepo, WriteRequest};
 use state::{CACHE_BYTES_MAX_DEFAULT, STATE_DIRECTORY, State, Tracked, kind_parse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -14,6 +15,7 @@ const USAGE: &str = "usage:
   nv clone URL DIR [--sparse dir1,dir2] [--ref main] [--objects TIER_URL]
   nv status | nv diff | nv commit -m MSG | nv land [--ref REF] | nv sync
   nv log PATH [--limit N] | nv blame PATH | nv cat REV PATH
+  NV_TOKEN, or a 'URL TOKEN' line in ~/.config/nv/tokens (NV_TOKENS_FILE), authorizes requests
   nv write [--server URL] [--ref main] [--no-land] -m MSG < edits
     edits: 'put PATH LENGTH [file|exec|link]' newline, LENGTH bytes, newline; or 'delete PATH'";
 
@@ -464,7 +466,7 @@ fn write(flags: &BTreeMap<String, String>) -> Result<(), NvError> {
         .get("server")
         .cloned()
         .or_else(|| work.as_ref().map(|work| work.state.server.clone()));
-    let server = RemoteRepo::connect(&server_url.expect("server from flag or working copy"), RemoteConfig::standard())?;
+    let server = remote::connect(&server_url.expect("server from flag or working copy"))?;
     let ref_name = flags
         .get("ref")
         .cloned()

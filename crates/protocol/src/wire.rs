@@ -406,6 +406,32 @@ impl WriteRequest {
         writer.buf
     }
 
+    pub fn land_ref(bytes: &[u8], limits: &Limits) -> Result<Option<String>, DecodeError> {
+        let mut reader = Reader::new(bytes);
+        read_option_hash(&mut reader)?;
+        reader.str(limits.text_bytes_max)?;
+        reader.str(limits.text_bytes_max)?;
+        reader.u64()?;
+        let entries = reader.count(limits.changes_max)?;
+        for _ in 0..entries {
+            read_path(&mut reader)?;
+            let offset = reader.offset();
+            match reader.u8()? {
+                0 => {}
+                tag => {
+                    Kind::from_tag(tag).ok_or(DecodeError::Tag { offset, tag })?;
+                    reader.bytes(limits.blob_bytes_max)?;
+                }
+            }
+        }
+        let land = match reader.u8()? {
+            0 => None,
+            _ => Some(reader.str(crate::REF_NAME_BYTES_MAX as u64)?.to_string()),
+        };
+        reader.finish()?;
+        Ok(land)
+    }
+
     pub fn decode(bytes: &[u8], limits: &Limits) -> Result<WriteRequest, DecodeError> {
         let mut reader = Reader::new(bytes);
         let parent = read_option_hash(&mut reader)?;

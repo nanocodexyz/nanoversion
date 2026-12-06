@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "nanoversion-auth"
+version = "0.1.0"
+dependencies = [
+ "nanoversion-core",
+]
+
+[[package]]
 name = "nanoversion-bench"
 version = "0.1.0"
 dependencies = [
@@ -24,6 +31,7 @@ version = "0.1.0"
 name = "nanoversion-protocol"
 version = "0.1.0"
 dependencies = [
+ "nanoversion-auth",
  "nanoversion-core",
  "nanoversion-http",
 ]
@@ -32,6 +40,7 @@ dependencies = [
 name = "nanoversion-sim"
 version = "0.1.0"
 dependencies = [
+ "nanoversion-auth",
  "nanoversion-core",
  "nanoversion-http",
  "nanoversion-protocol",
@@ -51,6 +60,7 @@ dependencies = [
 name = "nanoversion-wasm"
 version = "0.1.0"
 dependencies = [
+ "nanoversion-auth",
  "nanoversion-core",
  "nanoversion-http",
  "nanoversion-protocol",
@@ -68,6 +78,7 @@ dependencies = [
 name = "nv-server"
 version = "0.1.0"
 dependencies = [
+ "nanoversion-auth",
  "nanoversion-core",
  "nanoversion-http",
  "nanoversion-protocol",

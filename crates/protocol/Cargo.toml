@@ -7,5 +7,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+nanoversion-auth = { path = "../auth" }
 nanoversion-core = { path = "../core" }
 nanoversion-http = { path = "../http" }

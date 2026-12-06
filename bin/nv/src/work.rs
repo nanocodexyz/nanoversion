@@ -1,7 +1,7 @@
 use crate::error::{NvError, io, state};
 use crate::state::{Index, ObjectCache, STATE_DIRECTORY, State, Tracked, decode_index, encode_index};
 use nanoversion_core::{Change, EntryKind, Hash, Kind, Namespace, Path, Tree};
-use nanoversion_protocol::{RemoteConfig, RemoteRepo};
+use nanoversion_protocol::RemoteRepo;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
 use std::os::unix::fs::PermissionsExt;
@@ -75,8 +75,8 @@ pub fn decode_tree(bytes: &[u8], entries_max: u64) -> Result<Tree, NvError> {
 
 impl Work {
     pub fn create(root: PathBuf, state: State) -> Result<Work, NvError> {
-        let server = RemoteRepo::connect(&state.server, RemoteConfig::standard())?;
-        let objects = RemoteRepo::connect(&state.objects, RemoteConfig::standard())?;
+        let server = crate::remote::connect(&state.server)?;
+        let objects = crate::remote::connect(&state.objects)?;
         let cache = ObjectCache::new(root.join(STATE_DIRECTORY).join("objects"), state.cache_bytes_max);
         Ok(Work {
             root,

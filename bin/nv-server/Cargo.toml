@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+nanoversion-auth = { path = "../../crates/auth" }
 nanoversion-core = { path = "../../crates/core" }
 nanoversion-http = { path = "../../crates/http" }
 nanoversion-protocol = { path = "../../crates/protocol" }

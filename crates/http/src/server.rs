@@ -1,4 +1,4 @@
-use crate::wire::{HttpError, Limits, Request, Response, framing, header, io_error, read_body, read_head, write_message};
+use crate::wire::{HttpError, Limits, Request, Response, framing, io_error, read_body, read_head, write_message};
 use std::io::{BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub trait Handler: Send + Sync + 'static {
+    fn admit(&self, request: &Request) -> Option<Response> {
+        let _ = request;
+        None
+    }
     fn handle(&self, request: Request) -> Response;
 }
 
@@ -98,9 +102,13 @@ fn connection<H: Handler>(stream: TcpStream, handler: &H, config: &ServerConfig)
     }
     let mut reader = BufReader::new(stream);
     for served in 0..config.requests_per_connection_max {
-        let request = match read_request(&mut reader, &config.limits) {
-            Ok(Some(request)) => request,
-            Ok(None) => return,
+        let request = match read_request(&mut reader, &config.limits, handler) {
+            Ok(Read::Request(request)) => request,
+            Ok(Read::Refused(response)) => {
+                let _ = respond(&mut reader, response, true);
+                return;
+            }
+            Ok(Read::Closed) => return,
             Err(error) => {
                 if let Some(response) = error_response(&error) {
                     let _ = respond(&mut reader, response, true);
@@ -128,9 +136,15 @@ fn respond(reader: &mut BufReader<TcpStream>, mut response: Response, close: boo
     write_message(reader.get_mut(), &start, &response.headers, &response.body, true)
 }
 
-fn read_request(reader: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Option<Request>, HttpError> {
+enum Read {
+    Request(Request),
+    Refused(Response),
+    Closed,
+}
+
+fn read_request<H: Handler>(reader: &mut BufReader<TcpStream>, limits: &Limits, handler: &H) -> Result<Read, HttpError> {
     let Some(head) = read_head(reader, limits)? else {
-        return Ok(None);
+        return Ok(Read::Closed);
     };
     let mut parts = head.start.split(' ');
     let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
@@ -140,16 +154,23 @@ fn read_request(reader: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Op
         return Err(HttpError::Malformed { what: "request line" });
     }
     let body_framing = framing(&head.headers, false)?;
-    if header(&head.headers, "expect").is_some_and(|value| value.eq_ignore_ascii_case("100-continue")) {
-        write_message(reader.get_mut(), "HTTP/1.1 100 Continue", &[], &[], false)?;
-    }
-    let body = read_body(reader, body_framing, limits)?;
-    Ok(Some(Request {
+    let mut request = Request {
         method: method.to_string(),
         target: target.to_string(),
         headers: head.headers,
-        body,
-    }))
+        body: Vec::new(),
+    };
+    if let Some(response) = handler.admit(&request) {
+        return Ok(Read::Refused(response));
+    }
+    if request
+        .header("expect")
+        .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+    {
+        write_message(reader.get_mut(), "HTTP/1.1 100 Continue", &[], &[], false)?;
+    }
+    request.body = read_body(reader, body_framing, limits)?;
+    Ok(Read::Request(request))
 }
 
 fn error_response(error: &HttpError) -> Option<Response> {
@@ -166,6 +187,10 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        408 => "Request Timeout",
+        429 => "Too Many Requests",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",

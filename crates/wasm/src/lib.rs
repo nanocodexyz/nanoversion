@@ -1,11 +1,13 @@
 #[cfg(target_arch = "wasm32")]
 mod abi;
+mod auth;
 mod codec;
 mod host;
 mod overlay;
 mod round;
 mod step;
 
+pub use auth::{AUTH_KEYS_BYTES_MAX, AUTHORIZATION_BYTES_MAX, EdgeAuth, authorize_call, decode_edge_auth};
 pub use codec::{decode_call, decode_outcome, encode_call, encode_outcome, namespace_code, namespace_of};
 pub use host::{Host, Lookup};
 pub use overlay::{DERIVED_KEYED_BY_CHANGESET, NOT_PREFETCHED, Overlay};

@@ -75,10 +75,13 @@ pub enum Canary {
     CombinerMisreportsPrevious,
     CombinerReplaysStack,
     StepAnswersOnMiss,
+    TokenSkipsMac,
+    TokenIgnoresExpiry,
+    TokenIgnoresScope,
 }
 
 impl Canary {
-    pub const PLANTED: [Canary; 20] = [
+    pub const PLANTED: [Canary; 23] = [
         Canary::TreeSkipsDelete,
         Canary::CommitSkipsBlobCheck,
         Canary::RebaseDropsTheirs,
@@ -99,6 +102,9 @@ impl Canary {
         Canary::CombinerMisreportsPrevious,
         Canary::CombinerReplaysStack,
         Canary::StepAnswersOnMiss,
+        Canary::TokenSkipsMac,
+        Canary::TokenIgnoresExpiry,
+        Canary::TokenIgnoresScope,
     ];
 
     pub fn name(self) -> &'static str {
@@ -124,6 +130,9 @@ impl Canary {
             Canary::CombinerMisreportsPrevious => "combiner-misreports-previous",
             Canary::CombinerReplaysStack => "combiner-replays-stack",
             Canary::StepAnswersOnMiss => "step-answers-on-miss",
+            Canary::TokenSkipsMac => "token-skips-mac",
+            Canary::TokenIgnoresExpiry => "token-ignores-expiry",
+            Canary::TokenIgnoresScope => "token-ignores-scope",
         }
     }
 
@@ -168,6 +177,8 @@ pub enum Refusal {
     Conflict(Conflict),
     Contended { attempts: u32 },
     AlreadyPresent { onto: Hash },
+    Unauthenticated { reason: &'static str },
+    Forbidden { reason: &'static str },
 }
 
 impl From<StoreError> for Refusal {

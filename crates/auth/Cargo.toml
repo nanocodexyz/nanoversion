@@ -1,0 +1,10 @@
+[package]
+name = "nanoversion-auth"
+description = "Per-repository capability tokens signed with HMAC-SHA256, verified without a database round trip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nanoversion-core = { path = "../core" }

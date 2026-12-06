@@ -10,6 +10,7 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+nanoversion-auth = { path = "../auth" }
 nanoversion-core = { path = "../core" }
 nanoversion-http = { path = "../http" }
 nanoversion-protocol = { path = "../protocol" }
