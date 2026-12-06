@@ -154,12 +154,12 @@ start_servers() {
   local count="$1" agents_max="$2" hosts=($SERVER_HOSTS) peers secret
   peers=$(server_list "$count")
   secret=$(password)
-  local workers=$(( 6 * agents_max / count + 1024 ))
+  local workers=$(( agents_max + 2 * agents_max / count + 1024 ))
   for index in $(seq 0 $(( count - 1 ))); do
     local host="${hosts[$(( index % ${#hosts[@]} ))]}"
     on "$host" "mkdir -p /tmp/nv-fleet && sudo --preserve-env=HOME bash -c 'ulimit -n 1048576; ulimit -u unlimited; \
       PGPASSWORD=$secret nohup $BIN/nv-server serve --listen 0.0.0.0:$(( PORT_BASE + index )) --store \"$(pg_url)\" --auth off \
-      --workers $workers --pool-connections $POOL_CONNECTIONS --peers $peers --peer-index $index \
+      --workers $workers --connections-pending 65536 --pool-connections $POOL_CONNECTIONS --peers $peers --peer-index $index \
       > /tmp/nv-fleet/serve-$index.log 2>&1 < /dev/null &'"
   done
   for url in ${peers//,/ }; do

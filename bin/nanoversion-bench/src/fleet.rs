@@ -7,7 +7,7 @@ use crate::plan::{Plan, RESERVED_FILES, Rng, Step, content, mix};
 use crate::procs::{self, Process};
 use crate::report::Table;
 use nanoversion_core::{Config, Hash, Namespace, RefStore, Repo};
-use nanoversion_protocol::{RemoteConfig, RemoteRepo};
+use nanoversion_protocol::{RemoteConfig, RemoteRepo, WriteBehind, Writers};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -31,6 +31,8 @@ pub const COLUMNS: [&str; 11] = [
 ];
 
 pub const ROW_GAP_S: u64 = 10;
+pub const BUILD_WRITERS: u64 = 64;
+pub const BUILD_QUEUE_PUTS_MAX: u64 = 1 << 16;
 pub const WORKLOADS: [&str; 3] = ["hot", "team", "reads"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,7 +189,9 @@ pub fn build_repository(seed: u64, files: u64, history: u64, url: &str) -> Falli
         password: std::env::var("PGPASSWORD").ok(),
     };
     let store = nanoversion_stores::open(url, &credentials, config).map_err(refused)?;
-    let repo = Repo::new(Layer::new(store, true).map_err(refused)?, Config::standard());
+    let direct = std::sync::Arc::new(Repo::new(Layer::new(store, true).map_err(refused)?, Config::standard()));
+    let writers = Writers::start(&direct, BUILD_WRITERS, BUILD_QUEUE_PUTS_MAX)?;
+    let repo = Repo::new(WriteBehind::new(std::sync::Arc::clone(&direct), Some(&writers)), Config::standard());
     let synthetic = Plan {
         seed,
         files,
@@ -273,6 +277,7 @@ fn land_row(plan: &FleetPlan, fleet: &Fleet, agents: u64, run_index: u64, team: 
             ("p99_ms", format!("{:.3}", measure::percentile(&run.latencies_ms, 0.99))),
             ("contended", run.contended.to_string()),
             ("conflicts", run.conflicts.to_string()),
+            ("refused", run.refused.to_string()),
             ("server_cpu_ms", run.cpu_ms.to_string()),
             ("largest_rss_bytes", fleet.rss_bytes().to_string()),
         ],
@@ -326,31 +331,48 @@ fn targets(plan: &FleetPlan, remote: &RemoteRepo) -> Fallible<Targets> {
     })
 }
 
-fn read_loop(remote: &RemoteRepo, targets: &Targets, seed: u64, deadline: Instant) -> Fallible<[Vec<f64>; 3]> {
+fn read_one(remote: &RemoteRepo, targets: &Targets, rng: &mut Rng, index: usize) -> Fallible<()> {
+    match index % 3 {
+        0 => {
+            let blob = &targets.blobs[rng.below(READ_BLOBS) as usize];
+            remote
+                .object(Namespace::Blob, blob)
+                .map_err(refused)?
+                .ok_or("fleet: blob missing")?;
+        }
+        1 => {
+            remote.diff(&targets.parent, &targets.head).map_err(refused)?;
+        }
+        _ => {
+            remote.merge_base(&targets.head, &targets.other).map_err(refused)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_loop(remote: &RemoteRepo, targets: &Targets, seed: u64, deadline: Instant) -> Fallible<([Vec<f64>; 3], u64)> {
     let mut rng = Rng::new(seed);
     let mut latencies: [Vec<f64>; 3] = Default::default();
     let mut index = 0usize;
+    let mut refusals: u64 = 0;
+    let mut failures: u32 = 0;
     while Instant::now() < deadline {
         let begin = Instant::now();
-        match index % 3 {
-            0 => {
-                let blob = &targets.blobs[rng.below(READ_BLOBS) as usize];
-                remote
-                    .object(Namespace::Blob, blob)
-                    .map_err(refused)?
-                    .ok_or("fleet: blob missing")?;
+        match read_one(remote, targets, &mut rng, index) {
+            Ok(()) => {
+                failures = 0;
+                latencies[index % 3].push(begin.elapsed().as_secs_f64() * 1000.0);
             }
-            1 => {
-                remote.diff(&targets.parent, &targets.head).map_err(refused)?;
+            Err(error) if lands::transient(&error) => {
+                refusals += 1;
+                failures += 1;
+                lands::backoff(failures);
             }
-            _ => {
-                remote.merge_base(&targets.head, &targets.other).map_err(refused)?;
-            }
+            Err(error) => return Err(error),
         }
-        latencies[index % 3].push(begin.elapsed().as_secs_f64() * 1000.0);
         index += 1;
     }
-    Ok(latencies)
+    Ok((latencies, refusals))
 }
 
 fn read_row(plan: &FleetPlan, fleet: &Fleet, agents: u64) -> Fallible<Vec<String>> {
@@ -360,7 +382,7 @@ fn read_row(plan: &FleetPlan, fleet: &Fleet, agents: u64) -> Fallible<Vec<String
     let cpu_before = fleet.cpu_ms();
     let start = Instant::now();
     let deadline = start + Duration::from_secs(plan.seconds);
-    let results: Vec<Fallible<[Vec<f64>; 3]>> = std::thread::scope(|scope| {
+    let results: Vec<Fallible<([Vec<f64>; 3], u64)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..agents)
             .map(|agent| {
                 let targets = &targets;
@@ -374,8 +396,11 @@ fn read_row(plan: &FleetPlan, fleet: &Fleet, agents: u64) -> Fallible<Vec<String
     });
     let seconds = start.elapsed().as_secs_f64();
     let mut kinds: [Vec<f64>; 3] = Default::default();
+    let mut refusals: u64 = 0;
     for result in results {
-        for (kind, latencies) in kinds.iter_mut().zip(result?) {
+        let (found, refused_count) = result?;
+        refusals += refused_count;
+        for (kind, latencies) in kinds.iter_mut().zip(found) {
             kind.extend(latencies);
         }
     }
@@ -400,6 +425,7 @@ fn read_row(plan: &FleetPlan, fleet: &Fleet, agents: u64) -> Fallible<Vec<String
             ("p99_ms", format!("{:.3}", measure::percentile(&all, 0.99))),
             ("contended", "0".to_string()),
             ("conflicts", "0".to_string()),
+            ("refused", refusals.to_string()),
             ("server_cpu_ms", cpu_ms.to_string()),
             ("largest_rss_bytes", fleet.rss_bytes().to_string()),
         ],

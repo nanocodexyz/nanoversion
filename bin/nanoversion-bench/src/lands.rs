@@ -2,6 +2,7 @@ use crate::Fallible;
 use crate::api::{Api, Written};
 use crate::measure::{self, percentile};
 use crate::plan::{RESERVED_FILES, Rng, Step, TIME_BASE_MS, mix, path, rewrite_line};
+use nanoversion_core::Hash;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,21 @@ struct Agent {
     contended: u64,
     retries: u64,
     rebased: u64,
+    refused: u64,
+}
+
+pub const BACKOFF_MS_MIN: u64 = 10;
+pub const BACKOFF_MS_MAX: u64 = 1_000;
+
+pub fn transient(error: &str) -> bool {
+    ["status 503", "status 429", "Unavailable", "Timeout", "connect"]
+        .iter()
+        .any(|needle| error.contains(needle))
+}
+
+pub fn backoff(failures: u32) {
+    let ms = (BACKOFF_MS_MIN << failures.min(7)).min(BACKOFF_MS_MAX);
+    std::thread::sleep(Duration::from_millis(ms));
 }
 
 pub struct LandRun {
@@ -27,6 +43,7 @@ pub struct LandRun {
     pub contended: u64,
     pub retries: u64,
     pub rebased: u64,
+    pub refused: u64,
     pub cpu_ms: u64,
 }
 
@@ -85,48 +102,76 @@ pub struct LandPlan {
 }
 
 fn agent_loop<A: Api>(api: A, plan: &LandPlan, agent: u64, start: Instant) -> Fallible<Agent> {
-    let (seed, files, run) = (plan.seed, plan.files, plan.run);
+    let (seed, run) = (plan.seed, plan.run);
     let mut rng = Rng::new(mix(seed ^ 0xA6E7, agent | (run << 32)));
-    let mut base = api.head()?.ok_or("main has no changeset")?;
     let mut out = Agent::default();
+    let mut failures: u32 = 0;
+    let mut base = loop {
+        match api.head() {
+            Ok(head) => break head.ok_or("main has no changeset")?,
+            Err(error) if transient(&error) => {
+                out.refused += 1;
+                if start.elapsed() >= plan.duration {
+                    return Ok(out);
+                }
+                failures += 1;
+                backoff(failures);
+            }
+            Err(error) => return Err(format!("agent {agent}: {error}")),
+        }
+    };
     let mut change: u64 = 0;
     while start.elapsed() < plan.duration {
-        let next_base = api.head()?.ok_or("main has no changeset")?;
-        let count = 1 + rng.below(AGENT_FILES_MAX);
-        let mut chosen = BTreeSet::new();
-        while (chosen.len() as u64) < count {
-            chosen.insert(RESERVED_FILES + rng.below(files - RESERVED_FILES));
-        }
-        let mut edits = Vec::with_capacity(chosen.len());
-        for file in chosen {
-            let file_path = path(seed, file);
-            let old = api.read(&base, &file_path)?;
-            edits.push((
-                file_path,
-                rewrite_line(&old, rng.next_u64(), &format!("// run {run} agent {agent} change {change}")),
-            ));
-        }
-        edits.sort();
-        let step = Step {
-            message: format!("run {run} agent {agent} change {change}"),
-            time_ms: TIME_BASE_MS + 2_000_000_000 + change,
-            files: edits,
-        };
-        let begin = Instant::now();
-        match api.write(Some(base), &step, true)? {
-            Written::Landed { attempts, rebased, .. } => {
-                out.latencies_ms.push(begin.elapsed().as_secs_f64() * 1000.0);
-                out.retries += u64::from(attempts.saturating_sub(1));
-                out.rebased += u64::from(rebased);
+        match agent_step(&api, plan, agent, &mut rng, &mut base, change, &mut out) {
+            Ok(()) => failures = 0,
+            Err(error) if transient(&error) => {
+                out.refused += 1;
+                failures += 1;
+                backoff(failures);
             }
-            Written::Conflict => out.conflicts += 1,
-            Written::Contended => out.contended += 1,
-            Written::Committed(id) => return Err(format!("land returned a bare commit {id}")),
+            Err(error) => return Err(format!("agent {agent}: {error}")),
         }
         change += 1;
-        base = next_base;
     }
     Ok(out)
+}
+
+fn agent_step<A: Api>(api: &A, plan: &LandPlan, agent: u64, rng: &mut Rng, base: &mut Hash, change: u64, out: &mut Agent) -> Fallible<()> {
+    let (seed, files, run) = (plan.seed, plan.files, plan.run);
+    let next_base = api.head()?.ok_or("main has no changeset")?;
+    let count = 1 + rng.below(AGENT_FILES_MAX);
+    let mut chosen = BTreeSet::new();
+    while (chosen.len() as u64) < count {
+        chosen.insert(RESERVED_FILES + rng.below(files - RESERVED_FILES));
+    }
+    let mut edits = Vec::with_capacity(chosen.len());
+    for file in chosen {
+        let file_path = path(seed, file);
+        let old = api.read(base, &file_path)?;
+        edits.push((
+            file_path,
+            rewrite_line(&old, rng.next_u64(), &format!("// run {run} agent {agent} change {change}")),
+        ));
+    }
+    edits.sort();
+    let step = Step {
+        message: format!("run {run} agent {agent} change {change}"),
+        time_ms: TIME_BASE_MS + 2_000_000_000 + change,
+        files: edits,
+    };
+    let begin = Instant::now();
+    match api.write(Some(*base), &step, true)? {
+        Written::Landed { attempts, rebased, .. } => {
+            out.latencies_ms.push(begin.elapsed().as_secs_f64() * 1000.0);
+            out.retries += u64::from(attempts.saturating_sub(1));
+            out.rebased += u64::from(rebased);
+        }
+        Written::Conflict => out.conflicts += 1,
+        Written::Contended => out.contended += 1,
+        Written::Committed(id) => return Err(format!("land returned a bare commit {id}")),
+    }
+    *base = next_base;
+    Ok(())
 }
 
 pub fn land_random(api: &dyn Api, rng: &mut Rng, seed: u64, files: u64, label: &str) -> Fallible<Written> {
@@ -166,6 +211,7 @@ pub fn run<A: Api + Send, F: Fn() -> Fallible<A> + Sync>(connect: &F, plan: &Lan
         contended: 0,
         retries: 0,
         rebased: 0,
+        refused: 0,
         cpu_ms: cpu,
     };
     for agent in agents {
@@ -175,12 +221,13 @@ pub fn run<A: Api + Send, F: Fn() -> Fallible<A> + Sync>(connect: &F, plan: &Lan
         run.contended += agent.contended;
         run.retries += agent.retries;
         run.rebased += agent.rebased;
+        run.refused += agent.refused;
     }
     run.lands = latencies.len() as u64;
     run.latencies_ms = measure::sorted(latencies);
     eprintln!(
-        "lands: {threads} agents, {} lands in {seconds:.1} s, {} conflicts, {} retries",
-        run.lands, run.conflicts, run.retries
+        "lands: {threads} agents, {} lands in {seconds:.1} s, {} conflicts, {} retries, {} refused and retried",
+        run.lands, run.conflicts, run.retries, run.refused
     );
     Ok(run)
 }

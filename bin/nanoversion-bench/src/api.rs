@@ -60,7 +60,7 @@ fn written(result: Result<LandOutcome, Refusal>) -> Fallible<Written> {
             attempts,
             rebased,
         }),
-        Err(Refusal::Conflict(_)) => Ok(Written::Conflict),
+        Err(Refusal::Conflict(_) | Refusal::AlreadyPresent { .. }) => Ok(Written::Conflict),
         Err(Refusal::Contended { .. }) => Ok(Written::Contended),
         Err(refusal) => Err(refused(refusal)),
     }

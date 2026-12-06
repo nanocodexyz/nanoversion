@@ -19,7 +19,7 @@ use tier::{Cache, Counters, MemoryCache, Tier};
 
 const USAGE: &str = "usage:
   nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
-    [--workers N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
+    [--workers N] [--connections-pending N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
     [--peers URL,URL,... --peer-index I: every serve process lists all of them in one order; a land for a ref
      another one owns (FNV-1a of the ref name mod N) is forwarded to it, with NV_PEER_TOKEN] [--pool-connections N] [--store-cache-bytes N (default 1 GiB over postgres, s3 and shards, else 0)]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
@@ -84,6 +84,10 @@ fn number(flags: &BTreeMap<String, String>, name: &str, default: u64) -> Result<
 fn server_config(flags: &BTreeMap<String, String>) -> Result<ServerConfig, String> {
     let mut config = ServerConfig::standard();
     config.workers_count = number(flags, "workers", config.workers_count)?;
+    config.connections_pending_max = number(flags, "connections-pending", config.connections_pending_max)?;
+    if config.connections_pending_max == 0 {
+        return Err("--connections-pending must be at least 1".to_string());
+    }
     if config.workers_count == 0 {
         return Err("--workers must be at least 1".to_string());
     }
