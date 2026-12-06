@@ -8,7 +8,7 @@ use nanoversion_core::generation::Generations;
 use nanoversion_core::{Canary, Config, FramedConfig, FramedStore, Hash, Namespace, Refusal, Repo, StoreError};
 use nanoversion_http::{Handler, Request, Response, Server, ServerConfig};
 use nanoversion_protocol::{
-    Auth, CombinerConfig, Gate, Limits, ObjectSource, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects,
+    Auth, CombinerConfig, Gate, Limits, ObjectSource, Peers, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects,
 };
 use nanoversion_stores::address::Credentials;
 use nanoversion_stores::{AnyStore, Cached};
@@ -20,7 +20,8 @@ use tier::{Cache, Counters, MemoryCache, Tier};
 const USAGE: &str = "usage:
   nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
     [--workers N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
-    [--pool-connections N] [--store-cache-bytes N (default 1 GiB over postgres, s3 and shards, else 0)]
+    [--peers URL,URL,... --peer-index I: every serve process lists all of them in one order; a land for a ref
+     another one owns (FNV-1a of the ref name mod N) is forwarded to it, with NV_PEER_TOKEN] [--pool-connections N] [--store-cache-bytes N (default 1 GiB over postgres, s3 and shards, else 0)]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
   nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--workers N]
   nv-server keygen [--id ID]
@@ -297,12 +298,42 @@ fn serve(args: &[String]) -> Result<(), String> {
         Some("off") => {}
         Some(other) => return Err(format!("--land-combiner {other:?} is not on or off")),
     }
+    if let Some(list) = flags.get("peers") {
+        service = service.with_peers(peers(list, number(&flags, "peer-index", u64::MAX)?)?);
+    }
     let handler = ServeHandler {
         service,
         counters: Counters::default(),
         limits,
     };
     listen(&flags, "serve", handler)
+}
+
+const PEER_IDLE_CONNECTIONS_MAX: u64 = 1024;
+
+fn peers(list: &str, index: u64) -> Result<Peers, String> {
+    let urls: Vec<&str> = list.split(',').filter(|url| !url.is_empty()).collect();
+    if index as usize >= urls.len() {
+        return Err(format!("--peer-index is required and below the {} --peers", urls.len()));
+    }
+    let mut config = RemoteConfig::standard();
+    config.http.idle_connections_max = PEER_IDLE_CONNECTIONS_MAX;
+    let token = environment("NV_PEER_TOKEN");
+    let remotes = urls
+        .iter()
+        .enumerate()
+        .map(|(position, url)| {
+            if position as u64 == index {
+                return Ok(None);
+            }
+            let remote = RemoteRepo::connect(url, config).map_err(|error| format!("peer {url}: {error:?}"))?;
+            Ok(Some(match &token {
+                Some(token) => remote.with_token(token),
+                None => remote,
+            }))
+        })
+        .collect::<Result<Vec<Option<RemoteRepo>>, String>>()?;
+    Ok(Peers { index, remotes })
 }
 
 fn tier(args: &[String], on_disk: bool) -> Result<(), String> {

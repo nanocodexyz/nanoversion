@@ -1,5 +1,6 @@
 use crate::combiner::{Combiner, CombinerConfig};
 use crate::refusal::refusal_response;
+use crate::remote::RemoteRepo;
 use crate::source::serve_objects;
 use crate::url::{percent_decode, query_param};
 use crate::wire::{
@@ -16,6 +17,23 @@ pub struct RepoService<S> {
     pub repo: Arc<Repo<S>>,
     pub limits: Limits,
     pub combiner: Option<Combiner<S>>,
+    pub peers: Option<Peers>,
+}
+
+pub struct Peers {
+    pub index: u64,
+    pub remotes: Vec<Option<RemoteRepo>>,
+}
+
+const REF_OWNER_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const REF_OWNER_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+pub fn ref_owner(name: &str, servers: u64) -> u64 {
+    assert!(servers > 0);
+    let folded = name.bytes().fold(REF_OWNER_OFFSET, |state, byte| {
+        (state ^ u64::from(byte)).wrapping_mul(REF_OWNER_PRIME)
+    });
+    folded % servers
 }
 
 impl<S: ObjectStore + RefStore + 'static> Handler for RepoService<S> {
@@ -123,7 +141,15 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
             repo: Arc::new(repo),
             limits,
             combiner: None,
+            peers: None,
         }
+    }
+
+    pub fn with_peers(mut self, peers: Peers) -> Self {
+        assert!((peers.index as usize) < peers.remotes.len());
+        assert!(peers.remotes[peers.index as usize].is_none());
+        self.peers = Some(peers);
+        self
     }
 
     pub fn with_combiner(mut self, config: CombinerConfig) -> Self {
@@ -131,7 +157,13 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
         self
     }
 
-    fn land(&self, name: &str, changeset: &Hash) -> Result<LandOutcome, Refusal> {
+    fn land(&self, name: &str, changeset: &Hash, forwarded: bool) -> Result<LandOutcome, Refusal> {
+        if let Some(peers) = &self.peers
+            && !forwarded
+            && let Some(remote) = &peers.remotes[ref_owner(name, peers.remotes.len() as u64) as usize]
+        {
+            return remote.land_forwarded(name, changeset);
+        }
         match &self.combiner {
             Some(combiner) => combiner.land(name, changeset),
             None => self.repo.land(name, changeset),
@@ -221,7 +253,8 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
                 let (name, changeset) = rest.rsplit_once('/').ok_or_else(|| Refusal::Invalid {
                     what: format!("land {rest:?}"),
                 })?;
-                Ok(encode_land(&self.land(&ref_arg(name)?, &hash_arg(changeset)?)?))
+                let forwarded = query_param(request.query(), "forwarded").is_some();
+                Ok(encode_land(&self.land(&ref_arg(name)?, &hash_arg(changeset)?, forwarded)?))
             }
             "ref" => {
                 let name = ref_arg(rest)?;
@@ -269,7 +302,7 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
             _ => self.repo.commit(changeset)?,
         };
         let landed = match &request.land {
-            Some(name) => Some(self.land(name, &id)?),
+            Some(name) => Some(self.land(name, &id, false)?),
             None => None,
         };
         Ok(WriteResponse { changeset: id, landed }.encode())

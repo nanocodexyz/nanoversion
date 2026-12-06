@@ -65,7 +65,10 @@ fn spawn(name: &str, command: &mut Command, log: &Path) -> Fallible<Child> {
 }
 
 pub fn nv_server(binary: &Path, name: &str, args: &[String], work: &Path) -> Fallible<Process> {
-    let port = free_port()?;
+    nv_server_at(binary, name, args, work, free_port()?)
+}
+
+pub fn nv_server_at(binary: &Path, name: &str, args: &[String], work: &Path, port: u16) -> Fallible<Process> {
     let url = format!("http://127.0.0.1:{port}");
     let mut command = Command::new(binary);
     command.args(args).arg("--listen").arg(format!("127.0.0.1:{port}"));

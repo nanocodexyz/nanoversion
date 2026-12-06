@@ -57,6 +57,7 @@ pub struct FleetPlan<'a> {
     pub json: bool,
     pub label: &'a str,
     pub server_args: &'a [String],
+    pub route_any: bool,
 }
 
 pub struct Fleet {
@@ -156,9 +157,7 @@ fn connect(url: &str) -> Fallible<RemoteRepo> {
 }
 
 pub fn owner(ref_name: &str, servers: u64) -> u64 {
-    assert!(servers > 0);
-    let folded = ref_name.bytes().fold(0u64, |state, byte| mix(state, u64::from(byte)));
-    folded % servers
+    nanoversion_protocol::ref_owner(ref_name, servers)
 }
 
 impl Api for Routed {
@@ -233,7 +232,13 @@ fn land_row(plan: &FleetPlan, fleet: &Fleet, agents: u64, run_index: u64, team: 
             false => api::REF_MAIN.to_string(),
         };
         Ok(Routed {
-            lander: connect(&servers[owner(&ref_name, count) as usize])?,
+            lander: connect(
+                &servers[if plan.route_any {
+                    (index % count) as usize
+                } else {
+                    owner(&ref_name, count) as usize
+                }],
+            )?,
             reader: connect(&servers[(index % count) as usize])?,
             ref_name,
         })
@@ -250,6 +255,8 @@ fn land_row(plan: &FleetPlan, fleet: &Fleet, agents: u64, run_index: u64, team: 
         &|| fleet.cpu_ms(),
     )?;
     let workload = match team {
+        true if plan.route_any => format!("land on {TEAM_REFS} refs, through any server"),
+        false if plan.route_any => "land on main, through any server".to_string(),
         true => format!("land on {TEAM_REFS} refs, each routed to its owner"),
         false => "land on main, routed to its owner".to_string(),
     };
@@ -449,7 +456,13 @@ pub fn run(plan: &FleetPlan) -> Fallible<Table> {
     if plan.build == Build::Only {
         return Ok(table);
     }
-    let mut run_index: u64 = 100;
+    let mut run_index: u64 = match plan.store.is_some() || !plan.urls.is_empty() {
+        true => {
+            let label = nanoversion_protocol::ref_owner(plan.label, 1 << 10);
+            (plan.start_at_ms.unwrap_or_else(now_ms) / 1000 % (1 << 12)) << 20 | label << 10
+        }
+        false => 100,
+    };
     let mut slot: u64 = 0;
     if !plan.urls.is_empty() {
         let fleet = Fleet {

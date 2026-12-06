@@ -220,6 +220,11 @@ impl RemoteRepo {
         decode_land(&self.call("POST", &target, &[])?).map_err(protocol("land"))
     }
 
+    pub fn land_forwarded(&self, ref_name: &str, changeset: &Hash) -> Result<LandOutcome, Refusal> {
+        let target = format!("/v1/land/{}/{}?forwarded=1", percent_encode(ref_name, true), changeset.to_hex());
+        decode_land(&self.call("POST", &target, &[])?).map_err(protocol("land"))
+    }
+
     pub fn get_ref(&self, name: &str) -> Result<Option<Hash>, Refusal> {
         let target = format!("/v1/ref/{}", percent_encode(name, true));
         decode_option_hash(&self.call("GET", &target, &[])?).map_err(protocol("ref"))
