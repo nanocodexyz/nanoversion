@@ -195,3 +195,35 @@ impl RefStore for MemoryStore {
             .collect())
     }
 }
+
+thread_local! {
+    static PUT_BATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PUT_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub struct PutBatchGuard {
+    previous: bool,
+}
+
+impl Drop for PutBatchGuard {
+    fn drop(&mut self) {
+        PUT_BATCHING.with(|cell| cell.set(self.previous));
+    }
+}
+
+pub fn enter_put_batch() -> PutBatchGuard {
+    let previous = PUT_BATCHING.with(|cell| cell.replace(true));
+    PutBatchGuard { previous }
+}
+
+pub fn is_put_batching() -> bool {
+    PUT_BATCHING.with(|cell| cell.get())
+}
+
+pub fn set_put_staged(staged: bool) {
+    PUT_STAGED.with(|cell| cell.set(staged));
+}
+
+pub fn has_put_staged() -> bool {
+    PUT_STAGED.with(|cell| cell.get())
+}

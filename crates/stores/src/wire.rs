@@ -332,7 +332,18 @@ impl Connection {
         rows_max: u64,
         parse: bool,
     ) -> Result<Outcome, PostgresError> {
-        let mut request = Vec::new();
+        let capacity: usize = 128
+            + params
+                .iter()
+                .map(|param| match param {
+                    Param::Text(text) => text.len() + 4,
+                    Param::Bytes(bytes) => bytes.len() + 4,
+                    Param::Int8(_) => 12,
+                    Param::TextArray(items) => 24 + items.iter().map(|item| item.len() + 4).sum::<usize>(),
+                    Param::BytesArray(items) => 24 + items.iter().map(|item| item.len() + 4).sum::<usize>(),
+                })
+                .sum::<usize>();
+        let mut request = Vec::with_capacity(capacity);
         if parse {
             push_parse_message(&mut request, name, sql, params);
         }

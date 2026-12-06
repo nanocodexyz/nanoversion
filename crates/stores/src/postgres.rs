@@ -31,9 +31,14 @@ const CREATE_SQL: &str = "INSERT INTO nv_ref (name, hash) VALUES ($1, $2) ON CON
 const UPDATE_SQL: &str = "UPDATE nv_ref SET hash = $3 WHERE name = $1 AND hash = $2";
 const LIST_SQL: &str = "SELECT name, hash FROM nv_ref WHERE starts_with(name, $1) ORDER BY name COLLATE \"C\" LIMIT $2";
 
+thread_local! {
+    static STAGED_PUTS: std::cell::RefCell<Vec<(Namespace, Hash, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub const PUT_BATCH_ROWS_MAX: usize = 1024;
 pub const PUT_BATCH_BYTES_MAX: usize = 16 << 20;
-pub const PUT_LEADERS_MAX: u32 = 8;
+pub const PUT_LEADERS_MAX: u32 = 16;
+pub const PUT_COALESCE_WAIT_US: u64 = 150;
 pub const PUT_LEADER_BACKLOG_MIN: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -86,11 +91,14 @@ pub struct PostgresStore {
     pool: Mutex<Pool>,
     available: Condvar,
     group: Mutex<Group>,
+    group_ready: Condvar,
+    put_active: Mutex<u32>,
+    put_slot: Condvar,
 }
 
 #[derive(Default)]
-struct Slot {
-    result: Mutex<Option<Result<(), StoreError>>>,
+struct Waiter {
+    results: Mutex<Option<Vec<Result<(), StoreError>>>>,
     done: Condvar,
 }
 
@@ -98,12 +106,28 @@ struct Queued {
     namespace: Namespace,
     key: Hash,
     bytes: Vec<u8>,
-    slot: Arc<Slot>,
+}
+
+struct PendingBatch {
+    items: Vec<Queued>,
+    bytes_total: usize,
+    waiter: Arc<Waiter>,
+}
+
+impl Default for PendingBatch {
+    fn default() -> PendingBatch {
+        PendingBatch {
+            items: Vec::with_capacity(512),
+            bytes_total: 0,
+            waiter: Arc::new(Waiter::default()),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Group {
-    queue: Vec<Queued>,
+    batches: std::collections::VecDeque<PendingBatch>,
+    total_queued: usize,
     leaders: u32,
 }
 
@@ -158,59 +182,83 @@ impl PostgresStore {
             }),
             available: Condvar::new(),
             group: Mutex::new(Group::default()),
+            group_ready: Condvar::new(),
+            put_active: Mutex::new(0),
+            put_slot: Condvar::new(),
         })
     }
 
     fn put_grouped(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
-        let slot = Arc::new(Slot::default());
-        let lead = {
+        let (waiter, index, lead) = {
             let mut group = self.group.lock().expect("postgres group lock");
-            group.queue.push(Queued {
+            let need_new = match group.batches.back() {
+                None => true,
+                Some(back) => {
+                    back.items.len() >= PUT_BATCH_ROWS_MAX
+                        || (!back.items.is_empty() && back.bytes_total + bytes.len() > PUT_BATCH_BYTES_MAX)
+                }
+            };
+            if need_new {
+                group.batches.push_back(PendingBatch::default());
+            }
+            let back = group.batches.back_mut().expect("batch present");
+            let index = back.items.len();
+            back.bytes_total += bytes.len();
+            back.items.push(Queued {
                 namespace,
                 key: *key,
                 bytes: bytes.to_vec(),
-                slot: Arc::clone(&slot),
             });
-            let lead = group.leaders == 0 || (group.leaders < PUT_LEADERS_MAX && group.queue.len() >= PUT_LEADER_BACKLOG_MIN);
+            let waiter = Arc::clone(&back.waiter);
+            group.total_queued += 1;
+            if group.total_queued >= PUT_LEADER_BACKLOG_MIN {
+                self.group_ready.notify_all();
+            }
+            let lead = group.leaders == 0 || (group.leaders < PUT_LEADERS_MAX && group.total_queued >= PUT_LEADER_BACKLOG_MIN);
             if lead {
                 group.leaders += 1;
             }
-            lead
+            (waiter, index, lead)
         };
         if lead {
             self.lead();
         }
-        let mut result = slot.result.lock().expect("postgres slot lock");
-        while result.is_none() {
-            result = slot.done.wait(result).expect("postgres slot lock");
+        let mut results = waiter.results.lock().expect("postgres waiter lock");
+        while results.is_none() {
+            results = waiter.done.wait(results).expect("postgres waiter lock");
         }
-        result.take().expect("slot answered")
+        results.as_ref().expect("waiter answered")[index].clone()
     }
 
     fn lead(&self) {
         loop {
             let batch = {
                 let mut group = self.group.lock().expect("postgres group lock");
-                if group.queue.is_empty() {
+                if group.leaders == 1 && !group.batches.is_empty() && group.total_queued < PUT_LEADER_BACKLOG_MIN {
+                    let deadline = Instant::now() + Duration::from_micros(PUT_COALESCE_WAIT_US);
+                    while group.total_queued < PUT_LEADER_BACKLOG_MIN {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        group = self.group_ready.wait_timeout(group, deadline - now).expect("postgres group lock").0;
+                    }
+                }
+                let Some(_front) = group.batches.front() else {
+                    group.leaders -= 1;
+                    return;
+                };
+                if group.leaders > 1 && group.total_queued < PUT_LEADER_BACKLOG_MIN {
                     group.leaders -= 1;
                     return;
                 }
-                let mut bytes_total = 0usize;
-                let mut take = 0usize;
-                for queued in &group.queue {
-                    if take == PUT_BATCH_ROWS_MAX || (take > 0 && bytes_total + queued.bytes.len() > PUT_BATCH_BYTES_MAX) {
-                        break;
-                    }
-                    bytes_total += queued.bytes.len();
-                    take += 1;
-                }
-                group.queue.drain(..take).collect::<Vec<Queued>>()
+                let batch = group.batches.pop_front().expect("front checked");
+                group.total_queued -= batch.items.len();
+                batch
             };
-            let results = self.insert_batch(&batch);
-            for (queued, result) in batch.iter().zip(results) {
-                *queued.slot.result.lock().expect("postgres slot lock") = Some(result);
-                queued.slot.done.notify_one();
-            }
+            let results = self.insert_batch(&batch.items);
+            *batch.waiter.results.lock().expect("postgres waiter lock") = Some(results);
+            batch.waiter.done.notify_all();
         }
     }
 
@@ -356,8 +404,31 @@ impl PostgresStore {
     }
 }
 
-impl ObjectStore for PostgresStore {
-    fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+impl PostgresStore {
+    fn flush_staged(&self, extra: Option<(Namespace, Hash, &[u8])>) -> Result<(), StoreError> {
+        let staged = STAGED_PUTS.with(|cell| {
+            let mut vec = cell.borrow_mut();
+            let out = std::mem::take(&mut *vec);
+            nanoversion_core::store::set_put_staged(false);
+            out
+        });
+        if staged.is_empty() {
+            return match extra {
+                Some((namespace, key, bytes)) => self.put_single_direct(namespace, &key, bytes),
+                None => Ok(()),
+            };
+        }
+        let mut refs: Vec<(Namespace, Hash, &[u8])> = Vec::with_capacity(staged.len() + usize::from(extra.is_some()));
+        for (namespace, key, bytes) in &staged {
+            refs.push((*namespace, *key, bytes.as_slice()));
+        }
+        if let Some(item) = extra {
+            refs.push(item);
+        }
+        self.put_many_direct(&refs)
+    }
+
+    fn put_single_direct(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
         if bytes.len() <= PUT_BATCH_BYTES_MAX {
             return self.put_grouped(namespace, key, bytes);
         }
@@ -378,14 +449,26 @@ impl ObjectStore for PostgresStore {
         }
     }
 
-    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+    fn put_many_direct(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
         if objects.is_empty() {
             return Ok(());
         }
-        if objects.len() == 1 {
-            let (namespace, key, bytes) = objects[0];
-            return self.put(namespace, &key, bytes);
+        {
+            let mut active = self.put_active.lock().expect("postgres put slot lock");
+            while *active >= PUT_LEADERS_MAX {
+                active = self.put_slot.wait(active).expect("postgres put slot lock");
+            }
+            *active += 1;
         }
+        struct PutSlotGuard<'a>(&'a PostgresStore);
+        impl Drop for PutSlotGuard<'_> {
+            fn drop(&mut self) {
+                let mut active = self.0.put_active.lock().expect("postgres put slot lock");
+                *active -= 1;
+                self.0.put_slot.notify_one();
+            }
+        }
+        let _guard = PutSlotGuard(self);
         let mut lease = self.acquire()?;
         let mut start = 0usize;
         while start < objects.len() {
@@ -406,8 +489,50 @@ impl ObjectStore for PostgresStore {
         }
         Ok(())
     }
+}
+
+impl ObjectStore for PostgresStore {
+    fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+        if nanoversion_core::store::is_put_batching() && !matches!(namespace, Namespace::Derived(200)) && bytes.len() <= PUT_BATCH_BYTES_MAX
+        {
+            let should_flush = STAGED_PUTS.with(|cell| {
+                let mut vec = cell.borrow_mut();
+                vec.push((namespace, *key, bytes.to_vec()));
+                nanoversion_core::store::set_put_staged(true);
+                vec.len() >= PUT_BATCH_ROWS_MAX
+            });
+            if should_flush {
+                return self.flush_staged(None);
+            }
+            return Ok(());
+        }
+        if nanoversion_core::store::has_put_staged() {
+            return self.flush_staged(Some((namespace, *key, bytes)));
+        }
+        self.put_single_direct(namespace, key, bytes)
+    }
+
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        if objects.is_empty() {
+            if nanoversion_core::store::has_put_staged() {
+                return self.flush_staged(None);
+            }
+            return Ok(());
+        }
+        if nanoversion_core::store::has_put_staged() {
+            self.flush_staged(None)?;
+        }
+        if objects.len() == 1 {
+            let (namespace, key, bytes) = objects[0];
+            return self.put_single_direct(namespace, &key, bytes);
+        }
+        self.put_many_direct(objects)
+    }
 
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        if nanoversion_core::store::has_put_staged() {
+            self.flush_staged(None)?;
+        }
         let mut lease = self.acquire()?;
         self.read_object(&mut lease, namespace, key)
     }
@@ -425,6 +550,9 @@ impl RefStore for PostgresStore {
     }
     fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
         check_ref_name(name, &self.config)?;
+        if nanoversion_core::store::has_put_staged() {
+            self.flush_staged(None)?;
+        }
         let mut lease = self.acquire()?;
         let outcome = match expected {
             None => lease.query_prepared(STMT_REF_CREATE, CREATE_SQL, &[Param::Text(name), Param::Bytes(&new.0)], 0)?,
