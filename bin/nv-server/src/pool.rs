@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const WORKER_SHARDS_MAX: u64 = 16;
+pub const WORKER_QUEUE_REQUESTS_MIN: u64 = 65_536;
+pub const WORKER_SHARD_QUEUE_MIN: u64 = 4096;
 const SHARD_INITIAL_CAPACITY: usize = 256;
 
 thread_local! {
@@ -33,7 +35,9 @@ impl WorkerPool {
         assert!(workers_count > 0);
         assert!(queue_requests_max > 0);
         let shards_count = workers_count.min(WORKER_SHARDS_MAX) as usize;
-        let per_shard_max = queue_requests_max.div_ceil(shards_count as u64).max(1) as usize;
+        let total_max = queue_requests_max.max(WORKER_QUEUE_REQUESTS_MIN);
+        let per_shard_max = total_max.div_ceil(shards_count as u64).max(WORKER_SHARD_QUEUE_MIN) as usize;
+        let effective_queue_max = per_shard_max as u64 * shards_count as u64;
         let mut shards = Vec::with_capacity(shards_count);
         for shard_index in 0..shards_count {
             let shard = Arc::new(Shard {
@@ -60,7 +64,7 @@ impl WorkerPool {
         Ok(WorkerPool {
             shards,
             seed: AtomicUsize::new(0),
-            queue_requests_max,
+            queue_requests_max: effective_queue_max,
         })
     }
 

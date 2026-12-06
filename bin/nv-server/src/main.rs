@@ -1,6 +1,7 @@
 mod collect;
 mod mirror;
 mod pool;
+mod readcache;
 mod segments;
 mod tier;
 
@@ -14,7 +15,8 @@ use nanoversion_protocol::{
 };
 use nanoversion_stores::address::Credentials;
 use nanoversion_stores::{AnyStore, Cached};
-use pool::Pooled;
+use pool::{Pooled, WORKER_QUEUE_REQUESTS_MIN};
+use readcache::{READ_CACHE_BYTES_DEFAULT, ReadCache, ReadCached};
 use segments::SegmentCache;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,7 +26,7 @@ const USAGE: &str = "usage:
   nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
     [--event-loops N] [--workers N] [--server-mode events|threads] [--connections-max N] [--connections-pending N] [--idle-timeout-ms N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
     [--peers URL,URL,... (--peer-index I | --advertise URL): every serve process lists all of them in one order; a land for a ref
-     another one owns (FNV-1a of the ref name mod N) is forwarded to it, with NV_PEER_TOKEN] [--pool-connections N] [--store-cache-bytes N (default 1 GiB over postgres, s3 and shards, else 0)]
+     another one owns (FNV-1a of the ref name mod N) is forwarded to it, with NV_PEER_TOKEN] [--pool-connections N] [--store-cache-bytes N (default 1 GiB over postgres, s3 and shards, else 0)] [--read-cache-bytes N (default 64 MiB)]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--event-loops N] [--workers N] [--idle-timeout-ms N]
   nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--event-loops N] [--workers N] [--idle-timeout-ms N]
   nv-server keygen [--id ID]
@@ -180,7 +182,14 @@ fn auth(flags: &BTreeMap<String, String>) -> Result<Option<Auth>, String> {
     }))
 }
 
-fn listen<H: Handler>(flags: &BTreeMap<String, String>, role: &str, handler: H, remote: bool) -> Result<(), String> {
+fn listen<H: Handler>(
+    flags: &BTreeMap<String, String>,
+    role: &str,
+    handler: H,
+    remote: bool,
+    read_cache: Option<Arc<ReadCache>>,
+    queue_requests_min: u64,
+) -> Result<(), String> {
     let (config, workers_count) = server_config(flags, remote)?;
     let server = Server::bind(required(flags, "listen")?, config).map_err(|error| format!("{error:?}"))?;
     let address = server.local_addr().map_err(|error| format!("{error:?}"))?;
@@ -195,8 +204,9 @@ fn listen<H: Handler>(flags: &BTreeMap<String, String>, role: &str, handler: H, 
     };
     match (flags.get("tls-cert"), flags.get("tls-key")) {
         (None, None) if !config.threads_per_connection => {
-            let pooled = Pooled::new(handler, workers_count, config.connections_pending_max)?;
-            let gate = Arc::new(Gate::new(pooled, auth, Limits::standard()));
+            let pooled = Pooled::new(handler, workers_count, config.connections_pending_max.max(queue_requests_min))?;
+            let cached = ReadCached::new(pooled, read_cache);
+            let gate = Arc::new(Gate::new(cached, auth, Limits::standard()));
             eprintln!(
                 "nv-server {role} listening on http://{address} ({mode}, {} loops, {workers_count} workers)",
                 config.workers_count
@@ -204,12 +214,14 @@ fn listen<H: Handler>(flags: &BTreeMap<String, String>, role: &str, handler: H, 
             server.serve(gate).map_err(|error| format!("{error:?}"))
         }
         (None, None) => {
-            let gate = Arc::new(Gate::new(handler, auth, Limits::standard()));
+            let cached = ReadCached::new(handler, read_cache);
+            let gate = Arc::new(Gate::new(cached, auth, Limits::standard()));
             eprintln!("nv-server {role} listening on http://{address} ({mode}, {workers_count} threads)");
             server.serve(gate).map_err(|error| format!("{error:?}"))
         }
         (Some(certificate), Some(key)) => {
-            let gate = Arc::new(Gate::new(handler, auth, Limits::standard()));
+            let cached = ReadCached::new(handler, read_cache);
+            let gate = Arc::new(Gate::new(cached, auth, Limits::standard()));
             serve_tls(server, gate, certificate, key, role, &address, &mode)
         }
         _ => Err("--tls-cert and --tls-key go together".to_string()),
@@ -363,12 +375,16 @@ fn serve(args: &[String]) -> Result<(), String> {
     if let Some(list) = flags.get("peers") {
         service = service.with_peers(peers(list, &flags)?);
     }
+    let read_cache_bytes = number(&flags, "read-cache-bytes", READ_CACHE_BYTES_DEFAULT)?;
+    let read_cache = (read_cache_bytes > 0).then(|| Arc::new(ReadCache::new(read_cache_bytes)));
     let handler = ServeHandler {
         service,
         counters: Counters::default(),
         limits,
+        read_cache: read_cache.clone(),
     };
-    listen(&flags, "serve", handler, remote)
+    let queue_requests_min = combiner.mailbox_lands_max.saturating_mul(2).max(WORKER_QUEUE_REQUESTS_MIN);
+    listen(&flags, "serve", handler, remote, read_cache, queue_requests_min)
 }
 
 const PEER_IDLE_CONNECTIONS_MAX: u64 = 1024;
@@ -463,13 +479,13 @@ fn tier(args: &[String], on_disk: bool) -> Result<(), String> {
             tier: Tier::new(cache, upstream, verify),
             limits,
         };
-        listen(&flags, "daemon", handler, true)
+        listen(&flags, "daemon", handler, true, None, WORKER_QUEUE_REQUESTS_MIN)
     } else {
         let handler = TierHandler {
             tier: Tier::new(MemoryCache::new(bytes_max), upstream, verify),
             limits,
         };
-        listen(&flags, "cache", handler, true)
+        listen(&flags, "cache", handler, true, None, WORKER_QUEUE_REQUESTS_MIN)
     }
 }
 
@@ -536,6 +552,7 @@ struct ServeHandler {
     service: RepoService<FramedStore<Cached<Generations<AnyStore>>>>,
     counters: Counters,
     limits: Limits,
+    read_cache: Option<Arc<ReadCache>>,
 }
 
 impl Handler for ServeHandler {
@@ -548,8 +565,19 @@ impl Handler for ServeHandler {
                 .as_ref()
                 .map(|combiner| combiner.stats.lines())
                 .unwrap_or_default();
+            let read_cache = self
+                .read_cache
+                .as_ref()
+                .map(|cache| {
+                    let stats = cache.stats();
+                    format!(
+                        "read_cache_objects {}\nread_cache_bytes {}\nread_cache_bytes_max {}\nread_cache_evictions {}\nread_cache_coalesced {}\n",
+                        stats.objects, stats.bytes, stats.bytes_max, stats.evictions, stats.coalesced
+                    )
+                })
+                .unwrap_or_default();
             return stats_response(format!(
-                "{}{lanes}store_objects {}
+                "{}{lanes}{read_cache}store_objects {}
 store_index_bytes {}
 store_segments {}
 store_refreshes {}
