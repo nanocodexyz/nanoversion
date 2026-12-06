@@ -38,7 +38,7 @@ nv clone http://127.0.0.1:8787 copy
 
 `npm run bench -- 128 160` drives the isolate's commit step and the Durable Object's `Combiner` under node with an in-memory bucket and prints lands/s, Durable Object and isolate time per land, batch sizes, R2 writes and bytes per land. `LATENCY_MS=30` delays every bucket call.
 
-`npm run load -- --url http://127.0.0.1:8787 --agents 64 --lands 20` drives a running Worker (wrangler dev or deployed, HTTP or HTTPS): agents write and land 2-file changes on a fresh ref (`bench/...`), then `--checkouts N` full checkouts walk the head's trees (`/v1/objects`) and fetch every blob (`--checkout-mode frames` batches `/v1/frames`, `get` fetches each `/v1/frame` to measure the Cache API). It prints JSON: lands/s, write latency p50/p90/p99, batches and packs, checkout throughput and cache tiers, cost counts per land (Durable Object requests, R2 class A/B, SQLite rows) and list-price dollars per million lands. `NV_TOKEN` sends a capability token, `CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET` a Cloudflare Access service token, `--header 'name: value'` anything else; `CF_API_TOKEN` and `CF_ACCOUNT_ID` add Worker and Durable Object CPU time and R2 operations from the GraphQL analytics API.
+`npm run load -- --url http://127.0.0.1:8787 --agents 64 --lands 20` drives a running Worker (wrangler dev or deployed, HTTP or HTTPS): agents write and land 2-file changes on a fresh ref (`bench/...`), then `--checkouts N` full checkouts walk the head's trees (`/v1/objects`) and fetch every blob (`--checkout-mode frames` batches `/v1/frames`, `get` fetches each `/v1/frame` to measure the Cache API, `pack` fetches `/v1/pack/changeset/{head}` and any subdirectory pack it leaves out). It prints JSON: lands/s, write latency p50/p90/p99, batches and packs, checkout throughput and cache tiers, cost counts per land (Durable Object requests, R2 class A/B, SQLite rows) and list-price dollars per million lands. `NV_TOKEN` sends a capability token, `CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET` a Cloudflare Access service token, `--header 'name: value'` anything else; `CF_API_TOKEN` and `CF_ACCOUNT_ID` add Worker and Durable Object CPU time and R2 operations from the GraphQL analytics API.
 
 `scripts/e2e-workers.sh` builds everything, starts `wrangler dev` with local R2 and Durable Object emulation, and runs clone, concurrent lands with server rebase, a same-line conflict, history and blame, a sparse clone and concurrent agents landing through `nv write`. `/v1/stats` reports the Durable Object's batches, rounds and cache and the isolate's counters.
 
@@ -80,6 +80,8 @@ Measure it:
 ```
 npm run load -- --url https://WORKER_HOST/load1 --agents 128 --lands 20 --seed-files 1000 --checkouts 100 --checkout-parallel 16
 npm run load -- --url https://WORKER_HOST/load2 --agents 16 --lands 10 --checkouts 50 --checkout-mode get
+npm run load -- --url https://WORKER_HOST/load3 --agents 16 --lands 10 --checkouts 2000 --checkout-parallel 64 --checkout-mode pack
+npm run load -- --url https://WORKER_HOST/load4 --agents 512 --refs 64 --lands 20
 ```
 
 ## Host ABI

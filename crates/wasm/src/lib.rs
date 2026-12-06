@@ -4,6 +4,7 @@ mod auth;
 mod codec;
 mod host;
 mod overlay;
+mod pack;
 mod round;
 mod shared;
 mod stack;
@@ -14,6 +15,7 @@ pub use auth::{AUTH_KEYS_BYTES_MAX, AUTHORIZATION_BYTES_MAX, EdgeAuth, authorize
 pub use codec::{decode_call, decode_outcome, encode_call, encode_outcome, namespace_code, namespace_of};
 pub use host::{Host, Lookup};
 pub use overlay::{DERIVED_KEYED_BY_CHANGESET, NOT_PREFETCHED, Overlay};
+pub use pack::{PACK_BLOB_BYTES_MAX, PACK_BYTES_MAX, PACK_INLINE_BYTES_MAX, PACK_PREFIX, pack, pack_target};
 pub use round::{ROUND_CALLS_MAX, ROUND_PATH, decode_calls, decode_responses, encode_calls, encode_responses};
 pub use shared::Shared;
 pub use step::{COMMITTED_HEADER, Call, EDGE_DECODED_CACHE_BYTES_MAX, EDGE_REPOS_MAX, Edge, Outcome, StepConfig, TRAIN_PATH, step};

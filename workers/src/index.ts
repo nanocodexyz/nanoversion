@@ -143,6 +143,7 @@ const worker = {
       const [, , , namespace, hex] = routed.path.split("/");
       if (isObjectPath(namespace, hex)) return objectGet(request, env, context, routed.repo, endpoint, namespace + "/" + hex, spent);
     }
+    if (request.method === "GET" && (endpoint === "pack" || endpoint === "root-tree")) return immutableGet(request, env, context, routed.repo, target, spent);
     const call: Call = { method: request.method, target, body: new Uint8Array(await request.arrayBuffer()) };
     if (request.method === "POST" && routed.path === "/v1/frames") return framesPost(env, routed.repo, call, spent);
     if (request.method === "POST" && routed.path === "/v1/write") return write(env, routed.repo, call, spent);
@@ -342,6 +343,24 @@ async function objectGet(request: Request, env: Env, context: ExecutionContext, 
     body = answer.body;
   }
   const response = new Response(body, { headers: { ...headers, ...costHeaders(spent) } });
+  context.waitUntil(edge.put(key, response.clone()));
+  return response;
+}
+
+async function immutableGet(request: Request, env: Env, context: ExecutionContext, repo: string, target: string, spent: Cost): Promise<Response> {
+  const edge = caches.default;
+  const key = new Request(new URL("/" + repo + target, request.url).toString());
+  const hit = await edge.match(key);
+  if (hit !== undefined) {
+    totals.edgeHits++;
+    const headers = new Headers(hit.headers);
+    headers.set("x-nv-cache", "edge");
+    return new Response(hit.body, { status: hit.status, headers });
+  }
+  spent.cache = "store";
+  const { answer } = await step(env, repo, { method: "GET", target, body: new Uint8Array(0) }, spent);
+  if (answer.status !== 200) return toResponse(answer, costHeaders(spent));
+  const response = toResponse(answer, { ...costHeaders(spent), "cache-control": IMMUTABLE });
   context.waitUntil(edge.put(key, response.clone()));
   return response;
 }

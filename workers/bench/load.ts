@@ -218,7 +218,60 @@ function decodeObjects(bytes: Uint8Array): (Uint8Array | null)[] {
   return out;
 }
 
+function decodePack(bytes: Uint8Array): Map<string, Uint8Array> {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = view.getUint32(0, true);
+  const out = new Map<string, Uint8Array>();
+  let offset = 4;
+  for (let index = 0; index < count; index++) {
+    const tag = bytes[offset];
+    const id = (tag === 3 ? "tree/" : "blob/") + hex(bytes.subarray(offset + 1, offset + 1 + HASH_BYTES));
+    const length = view.getUint32(offset + 1 + HASH_BYTES, true);
+    out.set(id, bytes.subarray(offset + 5 + HASH_BYTES, offset + 5 + HASH_BYTES + length));
+    offset += 5 + HASH_BYTES + length;
+  }
+  if (offset !== bytes.length) throw new Error("pack has trailing bytes");
+  return out;
+}
+
+async function checkoutPacks(opts: Options, head: Uint8Array): Promise<{ files: number; bytes: number }> {
+  const first = await call(opts, "GET", "/v1/pack/changeset/" + hex(head));
+  if (first.status !== 200) throw new Error("pack " + first.status);
+  const held = decodePack(first.body);
+  const [rootId] = held.keys();
+  if (rootId === undefined || !rootId.startsWith("tree/")) throw new Error("pack does not start with the root tree");
+  let level = [rootId.slice("tree/".length)];
+  let files = 0;
+  let bytes = 0;
+  while (level.length > 0) {
+    const absent = level.filter((tree) => !held.has("tree/" + tree));
+    const fetched = await Promise.all(absent.map((tree) => call(opts, "GET", "/v1/pack/tree/" + tree)));
+    for (const got of fetched) {
+      if (got.status !== 200) throw new Error("pack " + got.status);
+      for (const [id, value] of decodePack(got.body)) held.set(id, value);
+    }
+    const next: string[] = [];
+    const blobs: string[] = [];
+    for (const tree of level) {
+      for (const entry of decodeTree(held.get("tree/" + tree)!)) {
+        if (entry.directory) next.push(hex(entry.hash));
+        else blobs.push(hex(entry.hash));
+      }
+    }
+    const missing = blobs.filter((blob) => !held.has("blob/" + blob));
+    for (const got of await Promise.all(missing.map((blob) => call(opts, "GET", "/v1/frame/blob/" + blob)))) {
+      if (got.status !== 200) throw new Error("blob " + got.status);
+      bytes += got.body.length;
+    }
+    for (const blob of blobs) bytes += held.get("blob/" + blob)?.length ?? 0;
+    files += blobs.length;
+    level = next;
+  }
+  return { files, bytes };
+}
+
 async function checkout(opts: Options, head: Uint8Array): Promise<{ files: number; bytes: number }> {
+  if (opts.checkoutMode === "pack") return checkoutPacks(opts, head);
   const root = await call(opts, "GET", "/v1/root-tree/" + hex(head));
   if (root.status !== 200) throw new Error("root-tree " + root.status);
   let level: Uint8Array[] = [root.body.slice(0, HASH_BYTES)];

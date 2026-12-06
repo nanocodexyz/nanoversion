@@ -71,6 +71,11 @@ start=$(millis)
 echo "full clone b (warm): $(( $(millis) - start )) ms"
 [ "$(find "$WORK/a" -path "$WORK/a/.nv" -prune -o -type f -print | wc -l)" -eq $((DIRS * FILES + 1)) ] || fail "clone a file count"
 [ -z "$(cd "$WORK/a" && "$NV" status)" ] || fail "fresh clone a is not clean"
+head_hex=$(curl -fs "$EDGE/v1/ref/main" | tail -c 32 | od -An -tx1 | tr -d ' \n')
+pack_bytes=$(curl -fs "$EDGE/v1/pack/changeset/$head_hex" | wc -c)
+[ "$pack_bytes" -gt $((DIRS * FILES * 40)) ] || fail "pack of main is $pack_bytes bytes"
+curl -fs -D - -o /dev/null "$EDGE/v1/pack/changeset/$head_hex" | grep -qi '^x-nv-cache: edge' || fail "second pack GET missed the edge cache"
+echo "GET /v1/pack/changeset/{main}: $pack_bytes bytes, the second from the edge cache"
 
 cd "$WORK/a"
 echo "a edit" >>src/d1/f1.txt

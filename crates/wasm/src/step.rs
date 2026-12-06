@@ -1,5 +1,6 @@
 use crate::host::Host;
 use crate::overlay::{NOT_PREFETCHED, Needs, Overlay};
+use crate::pack::{PACK_PREFIX, pack, pack_target};
 use crate::round::{ROUND_PATH, decode_calls, encode_responses, round};
 use crate::shared::Shared;
 use crate::stack::Stacks;
@@ -190,6 +191,12 @@ impl<H: Host> Edge<H> {
             }
         } else if request.method == "POST" && request.path() == TRAIN_PATH {
             train_dictionary(&store, &request.body, config)
+        } else if request.method == "GET" && request.path().starts_with(PACK_PREFIX) {
+            prefetch(overlay, pack_target(request.path()).into_iter(), config);
+            if overlay.needs_count() > 0 {
+                return Outcome::Need(overlay.needs());
+            }
+            pack(&service.repo, request.path())
         } else {
             prefetch(overlay, hints(&request, config), config);
             if overlay.needs_count() > 0 {
