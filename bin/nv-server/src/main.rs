@@ -1,8 +1,10 @@
+mod collect;
 mod mirror;
 mod segments;
 mod tier;
 
 use nanoversion_auth::{Claims, Keyring, Scope, hex_encode};
+use nanoversion_core::generation::Generations;
 use nanoversion_core::{Canary, Config, FramedConfig, FramedStore, Hash, Namespace, Refusal, Repo, StoreError};
 use nanoversion_http::{Handler, Request, Response, Server, ServerConfig};
 use nanoversion_protocol::{
@@ -30,7 +32,9 @@ const USAGE: &str = "usage:
   serve, cache and daemon take [--tls-cert PEM --tls-key PEM] to answer https
   nv-server mirror --from URL --to URL [--from-format framed|raw] [--to-format framed|raw] [--derive on|off]
     [--compress on|off] [--chain-steps N] [--delta-depth-max N] [--every SECONDS] [--changesets-max N]
-  mirror copies every ref and what it reaches from one store to another, once or every SECONDS";
+  mirror copies every ref and what it reaches from one store to another, once or every SECONDS
+  serve takes [--previous-store URL [--collect-every SECONDS] [--collect-passes N]] to collect garbage: it serves the
+    new --store, copies on read what it needs from the previous one, moves what the refs reach, then stops reading it";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -248,6 +252,13 @@ fn serve(args: &[String]) -> Result<(), String> {
     if config.log_index_entries_max == 0 {
         return Err("--log-index-entries-max must be at least 1".to_string());
     }
+    let previous = match flags.get("previous-store") {
+        Some(url) => {
+            Some(nanoversion_stores::open(url, &credentials, config.clone()).map_err(|error| format!("open previous store: {error:?}"))?)
+        }
+        None => None,
+    };
+    let collecting = previous.is_some();
     let store =
         nanoversion_stores::open(required(&flags, "store")?, &credentials, config).map_err(|error| format!("open store: {error:?}"))?;
     let usage = store.log_usage();
@@ -262,7 +273,15 @@ fn serve(args: &[String]) -> Result<(), String> {
     }
     let remote = matches!(store, AnyStore::Postgres(_) | AnyStore::S3(_) | AnyStore::Sharded(_));
     let cache_bytes = number(&flags, "store-cache-bytes", if remote { STORE_CACHE_BYTES_DEFAULT } else { 0 })?;
-    let store = FramedStore::open(Cached::new(store, cache_bytes), framed).map_err(|error| format!("open framed store: {error:?}"))?;
+    let generations = collect::generations(store, previous)?;
+    if collecting {
+        let every = std::time::Duration::from_secs(number(&flags, "collect-every", 10)?);
+        let passes = number(&flags, "collect-passes", 2)?;
+        let (handle, framed) = (generations.clone(), framed.clone());
+        std::thread::spawn(move || collect::collect(handle, framed, every, passes));
+    }
+    let store =
+        FramedStore::open(Cached::new(generations, cache_bytes), framed).map_err(|error| format!("open framed store: {error:?}"))?;
     nanoversion_core::hash::check_scheme(&store).map_err(|refusal| format!("open store: {refusal:?}"))?;
     let limits = Limits::standard();
     let mut service = RepoService::new(Repo::new(store, Config::standard()), limits);
@@ -379,7 +398,7 @@ impl<O: ObjectSource> ObjectSource for Counted<'_, O> {
 }
 
 struct ServeHandler {
-    service: RepoService<FramedStore<Cached<AnyStore>>>,
+    service: RepoService<FramedStore<Cached<Generations<AnyStore>>>>,
     counters: Counters,
     limits: Limits,
 }
@@ -387,7 +406,7 @@ struct ServeHandler {
 impl Handler for ServeHandler {
     fn handle(&self, request: Request) -> Response {
         if request.method == "GET" && request.path() == "/v1/stats" {
-            let usage = self.service.repo.store.inner.inner.log_usage();
+            let usage = self.service.repo.store.inner.inner.young().log_usage();
             return stats_response(format!(
                 "{}store_objects {}
 store_index_bytes {}
