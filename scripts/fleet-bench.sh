@@ -220,7 +220,7 @@ rows = collections.defaultdict(list)
 for line in open(sys.argv[1]):
     row = json.loads(line)
     if "workload" in row:
-        rows[(row["servers"], row["total_agents"], row["workload"])].append(row)
+        rows[(row["servers"], row.get("total_agents", row["agents"]), row["workload"])].append(row)
 print("| servers | agents | workload | ops/s, all generators | p50 ms, worst | p99 ms, worst | contended | server CPU ms per 1k ops |")
 print("| --- | --- | --- | --- | --- | --- | --- | --- |")
 for (servers, agents, workload), group in sorted(rows.items()):
