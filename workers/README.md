@@ -52,3 +52,8 @@ npx wrangler deploy
 No bindings crate. The module exports `memory`, `nv_alloc(bytes)`, `nv_free(pointer, bytes)`, `nv_step(pointer, bytes)` and `nv_unavailable(pointer, bytes)`. A call is `u32 round, str method, str target, bytes body` (little-endian, strings and bytes prefixed with a u32 length); `nv_step` returns a pointer to a u32 length followed by an outcome: `0, u32 status, u32 headers, (str, str)*, bytes body` or `1, u32 count, (u32 namespace, 32-byte hash)*`, the objects it needs. The host frees it with `nv_free(pointer, 4 + length)`.
 
 Imports, module `nv`: `object_get(namespace, key) -> i64` (length, -1 not fetched yet, -2 absent) and `object_take(out)`; `object_put(namespace, key, bytes, length) -> i32` (0, or 1 when the key holds other bytes); `object_fresh(namespace, key) -> i32` (1 when the object exists only as this context's unflushed put); `ref_get(name, length, out) -> i32` (1, 0 none, -1 no refs here); `ref_cas(name, length, expected or 0, new) -> i32`; `ref_list(prefix, length) -> i64` and `ref_take(out)`. Namespaces: 1 blob, 2 changeset, 3 tree, 256 + kind for derived.
+
+
+## Auth (opt-in)
+
+Without the `NV_AUTH_KEYS` secret the Worker answers everyone. With it (`npx wrangler secret put NV_AUTH_KEYS`, value `id:hex` entries from `nv-server keygen`, comma-separated, the first signs and all verify) every request but `/v1/health` needs a capability token from `nv-server token --scope read|land|admin --repo NAME`, checked before routing by the `nv_authorize` export: input `str keys, str repo, u64 now_s, str authorization` followed by a call, output an empty frame when allowed or an outcome with the 401/403 refusal. The body is passed only for `/v1/write`, whose ref prefix it checks.

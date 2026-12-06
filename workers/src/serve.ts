@@ -7,6 +7,7 @@ export interface Env {
   REPOS: DurableObjectNamespace;
   CACHE_BYTES_MAX: string;
   REPO_CACHE_BYTES_MAX: string;
+  NV_AUTH_KEYS?: string;
 }
 
 export const DEFAULT_REPO = "default";

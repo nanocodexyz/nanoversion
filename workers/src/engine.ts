@@ -1,4 +1,4 @@
-import { decodeOutcome, decodeText, encodeCall, encodeRefs, namespaceName, sameBytes, toHex, type Outcome } from "./codec";
+import { decodeOutcome, decodeText, encodeCall, encodeRefs, namespaceName, sameBytes, toHex, type Answer, type Outcome } from "./codec";
 import { type Counters, type ObjectCache, type Pending } from "./objects";
 import { type RefOverlay } from "./refs";
 
@@ -23,6 +23,7 @@ interface Exports {
   nv_free(pointer: number, bytes: number): void;
   nv_step(pointer: number, bytes: number): number;
   nv_unavailable(pointer: number, bytes: number): number;
+  nv_authorize(pointer: number, bytes: number): number;
 }
 
 export class Engine {
@@ -51,7 +52,15 @@ export class Engine {
     return decodeOutcome(this.call("nv_unavailable", new TextEncoder().encode(message)));
   }
 
-  private call(name: "nv_step" | "nv_unavailable", input: Uint8Array): Uint8Array {
+  authorize(input: Uint8Array): Answer | null {
+    const out = this.call("nv_authorize", input);
+    if (out.length === 0) return null;
+    const outcome = decodeOutcome(out);
+    if (outcome.kind !== "response") throw new Error("authorize asked for objects");
+    return outcome.answer;
+  }
+
+  private call(name: "nv_step" | "nv_unavailable" | "nv_authorize", input: Uint8Array): Uint8Array {
     const pointer = this.exports.nv_alloc(input.length);
     this.memory().set(input, pointer);
     const out = this.exports[name](pointer, input.length);

@@ -3,6 +3,8 @@ import { ObjectCache, counters } from "./objects";
 import { type Env, dropEngine, engines, route, toResponse } from "./serve";
 import { type Call, flush, newContext, objectKey, run, unavailable } from "./steps";
 
+import { authorize } from "./auth";
+
 export { RepoObject } from "./repo";
 
 const IMMUTABLE = "public, max-age=31536000, immutable";
@@ -27,6 +29,8 @@ export default {
     totals.requests++;
     const endpoint = routed.path.split("/")[2] ?? "";
     if (endpoint === "edge") return new Response("internal endpoint", { status: 404 });
+    const refused = await authorize(engines(), env.NV_AUTH_KEYS, routed.repo, request, routed.path + url.search, endpoint);
+    if (refused !== null) return refused;
     if (REPO_ENDPOINTS[request.method]?.has(endpoint)) {
       const stub = env.REPOS.get(env.REPOS.idFromName(routed.repo));
       const forwarded = await stub.fetch(new Request(request.url.replace(url.pathname, "/" + routed.repo + routed.path), request));
