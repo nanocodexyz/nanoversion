@@ -5,7 +5,8 @@ import { DICTIONARY_REF, RefOverlay } from "./refs";
 import { type Bucket, type Call, type Engines, type Held, type Lookaside, newContext, run, unavailable } from "./steps";
 import { Histogram, type LandTiming } from "./timing";
 
-export const BATCH_CALLS_MAX = 128;
+export const BATCH_CALLS_MAX = 256;
+export const BATCH_WAIT_MS = 2;
 export const PIPELINE_BATCHES_MAX = 8;
 export const ROUND_PATH = "/v1/edge/round";
 export const TRAIN_PATH = "/v1/edge/train";
@@ -72,6 +73,7 @@ export class Combiner {
   private trained: Uint8Array | null = null;
   private queue: Queued[] = [];
   private draining = false;
+  private batchWake: (() => void) | null = null;
   private chain: Promise<void> = Promise.resolve();
   private commits = new Set<Promise<void>>();
   private generation = 0;
@@ -106,8 +108,23 @@ export class Combiner {
   submitTimed(call: Call, seeds: Seed[] = []): Promise<{ answer: Answer; timing: LandTiming | null }> {
     return new Promise((resolve) => {
       this.queue.push({ ...call, seeds, queuedMs: performance.now(), resolve: (answer, timing) => resolve({ answer, timing }) });
+      if (this.batchWake !== null && this.queue.length >= BATCH_CALLS_MAX) this.batchWake();
       if (!this.draining) void this.drain();
     });
+  }
+
+  submitBatch(calls: Call[]): Promise<{ answer: Answer; timing: LandTiming | null }[]> {
+    if (calls.length === 0) return Promise.resolve([]);
+    const queuedMs = performance.now();
+    const promises = calls.map(
+      (call) =>
+        new Promise<{ answer: Answer; timing: LandTiming | null }>((resolve) => {
+          this.queue.push({ ...call, seeds: [], queuedMs, resolve: (answer, timing) => resolve({ answer, timing }) });
+        }),
+    );
+    if (this.batchWake !== null && this.queue.length >= BATCH_CALLS_MAX) this.batchWake();
+    if (!this.draining) void this.drain();
+    return Promise.all(promises);
   }
 
   adopt(dictionary: Uint8Array): void {
@@ -177,13 +194,28 @@ export class Combiner {
           await this.combine([], TRAIN_PATH, encodeWants(this.samples.ids));
           continue;
         }
-        if (this.queue.length < BATCH_CALLS_MAX) await new Promise((resolve) => setTimeout(resolve, 0));
+        if (this.queue.length < BATCH_CALLS_MAX) await this.waitForBatch();
         const batch = this.queue.splice(0, BATCH_CALLS_MAX);
         await this.combine(batch, ROUND_PATH, encodeCalls(batch));
       }
     } finally {
       this.draining = false;
     }
+  }
+
+  private waitForBatch(): Promise<void> {
+    if (this.queue.length >= BATCH_CALLS_MAX) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.batchWake = null;
+        resolve();
+      }, BATCH_WAIT_MS);
+      this.batchWake = () => {
+        clearTimeout(timer);
+        this.batchWake = null;
+        resolve();
+      };
+    });
   }
 
   private async combine(batch: Queued[], target: string, body: Uint8Array): Promise<void> {
@@ -247,7 +279,7 @@ export class Combiner {
       }
       if (overlay.changes.size > 0) this.storage.mirror(overlay.changes);
       if (overlay.changes.size > 0) this.onPublish?.(overlay.changes, batch, answers);
-      this.sample(objects.filter((object) => object.id.startsWith("tree/")).map((object) => [object.id, object.bytes.length]));
+      if (this.dictionary() === null && !this.samples.requested) this.sample(objects.filter((object) => object.id.startsWith("blob/") || object.id.startsWith("tree/")).map((object) => [object.id, object.bytes.length]));
     })();
     this.chain = commit.catch(() => {});
     const tracked = commit.then(

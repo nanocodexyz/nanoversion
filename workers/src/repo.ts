@@ -4,7 +4,7 @@ import { Combiner, type RepoStorage, type Seed } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
 import { type PackEntry, encodePack, indexPack } from "./pack";
 import { type EncodedIndex, INDEX_CACHED_PACKS_MAX, PackIndex, encodeIndex, findIn } from "./packindex";
-import { type Scope, laneName, scopeOf } from "./lanes";
+import { type Scope, laneName, laneOf, scopeOf } from "./lanes";
 import { DICTIONARY_REF } from "./refs";
 import { type Env, engines, route } from "./serve";
 import { type LandTiming } from "./timing";
@@ -14,7 +14,6 @@ import { LIVE_PATH, RepoLive, addStats, emptyStats } from "./ui/live";
 export const LEGACY_REF_PREFIX = "ref/";
 export const WARM_ROW_BYTES_MAX = 1024 * 1024;
 export const WARM_OBJECT_BYTES_MAX = 1024;
-export const MIRROR_INTERVAL_MS = 1000;
 export const LOG_SLOTS = 512;
 export const LOG_ROW_BYTES_MAX = 1536 * 1024;
 export const LOG_BYTES_MAX = 16 * 1024 * 1024;
@@ -43,6 +42,20 @@ export interface Landed {
   timing: LandTiming | null;
 }
 
+export interface Written {
+  answer: Answer;
+  dictionary: Uint8Array | null;
+  train: string[] | null;
+  timing: LandTiming | null;
+}
+
+export interface WrittenBatch {
+  answers: Answer[];
+  dictionary: Uint8Array | null;
+  train: string[] | null;
+  timings: (LandTiming | null)[];
+}
+
 const LANDED_CHANGESET_OFFSET = 1;
 const HASH_BYTES = 32;
 
@@ -50,7 +63,9 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 function buffer(bytes: Uint8Array): ArrayBuffer {
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? (bytes.buffer as ArrayBuffer)
+    : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
 }
 
 function own(bytes: Uint8Array): Uint8Array {
@@ -119,8 +134,6 @@ export class RepoObject extends DurableObject<Env> {
   private combiner: Combiner | null = null;
   private live: RepoLive | null = null;
   private warmed: Pending[] = [];
-  private mirrorPending = new Map<string, Uint8Array>();
-  private mirroring = false;
   private repo = "";
   private log = new Map<number, LogBatch>();
   private logObjects = new Map<string, Uint8Array>();
@@ -129,7 +142,8 @@ export class RepoObject extends DurableObject<Env> {
   private writes: Promise<void> = Promise.resolve();
   private brokenGeneration = -1;
   private flushing: Promise<void> | null = null;
-  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private alarmSet = false;
+  private lastSiblingLane: number | null = null;
   private index: PackIndex | null = null;
   private packIndexes = new Map<number, { key: string; index: EncodedIndex }>();
   private legacyIndex = false;
@@ -142,7 +156,7 @@ export class RepoObject extends DurableObject<Env> {
   private samplesUnwanted = false;
   private relayOut: LiveItem | null = null;
   private relayTimer: ReturnType<typeof setTimeout> | null = null;
-  readonly rpcs = { land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
+  readonly rpcs = { write: 0, writeBatch: 0, land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
   readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
@@ -176,11 +190,17 @@ export class RepoObject extends DurableObject<Env> {
         this.nextSeq = Math.max(this.nextSeq, row.seq + 1);
       }
       if (tables.has("wal")) {
-        for (const row of sql.exec<{ pack: ArrayBuffer }>("SELECT pack FROM wal ORDER BY seq").toArray()) this.append(new Uint8Array(row.pack), []);
+        for (const row of sql.exec<{ pack: ArrayBuffer }>("SELECT pack FROM wal ORDER BY seq").toArray()) {
+          const bytes = new Uint8Array(row.pack);
+          this.append(bytes, indexPack(bytes), []);
+        }
         sql.exec("DROP TABLE wal");
       }
       this.legacyIndex = tables.has("objects") && tables.has("packs");
-      if (this.log.size > 0) await state.storage.setAlarm(Date.now() + 1);
+      if (this.log.size > 0) {
+        this.alarmSet = true;
+        await state.storage.setAlarm(Date.now() + 1);
+      }
       for (const row of sql.exec<{ objects: ArrayBuffer }>("SELECT objects FROM warm ORDER BY seq")) this.warmed.push(...decodeWarm(new Uint8Array(row.objects)));
       sql.exec("DELETE FROM warm WHERE seq > 0");
       this.counts.warmLoaded = this.warmed.length;
@@ -225,27 +245,8 @@ export class RepoObject extends DurableObject<Env> {
     return {
       writeBatch: (objects, refs, generation) => this.writeBatch(objects, refs, generation),
       readIndexed: (ids) => this.readEverywhere(ids),
-      mirror: (changes) => {
-        if (this.env.MIRROR_REFS === "0") return;
-        for (const [name, hash] of changes) this.mirrorPending.set(name, hash);
-        if (!this.mirroring) this.ctx.waitUntil(this.mirror());
-      },
+      mirror: () => {},
     };
-  }
-
-  private async mirror(): Promise<void> {
-    this.mirroring = true;
-    try {
-      while (this.mirrorPending.size > 0) {
-        await new Promise((resolve) => setTimeout(resolve, MIRROR_INTERVAL_MS));
-        const batch = [...this.mirrorPending];
-        this.mirrorPending.clear();
-        await Promise.all(batch.map(([name, hash]) => this.env.OBJECTS.put(this.repo + "/refs/" + name, hash)));
-        this.counts.mirrorPuts += batch.length;
-      }
-    } finally {
-      this.mirroring = false;
-    }
   }
 
   private forwardSamples(samples: [string, number][]): void {
@@ -262,7 +263,9 @@ export class RepoObject extends DurableObject<Env> {
           await new Promise((resolve) => setTimeout(resolve, SAMPLES_FORWARD_MS));
           const scope = this.scope!;
           const taken = this.samplesOut.splice(0);
-          if (!(await this.stub(0).sample(scopeOf(scope.repo, scope.lanes, 0), taken))) this.samplesUnwanted = true;
+          const reply = await this.stub(0).sample(scopeOf(scope.repo, scope.lanes, 0), taken);
+          if (reply.train !== null) this.trainOffer = reply.train;
+          if (!reply.want) this.samplesUnwanted = true;
         }
       } catch {
         this.samplesOut = [];
@@ -330,12 +333,22 @@ export class RepoObject extends DurableObject<Env> {
     return this.laneCount;
   }
 
-  async sample(scope: Scope, samples: [string, number][]): Promise<boolean> {
+  private takeTrainOffer(combiner: Combiner): string[] | null {
+    if (combiner.dictionary() !== null) {
+      this.trainOffer = null;
+      return null;
+    }
+    const offer = this.trainOffer;
+    this.trainOffer = null;
+    return offer;
+  }
+
+  async sample(scope: Scope, samples: [string, number][]): Promise<{ want: boolean; train: string[] | null }> {
     this.counts.rpc++;
     this.rpcs.sample++;
     const combiner = this.open(scope);
     combiner.sample(samples);
-    return combiner.wantsSamples();
+    return { want: combiner.wantsSamples(), train: this.takeTrainOffer(combiner) };
   }
 
   async relay(scope: Scope, item: LiveItem): Promise<void> {
@@ -353,6 +366,29 @@ export class RepoObject extends DurableObject<Env> {
       combiner.adopt(hash);
       this.samplesUnwanted = true;
     }
+  }
+
+  async write(scope: Scope, body: Uint8Array): Promise<Written> {
+    this.counts.rpc++;
+    this.rpcs.write++;
+    const combiner = this.open(scope);
+    void this.adoptDictionary(combiner, scope).catch(() => {});
+    const { answer, timing } = await combiner.submitTimed({ method: "POST", target: "/v1/write", body });
+    return { answer, dictionary: combiner.dictionary(), train: this.takeTrainOffer(combiner), timing };
+  }
+
+  async writeBatchRpc(scope: Scope, bodies: Uint8Array[]): Promise<WrittenBatch> {
+    this.counts.rpc++;
+    this.rpcs.writeBatch++;
+    const combiner = this.open(scope);
+    void this.adoptDictionary(combiner, scope).catch(() => {});
+    const results = await combiner.submitBatch(bodies.map((body) => ({ method: "POST", target: "/v1/write", body })));
+    return {
+      answers: results.map((result) => result.answer),
+      dictionary: combiner.dictionary(),
+      train: this.takeTrainOffer(combiner),
+      timings: results.map((result) => result.timing),
+    };
   }
 
   async land(scope: Scope, target: string, seeds: Seed[], samples: [string, number][]): Promise<Landed> {
@@ -375,7 +411,7 @@ export class RepoObject extends DurableObject<Env> {
     this.counts.rpc++;
     this.rpcs.call++;
     const combiner = this.open(scope);
-    void this.adoptDictionary(combiner, scope).catch(() => {});
+    if (method !== "GET") void this.adoptDictionary(combiner, scope).catch(() => {});
     const call = { method, target, body };
     return method === "GET" ? combiner.read(call) : combiner.submit(call);
   }
@@ -387,7 +423,7 @@ export class RepoObject extends DurableObject<Env> {
     this.counts.walBytesMax = Math.max(this.counts.walBytesMax, this.logBytes);
   }
 
-  private append(bytes: Uint8Array, refs: [string, Uint8Array][]): void {
+  private append(bytes: Uint8Array, entries: PackEntry[], refs: [string, Uint8Array][]): void {
     if (this.log.size >= LOG_SLOTS) throw new Error("the log holds at most LOG_SLOTS unflushed batches");
     const seq = this.nextSeq++;
     this.ctx.storage.sql.exec(
@@ -399,7 +435,7 @@ export class RepoObject extends DurableObject<Env> {
     );
     this.counts.walRows++;
     this.counts.sqliteRows++;
-    this.remember({ seq, bytes, entries: indexPack(bytes), refs });
+    this.remember({ seq, bytes, entries, refs });
   }
 
   private writeBatch(objects: Pending[], refs: Map<string, Uint8Array>, generation: number): Promise<void> {
@@ -414,26 +450,21 @@ export class RepoObject extends DurableObject<Env> {
     if (generation === this.brokenGeneration) throw new Error("an earlier write of this generation failed");
     while (this.logBytes > LOG_BYTES_MAX || this.log.size >= LOG_SLOTS) await this.flush();
     let { bytes, offsets } = encodePack(objects);
+    let entries: PackEntry[] = objects.map((object, position) => ({ id: object.id, offset: offsets[position], length: object.bytes.length }));
     if (bytes.length > LOG_ROW_BYTES_MAX) {
-      await this.putPack(bytes, objects.map((object, position) => ({ id: object.id, offset: offsets[position], length: object.bytes.length })));
+      await this.putPack(bytes, entries);
       this.counts.directPacks++;
       bytes = new Uint8Array(0);
+      entries = [];
     }
     const wasEmpty = this.log.size === 0;
-    this.append(bytes, refs);
-    if (wasEmpty) void this.ctx.storage.setAlarm(Date.now() + FLUSH_INTERVAL_MS);
-    this.flushSoon();
-  }
-
-  private flushSoon(): void {
+    this.append(bytes, entries, refs);
     if (this.logBytes >= FLUSH_BYTES_MIN || this.log.size >= LOG_SLOTS / 2) {
       void this.flush();
-      return;
+    } else if (wasEmpty && !this.alarmSet) {
+      this.alarmSet = true;
+      void this.ctx.storage.setAlarm(Date.now() + FLUSH_INTERVAL_MS);
     }
-    this.flushTimer ??= setTimeout(() => {
-      this.flushTimer = null;
-      void this.flush();
-    }, FLUSH_INTERVAL_MS);
   }
 
   private async putPack(bytes: Uint8Array, entries: PackEntry[]): Promise<void> {
@@ -462,10 +493,6 @@ export class RepoObject extends DurableObject<Env> {
   }
 
   private flush(): Promise<void> {
-    if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
     this.flushing ??= this.flushLoop().finally(() => {
       this.flushing = null;
     });
@@ -489,20 +516,25 @@ export class RepoObject extends DurableObject<Env> {
         for (const entry of batch.entries) entries.push({ id: entry.id, offset: base + entry.offset, length: entry.length });
         base += batch.bytes.length;
       }
+      const refs = new Map<string, Uint8Array>();
+      for (const batch of taken) for (const [name, hash] of batch.refs) refs.set(name, hash);
       const started = Date.now();
       const key = this.repo + "/packs/" + crypto.randomUUID();
-      if (bytes > 0) {
+      const mirrorRefs = this.env.MIRROR_REFS !== "0";
+      const puts: Promise<unknown>[] = [];
+      if (bytes > 0) puts.push(this.env.OBJECTS.put(key, concat(taken.map((batch) => batch.bytes))));
+      if (mirrorRefs) for (const [name, hash] of refs) puts.push(this.env.OBJECTS.put(this.repo + "/refs/" + name, hash));
+      if (puts.length > 0) {
         try {
-          await this.env.OBJECTS.put(key, concat(taken.map((batch) => batch.bytes)));
+          await Promise.all(puts);
         } catch (error) {
           this.counts.flushFailures++;
           console.error("pack flush failed, retrying: " + String(error));
           await new Promise((resolve) => setTimeout(resolve, FLUSH_RETRY_MS));
           continue;
         }
+        if (mirrorRefs) this.counts.mirrorPuts += refs.size;
       }
-      const refs = new Map<string, Uint8Array>();
-      for (const batch of taken) for (const [name, hash] of batch.refs) refs.set(name, hash);
       const warm: Pending[] = [];
       for (let position = taken.length - 1; position >= 0; position--) {
         const batch = taken[position];
@@ -532,9 +564,13 @@ export class RepoObject extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    this.alarmSet = false;
     if (this.log.size === 0) return;
     await this.flush();
-    if (this.log.size > 0) await this.ctx.storage.setAlarm(Date.now() + FLUSH_INTERVAL_MS);
+    if (this.log.size > 0 && !this.alarmSet) {
+      this.alarmSet = true;
+      await this.ctx.storage.setAlarm(Date.now() + FLUSH_INTERVAL_MS);
+    }
   }
 
   private loadIndex(): PackIndex {
@@ -635,17 +671,37 @@ export class RepoObject extends DurableObject<Env> {
     const scope = this.scope;
     if (scope === null || scope.lanes === 1 || found.length === ids.length) return found;
     const have = new Set(found.map(([id]) => id));
-    const rest = ids.filter((id) => !have.has(id));
-    const others = Array.from({ length: scope.lanes }, (_, lane) => lane).filter((lane) => lane !== scope.lane);
-    const answers = await Promise.all(others.map((lane) => this.stub(lane).objects(scopeOf(scope.repo, scope.lanes, lane), rest, true)));
-    for (const answer of answers) {
-      for (const [id, bytes] of answer as [string, Uint8Array][]) {
+    let rest = ids.filter((id) => !have.has(id));
+    const tried = new Set<number>([scope.lane]);
+    const tryLane = async (lane: number): Promise<void> => {
+      if (tried.has(lane) || rest.length === 0) return;
+      tried.add(lane);
+      const answer = (await this.stub(lane).objects(scopeOf(scope.repo, scope.lanes, lane), rest, true)) as [string, Uint8Array][];
+      this.counts.siblingReads++;
+      if (answer.length === 0) return;
+      this.lastSiblingLane = lane;
+      for (const [id, bytes] of answer) {
+        if (have.has(id)) continue;
+        have.add(id);
+        found.push([id, bytes]);
+      }
+      rest = rest.filter((id) => !have.has(id));
+    };
+    if (this.lastSiblingLane !== null) await tryLane(this.lastSiblingLane);
+    if (rest.length > 0) await tryLane(laneOf("main", scope.lanes));
+    if (rest.length === 0) return found;
+    const others = Array.from({ length: scope.lanes }, (_, lane) => lane).filter((lane) => !tried.has(lane));
+    if (others.length === 0) return found;
+    const answers = await Promise.all(others.map(async (lane) => [lane, (await this.stub(lane).objects(scopeOf(scope.repo, scope.lanes, lane), rest, true)) as [string, Uint8Array][]] as const));
+    this.counts.siblingReads += others.length;
+    for (const [lane, answer] of answers) {
+      if (answer.length > 0) this.lastSiblingLane = lane;
+      for (const [id, bytes] of answer) {
         if (have.has(id)) continue;
         have.add(id);
         found.push([id, bytes]);
       }
     }
-    this.counts.siblingReads++;
     return found;
   }
 
