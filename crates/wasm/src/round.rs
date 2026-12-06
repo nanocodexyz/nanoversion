@@ -140,7 +140,7 @@ fn classify<H: Host>(service: &EdgeService<H>, call: Request) -> Classified {
 }
 
 fn classify_write<H: Host>(service: &EdgeService<H>, call: Request) -> Classified {
-    if WriteRequest::decode(&call.body, &service.limits).is_ok_and(|write| write.land.is_none()) {
+    if WriteRequest::land_ref(&call.body, &service.limits).is_ok_and(|land| land.is_none()) {
         return Classified::Answered(service.handle(call));
     }
     match commit_for_land(service, &call.body) {
@@ -188,9 +188,6 @@ fn land_all<H: Host>(
         }
         let rest = ready.split_off(ready.len().min(repo.config.land_batch_max as usize));
         let round = repo.land_round(name, ready, &mut log);
-        if let Some(job) = &round.history {
-            let _ = repo.derive_history(job);
-        }
         for ((index, _, _), result) in &round.finished {
             if let (Ok(LandOutcome::Landed { changeset, previous, .. }), Some(touched)) = (result, proposed.get(index)) {
                 landed.push((*previous, *changeset, touched.clone()));

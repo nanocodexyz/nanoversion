@@ -211,21 +211,24 @@ impl<H: Host> Edge<H> {
             if overlay.needs_count() > 0 {
                 return Outcome::Need(overlay.needs());
             }
-            let landing = WriteRequest::decode(&request.body, &config.limits).is_ok_and(|write| write.land.is_some());
-            match (request.method == "POST" && request.path() == COMMIT_PATH, landing) {
-                (true, true) => match commit_for_land(&service, &request.body) {
-                    Ok((id, name)) => Response::new(200, encode_committed(&id, &name))
-                        .with_header("content-type", BINARY_TYPE)
-                        .with_header(COMMITTED_HEADER, "1"),
-                    Err(refusal) => refusal_response(&refusal),
-                },
-                (true, false) => service.handle(Request {
-                    method: request.method,
-                    target: "/v1/write".to_string(),
-                    headers: Vec::new(),
-                    body: request.body,
-                }),
-                (false, _) => service.handle(request),
+            if request.method == "POST" && request.path() == COMMIT_PATH {
+                if WriteRequest::land_ref(&request.body, &config.limits).is_ok_and(|land| land.is_some()) {
+                    match commit_for_land(&service, &request.body) {
+                        Ok((id, name)) => Response::new(200, encode_committed(&id, &name))
+                            .with_header("content-type", BINARY_TYPE)
+                            .with_header(COMMITTED_HEADER, "1"),
+                        Err(refusal) => refusal_response(&refusal),
+                    }
+                } else {
+                    service.handle(Request {
+                        method: request.method,
+                        target: "/v1/write".to_string(),
+                        headers: Vec::new(),
+                        body: request.body,
+                    })
+                }
+            } else {
+                service.handle(request)
             }
         };
         let needs = overlay.needs();
@@ -322,9 +325,13 @@ fn hints_of(request: &Request, config: &StepConfig) -> Vec<(Namespace, Hash)> {
             Ok(changeset) => changeset_hints(&changeset),
             Err(_) => Vec::new(),
         },
-        ("POST", "write" | "edge") => match WriteRequest::decode(&request.body, &config.limits) {
-            Ok(write) => write.parent.map(|parent| (Namespace::Changeset, parent)).into_iter().collect(),
-            Err(_) => Vec::new(),
+        ("POST", "write" | "edge") => match request.body.first() {
+            Some(1) if request.body.len() >= 33 => {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&request.body[1..33]);
+                vec![(Namespace::Changeset, Hash(hash))]
+            }
+            _ => Vec::new(),
         },
         ("POST", "land") => changesets(rest.rsplit('/').next().unwrap_or_default()),
         ("POST", "rebase") | ("GET", "diff" | "merge-base" | "is-ancestor") => changesets(rest),
