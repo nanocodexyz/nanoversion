@@ -1,6 +1,6 @@
 import { type Answer, type Need } from "./codec";
 import { type Context, type Engine } from "./engine";
-import { FETCH_PARALLEL_MAX, type ObjectCache, type Pending, PUT_PARALLEL_MAX, counters, parallel } from "./objects";
+import { type CacheView, FETCH_PARALLEL_MAX, type Pending, PUT_PARALLEL_MAX, counters, parallel } from "./objects";
 import { type HostRefs } from "./refs";
 
 export interface Bucket {
@@ -24,7 +24,7 @@ export interface Held {
 export type Lookaside = (ids: string[]) => Promise<[string, Uint8Array][]>;
 
 
-export function newContext(repo: string, cache: ObjectCache, refs: HostRefs, inflight: Held | null = null): Context {
+export function newContext(repo: string, cache: CacheView, refs: HostRefs, inflight: Held | null = null): Context {
   return { repo, cache, fetched: new Map(), absent: new Set(), pending: new Map(), inflight, index: null, fresh: new Set(), refs, counters: counters() };
 }
 

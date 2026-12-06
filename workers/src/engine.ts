@@ -1,5 +1,5 @@
 import { decodeOutcome, decodeText, encodeCall, encodeRefs, namespaceName, sameBytes, toHex, type Answer, type Outcome } from "./codec";
-import { type Counters, type ObjectCache, type Pending } from "./objects";
+import { type CacheView, type Counters, type Pending } from "./objects";
 import { type HostRefs } from "./refs";
 import { type Held, type Lookaside } from "./steps";
 
@@ -10,7 +10,7 @@ const HASH_BYTES = 32;
 
 export interface Context {
   repo: string;
-  cache: ObjectCache;
+  cache: CacheView;
   fetched: Map<string, Uint8Array>;
   absent: Set<string>;
   pending: Map<string, Pending>;
@@ -28,6 +28,7 @@ interface Exports {
   nv_step(pointer: number, bytes: number): number;
   nv_unavailable(pointer: number, bytes: number): number;
   nv_reset(): void;
+  nv_select(pointer: number, bytes: number): void;
   nv_authorize(pointer: number, bytes: number): number;
 }
 
@@ -35,6 +36,7 @@ export class Engine {
   private exports: Exports;
   private context: Context | null = null;
   private staged: Uint8Array | null = null;
+  private selected: string | null = null;
 
   constructor(module: WebAssembly.Module) {
     const instance = new WebAssembly.Instance(module, { nv: this.imports() });
@@ -46,6 +48,14 @@ export class Engine {
     this.context = context;
     try {
       context.counters.steps++;
+      if (this.selected !== context.repo) {
+        const name = new TextEncoder().encode(context.repo);
+        const pointer = this.exports.nv_alloc(name.length);
+        this.memory().set(name, pointer);
+        this.exports.nv_select(pointer, name.length);
+        this.exports.nv_free(pointer, name.length);
+        this.selected = context.repo;
+      }
       const started = performance.now();
       const outcome = decodeOutcome(this.call("nv_step", encodeCall(round, method, target, body)));
       context.counters.stepMs += performance.now() - started;

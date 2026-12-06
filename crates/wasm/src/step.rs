@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 
 pub const TRAIN_PATH: &str = "/v1/edge/train";
 pub const COMMITTED_HEADER: &str = "x-nv-committed";
-pub const EDGE_DECODED_CACHE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+pub const EDGE_DECODED_CACHE_BYTES_MAX: u64 = 8 * 1024 * 1024;
+pub const EDGE_REPOS_MAX: usize = 4;
 pub const TRAIN_SAMPLES_MAX: u64 = 4096;
 
 type Store<H> = FramedStore<Overlay<Arc<H>>>;
@@ -71,7 +72,8 @@ pub struct Edge<H: Host> {
     pub config: StepConfig,
     host: Arc<H>,
     needs: Needs,
-    store: Mutex<Option<Arc<Store<H>>>>,
+    stores: Mutex<Vec<(String, Arc<Store<H>>)>>,
+    selected: Mutex<String>,
 }
 
 pub fn step<H: Host>(host: H, config: &StepConfig, call: Call) -> Outcome {
@@ -86,27 +88,44 @@ impl<H: Host> Edge<H> {
             config,
             host: Arc::new(host),
             needs: Arc::new(Mutex::new(BTreeSet::new())),
-            store: Mutex::new(None),
+            stores: Mutex::new(Vec::new()),
+            selected: Mutex::new(String::new()),
+        }
+    }
+
+    pub fn select(&self, repo: &str) {
+        let mut selected = self.selected.lock().expect("edge selected lock");
+        if *selected != repo {
+            *selected = repo.to_string();
         }
     }
 
     pub fn reset(&self) {
-        *self.store.lock().expect("edge store lock") = None;
+        self.stores.lock().expect("edge stores lock").clear();
     }
 
     fn open(&self) -> Result<Arc<Store<H>>, StoreError> {
-        let mut held = self.store.lock().expect("edge store lock");
-        if let Some(store) = held.as_ref() {
+        let repo = self.selected.lock().expect("edge selected lock").clone();
+        let mut stores = self.stores.lock().expect("edge stores lock");
+        if let Some(position) = stores.iter().position(|(name, _)| *name == repo) {
+            let entry = stores.remove(position);
+            let store = Arc::clone(&entry.1);
+            stores.push(entry);
+            drop(stores);
             store.inner.begin();
             if store.current_dictionary().is_none() {
-                adopt_dictionary(store)?;
+                adopt_dictionary(&store)?;
             }
-            return Ok(Arc::clone(store));
+            return Ok(store);
         }
         self.needs.lock().expect("needs lock").clear();
         let overlay = Overlay::with_needs(Arc::clone(&self.host), Arc::clone(&self.needs));
         let store = Arc::new(FramedStore::open(overlay, self.config.framed.clone())?);
-        *held = Some(Arc::clone(&store));
+        if stores.len() >= EDGE_REPOS_MAX {
+            stores.remove(0);
+        }
+        stores.push((repo, Arc::clone(&store)));
+        assert!(stores.len() <= EDGE_REPOS_MAX);
         Ok(store)
     }
 

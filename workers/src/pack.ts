@@ -55,9 +55,19 @@ export function encodePack(objects: Pending[]): { bytes: Uint8Array; offsets: nu
   return { bytes: out, offsets };
 }
 
+export interface PackEntry {
+  id: string;
+  offset: number;
+  length: number;
+}
+
 export function decodePack(bytes: Uint8Array): Pending[] {
+  return indexPack(bytes).map((entry) => ({ id: entry.id, bytes: bytes.slice(entry.offset, entry.offset + entry.length) }));
+}
+
+export function indexPack(bytes: Uint8Array): PackEntry[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const objects: Pending[] = [];
+  const objects: PackEntry[] = [];
   let offset = 0;
   while (offset + RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES <= bytes.length) {
     if (view.getUint32(offset, true) !== RECORD_MAGIC) throw new Error("pack record magic at " + offset);
@@ -69,7 +79,7 @@ export function decodePack(bytes: Uint8Array): Pending[] {
     const namespace = first === NAMESPACE_DERIVED_TAG ? "derived-" + bytes[offset + 9] : NAMESPACE_NAMES[first];
     if (namespace === undefined || namespace === "") throw new Error("pack record namespace at " + offset);
     const id = namespace + "/" + toHex(bytes.subarray(offset + 10, offset + 10 + HASH_BYTES));
-    objects.push({ id, bytes: bytes.slice(offset + RECORD_HEADER_BYTES, end) });
+    objects.push({ id, offset: offset + RECORD_HEADER_BYTES, length });
     offset = end + RECORD_TRAILER_BYTES;
   }
   if (offset !== bytes.length) throw new Error("pack has trailing bytes");

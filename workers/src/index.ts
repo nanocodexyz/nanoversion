@@ -1,5 +1,5 @@
 import { type Answer, BINARY_TYPE, concat, decodeCommitted, decodeWants, encodeObjects, frameIsSelfContained, fromHex, isObjectPath } from "./codec";
-import { ObjectCache, FETCH_PARALLEL_MAX, counters, parallel } from "./objects";
+import { type CacheView, ObjectCache, FETCH_PARALLEL_MAX, counters, parallel } from "./objects";
 import { DictionaryRef } from "./refs";
 import { type Env, dropEngine, engines, route, toResponse } from "./serve";
 import { type Call, type Lookaside, flush, newContext, objectKey, run, unavailable } from "./steps";
@@ -42,6 +42,10 @@ function cost(context: ExecutionContext): Cost {
 function isolateCache(env: Env): ObjectCache {
   cache ??= new ObjectCache(Number(env.CACHE_BYTES_MAX));
   return cache;
+}
+
+function repoCache(env: Env, repo: string): CacheView {
+  return isolateCache(env).scoped(repo + "/");
 }
 
 function repoStub(env: Env, repo: string): DurableObjectStub<import("./repo").RepoObject> {
@@ -116,13 +120,14 @@ export default worker;
 
 async function step(env: Env, repo: string, call: Call, spent: Cost): Promise<{ answer: Answer; context: ReturnType<typeof newContext> }> {
   const hash = call.method === "POST" ? await dictionaryOf(env, repo, spent) : dictionaries.get(repo)?.hash;
-  const context = newContext(repo, isolateCache(env), new DictionaryRef(hash));
+  const context = newContext(repo, repoCache(env, repo), new DictionaryRef(hash));
   context.index = lookaside(env, repo, spent);
   try {
     const answer = await run(engines, env.OBJECTS, context, call);
     await flush(env.OBJECTS, context);
     return { answer, context };
   } catch (error) {
+    console.error("edge step failed in " + repo + ": " + String(error));
     dropEngine();
     return { answer: unavailable(engines, "edge: " + String(error)), context };
   } finally {
@@ -139,12 +144,13 @@ async function stateless(env: Env, repo: string, call: Call, spent: Cost): Promi
 
 async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<Response> {
   const hash = await dictionaryOf(env, repo, spent);
-  const context = newContext(repo, isolateCache(env), new DictionaryRef(hash));
+  const context = newContext(repo, repoCache(env, repo), new DictionaryRef(hash));
   context.index = lookaside(env, repo, spent);
   let committed: Answer;
   try {
     committed = await run(engines, env.OBJECTS, context, { method: "POST", target: COMMIT_PATH, body: call.body });
   } catch (error) {
+    console.error("edge step failed in " + repo + ": " + String(error));
     dropEngine();
     return toResponse(unavailable(engines, "edge: " + String(error)), costHeaders(spent));
   }
@@ -164,14 +170,14 @@ async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<R
   totals.durableCalls++;
   const landed = await repoStub(env, repo).land(repo, "/v1/land/" + encodeURIComponent(changeset.ref) + "/" + changeset.hex, seeds, samples);
   learnDictionary(repo, landed.dictionary);
-  for (const object of landed.objects) isolateCache(env).set(object.id, object.bytes);
+  for (const object of landed.objects) repoCache(env, repo).set(object.id, object.bytes);
   if (landed.answer.status !== 200) return toResponse(landed.answer, costHeaders(spent));
   const body = concat([fromHex(changeset.hex), Uint8Array.of(1), landed.answer.body]);
   return new Response(body, { headers: { "content-type": BINARY_TYPE, ...costHeaders(spent) } });
 }
 
 async function framesOf(env: Env, repo: string, ids: string[], spent: Cost): Promise<Map<string, Uint8Array>> {
-  const held = isolateCache(env);
+  const held = repoCache(env, repo);
   const found = new Map<string, Uint8Array>();
   const missing: string[] = [];
   for (const id of new Set(ids)) {
@@ -239,7 +245,7 @@ function peeked(first: Uint8Array, reader: ReadableStreamDefaultReader<Uint8Arra
 }
 
 async function storedFrame(env: Env, repo: string, id: string, spent: Cost): Promise<BodyInit | null> {
-  const held = isolateCache(env).get(id);
+  const held = repoCache(env, repo).get(id);
   if (held !== undefined) {
     spent.cache = "isolate";
     totals.isolateHits++;
@@ -248,7 +254,7 @@ async function storedFrame(env: Env, repo: string, id: string, spent: Cost): Pro
   spent.cache = "store";
   const indexed = (await lookaside(env, repo, spent)([id]))[0]?.[1];
   if (indexed !== undefined) {
-    isolateCache(env).set(id, indexed);
+    repoCache(env, repo).set(id, indexed);
     return frameIsSelfContained(indexed) ? indexed : null;
   }
   const object = await env.OBJECTS.get(objectKey(repo, id));
@@ -257,7 +263,7 @@ async function storedFrame(env: Env, repo: string, id: string, spent: Cost): Pro
   if (object === null) return null;
   if (object.size <= FRAME_BUFFER_BYTES_MAX) {
     const bytes = new Uint8Array(await object.arrayBuffer());
-    isolateCache(env).set(id, bytes);
+    repoCache(env, repo).set(id, bytes);
     return frameIsSelfContained(bytes) ? bytes : null;
   }
   const reader = object.body.getReader();

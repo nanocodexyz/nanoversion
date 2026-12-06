@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { type Answer, concat, toHex } from "./codec";
 import { Combiner, type RepoStorage, type Seed } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
-import { encodePack } from "./pack";
+import { type PackEntry, encodePack, indexPack } from "./pack";
 import { type Env, engines, route } from "./serve";
 import { LIVE_PATH, RepoLive } from "./ui/live";
 
@@ -10,6 +10,16 @@ export const LEGACY_REF_PREFIX = "ref/";
 export const WARM_ROWS_MAX = 64;
 export const WARM_ROW_BYTES_MAX = 1024 * 1024;
 export const MIRROR_INTERVAL_MS = 1000;
+export const WAL_ROW_BYTES_MAX = 1536 * 1024;
+export const WAL_BYTES_MAX = 16 * 1024 * 1024;
+export const FLUSH_BYTES_MAX = 8 * 1024 * 1024;
+export const FLUSH_RETRY_MS = 1000;
+export const FLUSH_ALARM_MS = 5000;
+
+interface WalPack {
+  bytes: Uint8Array;
+  entries: PackEntry[];
+}
 
 export interface Landed {
   answer: Answer;
@@ -25,6 +35,10 @@ const decoder = new TextDecoder();
 
 function buffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+function own(bytes: Uint8Array): Uint8Array {
+  return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
 }
 
 function encodeWarm(objects: Pending[]): Uint8Array {
@@ -66,7 +80,11 @@ export class RepoObject extends DurableObject<Env> {
   private mirrorPending = new Map<string, Uint8Array>();
   private mirroring = false;
   private repo = "";
-  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0 };
+  private walPacks = new Map<number, WalPack>();
+  private walObjects = new Map<string, Uint8Array>();
+  private walBytes = 0;
+  private flushing: Promise<void> | null = null;
+  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
@@ -76,6 +94,11 @@ export class RepoObject extends DurableObject<Env> {
       sql.exec("CREATE TABLE IF NOT EXISTS warm (seq INTEGER PRIMARY KEY AUTOINCREMENT, objects BLOB NOT NULL)");
       sql.exec("CREATE TABLE IF NOT EXISTS packs (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE)");
       sql.exec("CREATE TABLE IF NOT EXISTS objects (id TEXT PRIMARY KEY, pack INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL) WITHOUT ROWID");
+      sql.exec("CREATE TABLE IF NOT EXISTS wal (seq INTEGER PRIMARY KEY AUTOINCREMENT, pack BLOB NOT NULL)");
+      sql.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      this.repo = sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'repo'").toArray()[0]?.value ?? "";
+      for (const row of sql.exec<{ seq: number; pack: ArrayBuffer }>("SELECT seq, pack FROM wal ORDER BY seq").toArray()) this.remember(row.seq, new Uint8Array(row.pack));
+      if (this.walPacks.size > 0) await state.storage.setAlarm(Date.now() + 1);
       for (const row of sql.exec<{ name: string; hash: ArrayBuffer }>("SELECT name, hash FROM refs")) this.refs.set(row.name, new Uint8Array(row.hash));
       if (this.refs.size === 0) {
         const legacy = await state.storage.list<Uint8Array>({ prefix: LEGACY_REF_PREFIX });
@@ -92,6 +115,10 @@ export class RepoObject extends DurableObject<Env> {
 
   private open(repo: string): Combiner {
     if (this.combiner !== null) return this.combiner;
+    if (this.repo !== repo) {
+      this.ctx.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('repo', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", repo);
+      this.counts.sqliteRows++;
+    }
     this.repo = repo;
     const cache = new ObjectCache(Number(this.env.REPO_CACHE_BYTES_MAX));
     for (const object of this.warmed) cache.set(object.id, object.bytes);
@@ -106,16 +133,7 @@ export class RepoObject extends DurableObject<Env> {
   private storage(): RepoStorage {
     const sql = this.ctx.storage.sql;
     return {
-      writePack: async (objects) => {
-        const key = this.repo + "/packs/" + crypto.randomUUID();
-        const { bytes, offsets } = encodePack(objects);
-        await this.env.OBJECTS.put(key, bytes);
-        const pack = sql.exec<{ seq: number }>("INSERT INTO packs (key) VALUES (?) RETURNING seq", key).one().seq;
-        this.counts.sqliteRows += 1 + objects.length;
-        objects.forEach((object, index) => {
-          sql.exec("INSERT OR IGNORE INTO objects (id, pack, offset, length) VALUES (?, ?, ?, ?)", object.id, pack, offsets[index], object.bytes.length);
-        });
-      },
+      writePack: (objects) => this.writePack(objects),
       readIndexed: (ids) => this.readIndexed(ids),
       publish: (changes) => {
         this.counts.sqliteRows += changes.size;
@@ -162,7 +180,7 @@ export class RepoObject extends DurableObject<Env> {
     if (answer.status === 200 && answer.body.length >= LANDED_CHANGESET_OFFSET + HASH_BYTES) {
       const id = "changeset/" + toHex(answer.body.subarray(LANDED_CHANGESET_OFFSET, LANDED_CHANGESET_OFFSET + HASH_BYTES));
       const bytes = combiner.object(id);
-      if (bytes !== undefined) objects.push({ id, bytes });
+      if (bytes !== undefined) objects.push({ id, bytes: own(bytes) });
     }
     return { answer, dictionary: combiner.dictionary(), objects };
   }
@@ -174,9 +192,124 @@ export class RepoObject extends DurableObject<Env> {
     return method === "GET" ? combiner.read(call) : combiner.submit(call);
   }
 
-  private async readIndexed(ids: string[]): Promise<[string, Uint8Array][]> {
+  private remember(seq: number, bytes: Uint8Array): void {
+    const entries = indexPack(bytes);
+    this.walPacks.set(seq, { bytes, entries });
+    for (const entry of entries) this.walObjects.set(entry.id, bytes.subarray(entry.offset, entry.offset + entry.length));
+    this.walBytes += bytes.length;
+    this.counts.walBytesMax = Math.max(this.counts.walBytesMax, this.walBytes);
+  }
+
+  private async writePack(objects: Pending[]): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    let chunk: Pending[] = [];
+    let chunkBytes = 0;
+    const chunks: Pending[][] = [];
+    for (const object of objects) {
+      if (chunk.length > 0 && chunkBytes + object.bytes.length > WAL_ROW_BYTES_MAX) {
+        chunks.push(chunk);
+        chunk = [];
+        chunkBytes = 0;
+      }
+      chunk.push(object);
+      chunkBytes += object.bytes.length + 64;
+    }
+    if (chunk.length > 0) chunks.push(chunk);
+    while (this.walBytes > WAL_BYTES_MAX) await this.flush();
+    const wasEmpty = this.walPacks.size === 0;
+    for (const part of chunks) {
+      const { bytes, offsets } = encodePack(part);
+      if (bytes.length > WAL_ROW_BYTES_MAX) {
+        await this.putPack(bytes, part.map((object, index) => ({ id: object.id, offset: offsets[index], length: object.bytes.length })));
+        this.counts.directPacks++;
+        continue;
+      }
+      const seq = sql.exec<{ seq: number }>("INSERT INTO wal (pack) VALUES (?) RETURNING seq", buffer(bytes)).one().seq;
+      this.counts.walRows++;
+      this.counts.sqliteRows++;
+      this.remember(seq, bytes);
+    }
+    if (wasEmpty && this.walPacks.size > 0) void this.ctx.storage.setAlarm(Date.now() + FLUSH_ALARM_MS);
+    void this.flush();
+  }
+
+  private async putPack(bytes: Uint8Array, entries: PackEntry[]): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const key = this.repo + "/packs/" + crypto.randomUUID();
+    await this.env.OBJECTS.put(key, bytes);
+    const pack = sql.exec<{ seq: number }>("INSERT INTO packs (key) VALUES (?) RETURNING seq", key).one().seq;
+    this.counts.sqliteRows += 1 + entries.length;
+    for (const entry of entries) sql.exec("INSERT OR IGNORE INTO objects (id, pack, offset, length) VALUES (?, ?, ?, ?)", entry.id, pack, entry.offset, entry.length);
+  }
+
+  private flush(): Promise<void> {
+    this.flushing ??= this.flushLoop().finally(() => {
+      this.flushing = null;
+    });
+    return this.flushing;
+  }
+
+  private async flushLoop(): Promise<void> {
+    const delay = Number(this.env.FLUSH_DELAY_MS ?? 0);
+    while (this.walPacks.size > 0) {
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      const taken: [number, WalPack][] = [];
+      let bytes = 0;
+      for (const entry of this.walPacks) {
+        if (taken.length > 0 && bytes + entry[1].bytes.length > FLUSH_BYTES_MAX) break;
+        taken.push(entry);
+        bytes += entry[1].bytes.length;
+      }
+      const entries: PackEntry[] = [];
+      let base = 0;
+      for (const [, pack] of taken) {
+        for (const entry of pack.entries) entries.push({ id: entry.id, offset: base + entry.offset, length: entry.length });
+        base += pack.bytes.length;
+      }
+      const started = Date.now();
+      try {
+        await this.putPack(concat(taken.map(([, pack]) => pack.bytes)), entries);
+      } catch (error) {
+        this.counts.flushFailures++;
+        console.error("pack flush failed, retrying: " + String(error));
+        await new Promise((resolve) => setTimeout(resolve, FLUSH_RETRY_MS));
+        continue;
+      }
+      const last = taken[taken.length - 1][0];
+      this.ctx.storage.sql.exec("DELETE FROM wal WHERE seq <= ?", last);
+      this.counts.sqliteRows += taken.length;
+      for (const [seq, pack] of taken) {
+        this.walPacks.delete(seq);
+        this.walBytes -= pack.bytes.length;
+        for (const entry of pack.entries) {
+          const held = this.walObjects.get(entry.id);
+          if (held !== undefined && held.buffer === pack.bytes.buffer) this.walObjects.delete(entry.id);
+        }
+      }
+      this.counts.flushes++;
+      this.counts.flushMs += Date.now() - started;
+    }
+  }
+
+  async alarm(): Promise<void> {
+    if (this.walPacks.size === 0) return;
+    await this.flush();
+    if (this.walPacks.size > 0) await this.ctx.storage.setAlarm(Date.now() + FLUSH_ALARM_MS);
+  }
+
+  private async readIndexed(wanted: string[]): Promise<[string, Uint8Array][]> {
     const sql = this.ctx.storage.sql;
     const packs = new Map<number, { id: string; offset: number; length: number }[]>();
+    const walFound: [string, Uint8Array][] = [];
+    const ids: string[] = [];
+    for (const id of wanted) {
+      const held = this.walObjects.get(id);
+      if (held === undefined) ids.push(id);
+      else {
+        walFound.push([id, held]);
+        this.counts.walHits++;
+      }
+    }
     for (const id of ids) {
       const row = sql.exec<{ pack: number; offset: number; length: number }>("SELECT pack, offset, length FROM objects WHERE id = ?", id).toArray()[0];
       if (row === undefined) continue;
@@ -185,7 +318,7 @@ export class RepoObject extends DurableObject<Env> {
       entries.push({ id, offset: row.offset, length: row.length });
       packs.set(row.pack, entries);
     }
-    const found: [string, Uint8Array][] = [];
+    const found: [string, Uint8Array][] = walFound;
     const started = Date.now();
     await Promise.all(
       [...packs].map(async ([pack, entries]) => {
@@ -215,7 +348,7 @@ export class RepoObject extends DurableObject<Env> {
       else rest.push(id);
     }
     if (rest.length > 0) found.push(...(await this.readIndexed(rest)));
-    return found;
+    return found.map(([id, bytes]) => [id, own(bytes)]);
   }
 
   async dictionary(repo: string): Promise<Uint8Array | null> {

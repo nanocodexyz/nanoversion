@@ -34,7 +34,12 @@ class Pool {
   }
 }
 
-export class ObjectCache {
+export interface CacheView {
+  get(id: string): Uint8Array | undefined;
+  set(id: string, bytes: Uint8Array): void;
+}
+
+export class ObjectCache implements CacheView {
   private small: Pool;
   private large: Pool;
   hits = 0;
@@ -52,6 +57,9 @@ export class ObjectCache {
   }
   set(id: string, bytes: Uint8Array): void {
     (bytes.length <= SMALL_OBJECT_BYTES_MAX ? this.small : this.large).set(id, bytes);
+  }
+  scoped(prefix: string): CacheView {
+    return { get: (id) => this.get(prefix + id), set: (id, bytes) => this.set(prefix + id, bytes) };
   }
   get size(): number {
     return this.small.size + this.large.size;

@@ -9,6 +9,7 @@ export interface Env {
   CACHE_BYTES_MAX: string;
   REPO_CACHE_BYTES_MAX: string;
   MIRROR_REFS?: string;
+  FLUSH_DELAY_MS?: string;
   NV_AUTH_KEYS?: string;
 }
 

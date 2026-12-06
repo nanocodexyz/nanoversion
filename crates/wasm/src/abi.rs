@@ -124,6 +124,12 @@ pub unsafe extern "C" fn nv_step(pointer: *const u8, bytes: u32) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_select(pointer: *const u8, bytes: u32) {
+    let input = unsafe { std::slice::from_raw_parts(pointer, bytes as usize) };
+    edge().select(&String::from_utf8_lossy(input));
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_reset() {
     edge().reset();
 }

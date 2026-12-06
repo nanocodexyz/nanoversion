@@ -134,6 +134,7 @@ export class Combiner {
           await this.combine([], TRAIN_PATH, encodeWants(this.samples.ids));
           continue;
         }
+        if (this.queue.length < BATCH_CALLS_MAX) await new Promise((resolve) => setTimeout(resolve, 0));
         const batch = this.queue.splice(0, BATCH_CALLS_MAX);
         await this.combine(batch, ROUND_PATH, encodeCalls(batch));
       }
@@ -238,6 +239,7 @@ export class Combiner {
   }
 
   private resolveFailed(batch: Queued[], error: unknown): void {
+    console.error("edge batch of " + batch.length + " calls failed in " + this.repo + ": " + String(error));
     const answer = unavailable(this.engines, "edge batch failed: " + String(error));
     for (const call of batch) call.resolve(answer);
   }
