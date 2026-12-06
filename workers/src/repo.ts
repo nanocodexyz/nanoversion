@@ -9,7 +9,7 @@ import { DICTIONARY_REF } from "./refs";
 import { type Env, engines, route } from "./serve";
 import { type LandTiming } from "./timing";
 import { type LiveItem } from "./ui/live";
-import { LIVE_PATH, RepoLive } from "./ui/live";
+import { LIVE_PATH, RepoLive, addStats, emptyStats } from "./ui/live";
 
 export const LEGACY_REF_PREFIX = "ref/";
 export const WARM_ROW_BYTES_MAX = 1024 * 1024;
@@ -274,8 +274,12 @@ export class RepoObject extends DurableObject<Env> {
 
   private relaySoon(item: LiveItem): void {
     const held = this.relayOut;
-    if (held === null) this.relayOut = { ...item, heads: { ...item.heads }, lands: [...item.lands] };
-    else {
+    if (held === null) {
+      const stats = emptyStats();
+      addStats(stats, item.stats ?? { ...emptyStats(), lands: item.lands.length + item.more });
+      this.relayOut = { ...item, heads: { ...item.heads }, lands: [...item.lands], stats };
+    } else {
+      addStats(held.stats!, item.stats ?? { ...emptyStats(), lands: item.lands.length + item.more });
       Object.assign(held.heads, item.heads);
       held.lands.push(...item.lands);
       held.more += item.more;
