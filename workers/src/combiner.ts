@@ -9,7 +9,7 @@ export const PIPELINE_BATCHES_MAX = 8;
 export const ROUND_PATH = "/v1/edge/round";
 export const TRAIN_PATH = "/v1/edge/train";
 export const TRAIN_CLASS_BYTES = 699_050;
-export const TRAIN_SAMPLES_MAX = 4096;
+export const TRAIN_CLASS_SAMPLES_MAX = 2048;
 export const WARM_OBJECT_BYTES_MAX = 1024;
 export const CREATED_CHANGESETS_MAX = 65536;
 
@@ -70,7 +70,7 @@ export class Combiner {
   private commits = new Set<Promise<void>>();
   private generation = 0;
   private created = new Set<string>();
-  private samples = { bytes: [0, 0], ids: [] as string[], requested: false };
+  private samples = { bytes: [0, 0], counts: [0, 0], ids: [] as string[], requested: false };
 
   constructor(
     private engines: Engines,
@@ -104,15 +104,17 @@ export class Combiner {
     if (this.dictionary() !== null || this.samples.requested) return;
     for (const [id, bytes] of objects) {
       const kind = id.startsWith("blob/") ? CLASS_BLOB : CLASS_OTHER;
-      if (this.samples.bytes[kind] >= TRAIN_CLASS_BYTES || this.samples.ids.length >= TRAIN_SAMPLES_MAX) continue;
+      if (this.samples.bytes[kind] >= TRAIN_CLASS_BYTES || this.samples.counts[kind] >= TRAIN_CLASS_SAMPLES_MAX) continue;
       this.samples.ids.push(id);
       this.samples.bytes[kind] += bytes;
+      this.samples.counts[kind]++;
     }
     if (this.trainReady() && !this.draining) void this.drain();
   }
 
   private trainReady(): boolean {
-    return this.dictionary() === null && !this.samples.requested && this.samples.bytes.every((bytes) => bytes >= TRAIN_CLASS_BYTES);
+    const full = (kind: number): boolean => this.samples.bytes[kind] >= TRAIN_CLASS_BYTES || this.samples.counts[kind] >= TRAIN_CLASS_SAMPLES_MAX;
+    return this.dictionary() === null && !this.samples.requested && full(CLASS_BLOB) && full(CLASS_OTHER);
   }
 
   async settled(): Promise<void> {

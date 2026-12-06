@@ -139,6 +139,14 @@ async function main(): Promise<void> {
   const phases = { commitMs: 0, flushMs: 0, landMs: 0 };
   const writeAndLand = async (body: Uint8Array) => {
     const context = newContext("bench", isolateCache, new DictionaryRef(combiner.dictionary() ?? undefined));
+    context.index = async (ids) => {
+      const found = ids.flatMap((wanted): [string, Uint8Array][] => {
+        const bytes = combiner.object(wanted) ?? index.get(wanted);
+        return bytes === undefined ? [] : [[wanted, bytes]];
+      });
+      await delay();
+      return found;
+    };
     let mark = performance.now();
     const committed = await run(() => isolate, bucket, context, { method: "POST", target: COMMIT_PATH, body });
     phases.commitMs += performance.now() - mark;
