@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["tls"]
+tls = ["nanoversion-http/tls"]
+
 [dependencies]
 nanoversion-auth = { path = "../../crates/auth" }
 nanoversion-core = { path = "../../crates/core" }

@@ -25,7 +25,8 @@ const USAGE: &str = "usage:
   serve also takes [--compress on|off]; cache and daemon take [--verify on|off] (default on for cache, off for daemon)
   serve, cache and daemon take [--repo NAME] [--auth on|off]: with keys in NV_AUTH_KEYS or --auth-keys FILE
     ('id:hex' entries, the first signs, all verify) every request but /v1/health needs a token of the right scope;
-    without keys a server listens only on loopback unless --auth off; cache and daemon send NV_TOKEN upstream
+    without keys (the default) a server is open to everyone; cache and daemon send NV_TOKEN upstream
+  serve, cache and daemon take [--tls-cert PEM --tls-key PEM] to answer https
   nv-server mirror --from URL --to URL [--from-format framed|raw] [--to-format framed|raw] [--derive on|off]
     [--compress on|off] [--chain-steps N] [--delta-depth-max N] [--every SECONDS] [--changesets-max N]
   mirror copies every ref and what it reaches from one store to another, once or every SECONDS";
@@ -111,31 +112,21 @@ fn keyring(flags: &BTreeMap<String, String>) -> Result<Option<Keyring>, String> 
         .transpose()
 }
 
-fn loopback(address: &std::net::SocketAddr) -> bool {
-    address.ip().is_loopback()
-}
-
-fn auth(flags: &BTreeMap<String, String>, address: &std::net::SocketAddr) -> Result<Option<Auth>, String> {
-    let enabled = switch(flags, "auth", true)?;
-    let keys = keyring(flags)?;
-    match (enabled, keys) {
-        (false, _) => Ok(None),
-        (true, Some(keyring)) => Ok(Some(Auth {
-            keyring,
-            repo: flags.get("repo").cloned().unwrap_or_else(|| REPO_DEFAULT.to_string()),
-            canary: Canary::None,
-        })),
-        (true, None) if loopback(address) => Ok(None),
-        (true, None) => Err(format!(
-            "{address} is not loopback and no auth keys are set: set NV_AUTH_KEYS or --auth-keys FILE, or pass --auth off"
-        )),
+fn auth(flags: &BTreeMap<String, String>) -> Result<Option<Auth>, String> {
+    if !switch(flags, "auth", true)? {
+        return Ok(None);
     }
+    Ok(keyring(flags)?.map(|keyring| Auth {
+        keyring,
+        repo: flags.get("repo").cloned().unwrap_or_else(|| REPO_DEFAULT.to_string()),
+        canary: Canary::None,
+    }))
 }
 
 fn listen<H: Handler>(flags: &BTreeMap<String, String>, role: &str, handler: H) -> Result<(), String> {
     let server = Server::bind(required(flags, "listen")?, server_config(flags)?).map_err(|error| format!("{error:?}"))?;
     let address = server.local_addr().map_err(|error| format!("{error:?}"))?;
-    let auth = auth(flags, &address)?;
+    let auth = auth(flags)?;
     let mode = match &auth {
         Some(auth) => format!(
             "tokens for repository {} with keys {:?}",
@@ -144,10 +135,43 @@ fn listen<H: Handler>(flags: &BTreeMap<String, String>, role: &str, handler: H) 
         ),
         None => "no auth".to_string(),
     };
-    eprintln!("nv-server {role} listening on http://{address} ({mode})");
-    server
-        .serve(Arc::new(Gate::new(handler, auth, Limits::standard())))
-        .map_err(|error| format!("{error:?}"))
+    let gate = Arc::new(Gate::new(handler, auth, Limits::standard()));
+    match (flags.get("tls-cert"), flags.get("tls-key")) {
+        (None, None) => {
+            eprintln!("nv-server {role} listening on http://{address} ({mode})");
+            server.serve(gate).map_err(|error| format!("{error:?}"))
+        }
+        (Some(certificate), Some(key)) => serve_tls(server, gate, certificate, key, role, &address, &mode),
+        _ => Err("--tls-cert and --tls-key go together".to_string()),
+    }
+}
+
+#[cfg(feature = "tls")]
+fn serve_tls<H: Handler>(
+    server: Server,
+    handler: Arc<H>,
+    certificate: &str,
+    key: &str,
+    role: &str,
+    address: &std::net::SocketAddr,
+    mode: &str,
+) -> Result<(), String> {
+    let config = nanoversion_http::tls::server_config(certificate, key).map_err(|error| format!("{error:?}"))?;
+    eprintln!("nv-server {role} listening on https://{address} ({mode})");
+    server.serve_tls(handler, config).map_err(|error| format!("{error:?}"))
+}
+
+#[cfg(not(feature = "tls"))]
+fn serve_tls<H: Handler>(
+    _server: Server,
+    _handler: Arc<H>,
+    _certificate: &str,
+    _key: &str,
+    _role: &str,
+    _address: &std::net::SocketAddr,
+    _mode: &str,
+) -> Result<(), String> {
+    Err("--tls-cert needs nv-server built with the tls feature".to_string())
 }
 
 fn keygen(args: &[String]) -> Result<(), String> {

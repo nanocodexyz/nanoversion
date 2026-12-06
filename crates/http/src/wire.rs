@@ -55,6 +55,7 @@ pub enum HttpError {
     Full { bound: &'static str, value: u64 },
     Deadline { bound: &'static str, value: u64 },
     Address { what: String },
+    Tls { what: String },
 }
 
 pub fn io_error(what: &'static str, error: std::io::Error) -> HttpError {

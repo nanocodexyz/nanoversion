@@ -1,3 +1,4 @@
+use crate::tls::{Roots, Stream};
 use crate::wire::{Framing, HttpError, Limits, Response, framing, header, io_error, read_body, read_head, write_message};
 use std::io::BufReader;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -27,10 +28,12 @@ impl ClientConfig {
 
 pub struct Client {
     authority: String,
+    tls_host: Option<String>,
+    proxy: Option<crate::proxy::Proxy>,
     base_path: String,
     config: ClientConfig,
     authorization: Option<String>,
-    idle: Mutex<Vec<BufReader<TcpStream>>>,
+    idle: Mutex<Vec<BufReader<Stream>>>,
 }
 
 struct Failure {
@@ -41,9 +44,15 @@ struct Failure {
 impl Client {
     pub fn new(url: &str, config: ClientConfig) -> Result<Client, HttpError> {
         assert!(config.connect_timeout_ms > 0 && config.read_timeout_ms > 0 && config.write_timeout_ms > 0);
-        let rest = url.strip_prefix("http://").ok_or_else(|| HttpError::Address {
-            what: format!("only http:// urls: {url}"),
-        })?;
+        let (rest, tls) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
+            (Some(rest), _) => (rest, false),
+            (None, Some(rest)) => (rest, true),
+            (None, None) => {
+                return Err(HttpError::Address {
+                    what: format!("only http:// and https:// urls: {url}"),
+                });
+            }
+        };
         let (authority, base_path) = match rest.find('/') {
             Some(index) => (&rest[..index], rest[index..].trim_end_matches('/')),
             None => (rest, ""),
@@ -53,13 +62,21 @@ impl Client {
                 what: format!("no host: {url}"),
             });
         }
-        let authority = if authority.contains(':') && !authority.ends_with(']') {
-            authority.to_string()
-        } else {
-            format!("{authority}:80")
+        let port_default = if tls { 443 } else { 80 };
+        let (host, authority) = match authority.rsplit_once(':') {
+            Some((host, port)) if !authority.ends_with(']') && !port.is_empty() => (host.to_string(), authority.to_string()),
+            _ => (authority.to_string(), format!("{authority}:{port_default}")),
         };
+        if tls && !crate::tls::available() {
+            return Err(HttpError::Tls {
+                what: format!("{url}: built without the tls feature"),
+            });
+        }
+        let proxy = crate::proxy::from_environment(&host, tls)?;
         Ok(Client {
             authority,
+            proxy,
+            tls_host: tls.then_some(host),
             base_path: base_path.to_string(),
             config,
             authorization: None,
@@ -119,23 +136,27 @@ impl Client {
         }
     }
 
-    fn release(&self, connection: BufReader<TcpStream>) {
+    fn release(&self, connection: BufReader<Stream>) {
         let mut idle = self.idle.lock().expect("client pool lock");
         if (idle.len() as u64) < self.config.idle_connections_max {
             idle.push(connection);
         }
     }
 
-    fn connect(&self) -> Result<BufReader<TcpStream>, HttpError> {
-        let addresses = self.authority.to_socket_addrs().map_err(|error| HttpError::Address {
-            what: format!("resolve {}: {error}", self.authority),
+    fn connect(&self) -> Result<BufReader<Stream>, HttpError> {
+        let dial = self
+            .proxy
+            .as_ref()
+            .map_or(self.authority.as_str(), |proxy| proxy.authority.as_str());
+        let addresses = dial.to_socket_addrs().map_err(|error| HttpError::Address {
+            what: format!("resolve {dial}: {error}"),
         })?;
         let mut last = HttpError::Address {
-            what: format!("no address for {}", self.authority),
+            what: format!("no address for {dial}"),
         };
         for address in addresses {
             match TcpStream::connect_timeout(&address, Duration::from_millis(self.config.connect_timeout_ms)) {
-                Ok(stream) => {
+                Ok(mut stream) => {
                     let read = Some(Duration::from_millis(self.config.read_timeout_ms));
                     let write = Some(Duration::from_millis(self.config.write_timeout_ms));
                     stream.set_read_timeout(read).map_err(|error| io_error("set read timeout", error))?;
@@ -143,6 +164,13 @@ impl Client {
                         .set_write_timeout(write)
                         .map_err(|error| io_error("set write timeout", error))?;
                     stream.set_nodelay(true).map_err(|error| io_error("set nodelay", error))?;
+                    if self.proxy.is_some() && self.tls_host.is_some() {
+                        crate::proxy::tunnel(&mut stream, &self.authority, &self.config.limits)?;
+                    }
+                    let stream = match &self.tls_host {
+                        Some(host) => crate::tls::connect(stream, host, &Roots::Default)?,
+                        None => Stream::Plain(stream),
+                    };
                     return Ok(BufReader::new(stream));
                 }
                 Err(error) => last = io_error("connect", error),
@@ -153,7 +181,7 @@ impl Client {
 
     fn exchange(
         &self,
-        connection: &mut BufReader<TcpStream>,
+        connection: &mut BufReader<Stream>,
         method: &str,
         target: &str,
         headers: &[(String, String)],
@@ -179,13 +207,16 @@ impl Client {
             all.push(("authorization".to_string(), value.clone()));
         }
         all.extend_from_slice(headers);
-        let start = format!("{method} {}{target} HTTP/1.1", self.base_path);
+        let start = match (&self.proxy, &self.tls_host) {
+            (Some(_), None) => format!("{method} http://{}{}{target} HTTP/1.1", self.authority, self.base_path),
+            _ => format!("{method} {}{target} HTTP/1.1", self.base_path),
+        };
         let length_header = !body.is_empty() || method == "POST" || method == "PUT";
         write_message(connection.get_mut(), &start, &all, body, length_header).map_err(|error| Failure { error, stale: true })?;
         self.read_response(connection, method == "HEAD")
     }
 
-    fn read_response(&self, connection: &mut BufReader<TcpStream>, head_only: bool) -> Result<(Response, bool), Failure> {
+    fn read_response(&self, connection: &mut BufReader<Stream>, head_only: bool) -> Result<(Response, bool), Failure> {
         let limits = &self.config.limits;
         let mut first = true;
         loop {

@@ -112,6 +112,15 @@ impl Server {
         })
     }
 
+    #[cfg(feature = "tls")]
+    pub fn serve_tls<H: Handler>(self, handler: Arc<H>, tls: Arc<rustls::ServerConfig>) -> Result<(), HttpError> {
+        self.serve_with(handler, move |stream, clock, config| {
+            let timed = Timed::new(stream, clock, config.read_timeout_ms, config.write_timeout_ms, config.limits.canary);
+            let connection = rustls::ServerConnection::new(Arc::clone(&tls)).ok()?;
+            Some(TlsSession(rustls::StreamOwned::new(connection, timed)))
+        })
+    }
+
     pub fn serve_with<H, S, F>(self, handler: Arc<H>, open: F) -> Result<(), HttpError>
     where
         H: Handler,
@@ -294,5 +303,38 @@ fn reason(status: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Status",
+    }
+}
+
+#[cfg(feature = "tls")]
+struct TlsSession(rustls::StreamOwned<rustls::ServerConnection, Timed<TcpStream>>);
+
+#[cfg(feature = "tls")]
+impl Read for TlsSession {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Write for TlsSession {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Session for TlsSession {
+    fn pace_read(&mut self, bound: &'static str, grace_ms: u64, bytes_per_s_min: u64) {
+        self.0.sock.pace_read(bound, grace_ms, bytes_per_s_min);
+    }
+    fn pace_write(&mut self, bound: &'static str, grace_ms: u64, bytes_per_s_min: u64) {
+        self.0.sock.pace_write(bound, grace_ms, bytes_per_s_min);
+    }
+    fn expired(&self) -> Option<&'static str> {
+        self.0.sock.expired()
     }
 }

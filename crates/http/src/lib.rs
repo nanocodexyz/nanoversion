@@ -1,6 +1,8 @@
 mod client;
+mod proxy;
 mod server;
 mod timed;
+pub mod tls;
 mod wire;
 
 pub use client::{Client, ClientConfig};
