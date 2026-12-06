@@ -5,6 +5,7 @@ mod cost;
 mod fanout;
 mod fleet;
 mod git;
+mod hash;
 mod lands;
 mod layer;
 mod measure;
@@ -30,10 +31,11 @@ use std::time::{Duration, Instant};
 pub type Fallible<T> = Result<T, String>;
 
 pub const TIER_BYTES_MAX: u64 = 8 << 30;
-pub const SECTIONS: [&str; 8] = ["lands", "rebase", "cost", "checkout", "agents", "scale", "fleet", "fanout"];
+pub const SECTIONS: [&str; 9] = ["lands", "rebase", "cost", "checkout", "agents", "scale", "fleet", "fanout", "hash"];
 pub const DEFAULT_SECTIONS: [&str; 5] = ["lands", "rebase", "cost", "checkout", "agents"];
 
-const USAGE: &str = "usage: nanoversion-bench [--markdown] [--framed] [--sections lands,rebase,cost,checkout,agents,scale,fleet,fanout]
+const USAGE: &str =
+    "usage: nanoversion-bench [--markdown] [--framed] [--sections lands,rebase,cost,checkout,agents,scale,fleet,fanout,hash]
   [--files 100000] [--history 10000] [--seed 1] [--work DIR]
   [--seconds 5] [--threads 1,8,32,128] [--server-workers 64]
   [--rebase-over 1,100,1000,10000] [--runs 5]
@@ -870,6 +872,9 @@ fn run(args: &[String]) -> Fallible<()> {
             label: &options.fleet_label,
             server_args: &options.fleet_server_args,
         })?);
+    }
+    if options.has("hash") {
+        tables.entry(13).or_default().push(hash::run(options.seed));
     }
     if options.has("fanout") {
         let binary = procs::sibling("nv-server")?;
