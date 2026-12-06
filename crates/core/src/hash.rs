@@ -1,5 +1,9 @@
 use crate::blake3;
+use crate::repo::Refusal;
+use crate::store::{Namespace, ObjectStore, RefStore};
 use std::fmt;
+
+pub const RESERVED_REF_PREFIX: &str = "nv/";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hash(pub [u8; 32]);
@@ -41,6 +45,25 @@ impl Hash {
         }
         Ok(Hash(out))
     }
+}
+
+pub fn check_scheme<S: ObjectStore + RefStore>(store: &S) -> Result<(), Refusal> {
+    let refs = store.list_refs("")?;
+    let Some((name, id)) = refs.iter().find(|(name, _)| !name.starts_with(RESERVED_REF_PREFIX)) else {
+        return Ok(());
+    };
+    let Some(bytes) = store.get(Namespace::Changeset, id)? else {
+        return Ok(());
+    };
+    if Hash::of(&bytes) != *id {
+        return Err(Refusal::Invalid {
+            what: format!(
+                "ref {name} names changeset {id} but its bytes do not hash to it with {}: the store was written with another object id scheme",
+                Hash::SCHEME
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {

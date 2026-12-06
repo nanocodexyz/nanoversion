@@ -262,6 +262,7 @@ fn serve(args: &[String]) -> Result<(), String> {
     let remote = matches!(store, AnyStore::Postgres(_) | AnyStore::S3(_) | AnyStore::Sharded(_));
     let cache_bytes = number(&flags, "store-cache-bytes", if remote { STORE_CACHE_BYTES_DEFAULT } else { 0 })?;
     let store = FramedStore::open(Cached::new(store, cache_bytes), framed).map_err(|error| format!("open framed store: {error:?}"))?;
+    nanoversion_core::hash::check_scheme(&store).map_err(|refusal| format!("open store: {refusal:?}"))?;
     let limits = Limits::standard();
     let mut service = RepoService::new(Repo::new(store, Config::standard()), limits);
     let mut combiner = CombinerConfig::standard();
