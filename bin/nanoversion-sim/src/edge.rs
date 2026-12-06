@@ -5,7 +5,7 @@ use nanoversion_core::codec::DecodeError;
 use nanoversion_core::frame::{decode, parse};
 use nanoversion_core::{Config, EntryKind, Hash, LandOutcome, Namespace, ObjectStore, RefStore, Refusal, Repo, StoreError, Tree};
 use nanoversion_http::Request;
-use nanoversion_protocol::wire::decode_land;
+use nanoversion_protocol::wire::{decode_hash, decode_land, decode_refs};
 use nanoversion_protocol::{decode_refusal, percent_encode};
 use nanoversion_wasm::{
     Call, DERIVED_KEYED_BY_CHANGESET, Edge as Instance, Host, Lookup, Outcome, PACK_BLOB_BYTES_MAX, PACK_INLINE_BYTES_MAX, PACK_PREFIX,
@@ -169,21 +169,54 @@ impl Edge {
         if !self.chance(EDGE_PACK_PER_MILLE) {
             return Ok(());
         }
+        let repo = Repo::new(Shared(Arc::clone(&store.memory)), self.config.repo.clone());
+        let expected_root = repo.root_tree(changeset).ok();
+        let root_target = format!("/v1/root-tree/{}", changeset.to_hex());
+        if let Ok(body) = self.drive(store, "GET", &root_target, Vec::new())? {
+            let got = decode_hash(&body).map_err(|error| format!("root-tree of {changeset:?}: {error:?}"))?;
+            if let Some(expected) = expected_root
+                && got != expected
+            {
+                return Err(format!("edge root-tree of {changeset:?} returned {got:?}, expected {expected:?}"));
+            }
+        }
         let target = format!("{PACK_PREFIX}changeset/{}", changeset.to_hex());
-        let Ok(body) = self.drive(store, "GET", &target, Vec::new())? else {
+        let Some(subtrees) = self.verify_pack(store, &repo, &target, expected_root)? else {
             return Ok(());
         };
-        let records = parse_pack(&body).map_err(|error| format!("pack of {changeset:?}: {error}"))?;
-        let Some((PACK_TAG_TREE, root, _)) = records.first() else {
-            return Err(format!("pack of {changeset:?} does not start with a tree"));
+        if let Some(subtree) = subtrees.first().copied().or(expected_root) {
+            let tree_target = format!("{PACK_PREFIX}tree/{}", subtree.to_hex());
+            let _ = self.verify_pack(store, &repo, &tree_target, Some(subtree))?;
+        }
+        if let Ok(body) = self.drive(store, "GET", "/v1/refs", Vec::new())? {
+            let listed = decode_refs(&body, &self.config.limits).map_err(|error| format!("edge refs: {error:?}"))?;
+            if let Ok(Some(main_head)) = store.memory.get_ref("main")
+                && !listed.iter().any(|(name, head)| name == "main" && *head == main_head)
+            {
+                return Err(format!("edge /v1/refs omits main at {main_head:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_pack(
+        &self,
+        store: &FaultStore,
+        repo: &Repo<Shared<nanoversion_core::FramedStore<nanoversion_core::MemoryStore>>>,
+        target: &str,
+        expected_root: Option<Hash>,
+    ) -> Result<Option<Vec<Hash>>, String> {
+        let Ok(body) = self.drive(store, "GET", target, Vec::new())? else {
+            return Ok(None);
         };
-        let repo = Repo::new(Shared(Arc::clone(&store.memory)), self.config.repo.clone());
-        if let Ok(expected) = repo.root_tree(changeset)
+        let records = parse_pack(&body).map_err(|error| format!("pack {target}: {error}"))?;
+        let Some((PACK_TAG_TREE, root, _)) = records.first() else {
+            return Err(format!("pack {target} does not start with a tree"));
+        };
+        if let Some(expected) = expected_root
             && expected != *root
         {
-            return Err(format!(
-                "pack of {changeset:?} starts at tree {root:?}, its root tree is {expected:?}"
-            ));
+            return Err(format!("pack {target} starts at tree {root:?}, expected {expected:?}"));
         }
         let mut held: BTreeMap<(u8, Hash), Vec<u8>> = BTreeMap::new();
         for (tag, hash, bytes) in &records {
@@ -198,27 +231,44 @@ impl Edge {
             held.insert((*tag, *hash), raw);
         }
         let mut trees = vec![*root];
+        let mut subtrees = Vec::new();
         while let Some(tree) = trees.pop() {
             let bytes = held
                 .get(&(PACK_TAG_TREE, tree))
-                .ok_or_else(|| format!("pack of {changeset:?} lacks inline tree {tree:?}"))?;
+                .ok_or_else(|| format!("pack {target} lacks inline tree {tree:?}"))?;
             let decoded =
                 Tree::decode(bytes, self.config.repo.tree_entries_max).ok_or_else(|| format!("pack tree {tree:?} does not decode"))?;
             for entry in decoded.entries {
                 match entry.kind {
-                    EntryKind::Directory if entry.bytes <= PACK_INLINE_BYTES_MAX => trees.push(entry.hash),
-                    EntryKind::File(_) if entry.bytes <= PACK_BLOB_BYTES_MAX && !held.contains_key(&(PACK_TAG_BLOB, entry.hash)) => {
-                        return Err(format!(
-                            "pack of {changeset:?} lacks blob {:?} of '{}'",
-                            entry.hash,
-                            entry.name.as_str()
-                        ));
+                    EntryKind::Directory => {
+                        subtrees.push(entry.hash);
+                        if entry.bytes <= PACK_INLINE_BYTES_MAX {
+                            trees.push(entry.hash);
+                        }
                     }
-                    _ => {}
+                    EntryKind::File(_) if entry.bytes <= PACK_BLOB_BYTES_MAX => {
+                        let Some(raw) = held.get(&(PACK_TAG_BLOB, entry.hash)) else {
+                            return Err(format!("pack {target} lacks blob {:?} of '{}'", entry.hash, entry.name.as_str()));
+                        };
+                        if raw.len() as u64 != entry.bytes {
+                            return Err(format!(
+                                "pack {target} blob {:?} has {} bytes, entry records {}",
+                                entry.hash,
+                                raw.len(),
+                                entry.bytes
+                            ));
+                        }
+                        if let Ok(expected) = repo.get_blob(&entry.hash)
+                            && raw != &expected
+                        {
+                            return Err(format!("pack {target} blob {:?} differs from store", entry.hash));
+                        }
+                    }
+                    EntryKind::File(_) => {}
                 }
             }
         }
-        Ok(())
+        Ok(Some(subtrees))
     }
 
     fn drive_round(&self, store: &FaultStore, land: Request) -> EdgeLand {

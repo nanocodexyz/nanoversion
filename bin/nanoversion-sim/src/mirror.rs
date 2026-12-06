@@ -2,10 +2,12 @@ use crate::fault::{FaultRates, FaultStore};
 use crate::prng::Prng;
 use crate::sim::{Checked, Invariant, Sim};
 use nanoversion_core::mirror::MIRROR_REF_PREFIX_SKIPPED;
-use nanoversion_core::{Canary, Config, EntryKind, FramedStore, Hash, Kind, MemoryStore, MirrorConfig, Namespace, RefStore, Repo};
+use nanoversion_core::{Canary, Config, EntryKind, FramedStore, Hash, Kind, MemoryStore, MirrorConfig, Namespace, Path, RefStore, Repo};
 use std::collections::BTreeMap;
 
 pub const MIRROR_SEED_MIX: u64 = 0x6E76_6D69_7272_6F72;
+
+type MirrorFiles = BTreeMap<String, (Kind, Hash, Vec<u8>)>;
 
 pub fn destination(seed: u64, config: &Config) -> Repo<FaultStore> {
     let mut prng = Prng::new(seed ^ MIRROR_SEED_MIX);
@@ -26,7 +28,7 @@ pub fn config(seed: u64) -> MirrorConfig {
     }
 }
 
-fn files(repo: &Repo<FaultStore>, head: &Hash) -> Result<BTreeMap<String, (Kind, Hash, u64)>, String> {
+fn files(repo: &Repo<FaultStore>, head: &Hash) -> Result<MirrorFiles, String> {
     let root = repo.root_tree(head).map_err(|refusal| format!("root_tree: {refusal:?}"))?;
     let mut out = BTreeMap::new();
     let mut stack = vec![(String::new(), root)];
@@ -40,9 +42,13 @@ fn files(repo: &Repo<FaultStore>, head: &Hash) -> Result<BTreeMap<String, (Kind,
             match entry.kind {
                 EntryKind::Directory => stack.push((name, entry.hash)),
                 EntryKind::File(kind) => {
-                    repo.get_blob(&entry.hash)
+                    let bytes = repo
+                        .get_blob(&entry.hash)
                         .map_err(|refusal| format!("blob of '{name}': {refusal:?}"))?;
-                    out.insert(name, (kind, entry.hash, entry.bytes));
+                    if bytes.len() as u64 != entry.bytes {
+                        return Err(format!("blob of '{name}' has {} bytes, entry records {}", bytes.len(), entry.bytes));
+                    }
+                    out.insert(name, (kind, entry.hash, bytes));
                 }
             }
         }
@@ -77,12 +83,18 @@ impl Sim {
             if mirrored != Some(*head) {
                 return Err(self.violation(Invariant::Mirror, format!("ref {name} is {head:?}, mirror has {mirrored:?}")));
             }
+            self.mirror
+                .root_tree(head)
+                .map_err(|refusal| self.violation(Invariant::Mirror, format!("root_tree of ref {name} {head:?}: {refusal:?}")))?;
+            self.mirror
+                .ancestry(head)
+                .map_err(|refusal| self.violation(Invariant::Mirror, format!("ancestry of ref {name} {head:?}: {refusal:?}")))?;
         }
         let head = self.head();
-        let expected: BTreeMap<String, (Kind, Hash, u64)> = self.snapshots[&head]
+        let expected: MirrorFiles = self.snapshots[&head]
             .files
             .iter()
-            .map(|(name, file)| (name.clone(), (file.kind, file.hash, file.bytes.len() as u64)))
+            .map(|(name, file)| (name.clone(), (file.kind, file.hash, file.bytes.as_ref().clone())))
             .collect();
         let mirrored =
             files(&self.mirror, &head).map_err(|what| self.violation(Invariant::Mirror, format!("mirror of {head:?}: {what}")))?;
@@ -92,9 +104,43 @@ impl Sim {
                 format!("mirror of {head:?} holds different files than the reference"),
             ));
         }
-        self.mirror
-            .ancestry(&head)
-            .map_err(|refusal| self.violation(Invariant::Mirror, format!("ancestry of {head:?} in the mirror: {refusal:?}")))?;
+        let limit = self.heads.len() as u64 + 1;
+        for name in expected.keys() {
+            let path = Path::new(name).expect("valid path");
+            let source_history = self
+                .repo
+                .history(&head, &path, limit)
+                .map_err(|refusal| self.violation(Invariant::Mirror, format!("source history of '{name}': {refusal:?}")))?;
+            let mirror_history = self
+                .mirror
+                .history(&head, &path, limit)
+                .map_err(|refusal| self.violation(Invariant::Mirror, format!("mirror history of '{name}': {refusal:?}")))?;
+            if mirror_history != source_history {
+                return Err(self.violation(
+                    Invariant::Mirror,
+                    format!("mirror history of '{name}' at {head:?} differs from source"),
+                ));
+            }
+            let source_blame = self
+                .repo
+                .blame(&head, &path)
+                .map_err(|refusal| self.violation(Invariant::Mirror, format!("source blame of '{name}': {refusal:?}")))?;
+            let mirror_blame = self
+                .mirror
+                .blame(&head, &path)
+                .map_err(|refusal| self.violation(Invariant::Mirror, format!("mirror blame of '{name}': {refusal:?}")))?;
+            if mirror_blame != source_blame {
+                return Err(self.violation(
+                    Invariant::Mirror,
+                    format!("mirror blame of '{name}' at {head:?} differs from source"),
+                ));
+            }
+        }
+        let again = nanoversion_core::mirror(&self.repo, &self.mirror, &self.mirror_config)
+            .map_err(|refusal| self.violation(Invariant::Mirror, format!("second mirror: {refusal:?}")))?;
+        if again.changesets != 0 || again.blobs != 0 || again.refs_moved != 0 {
+            return Err(self.violation(Invariant::Mirror, format!("idempotent mirror copied {again:?}")));
+        }
         Ok(())
     }
 }
