@@ -11,7 +11,7 @@ use nanoversion_http::{Client, ClientConfig, Poller, connect_nonblocking, take_s
 use nanoversion_protocol::{
     Edit, Limits, RemoteConfig, RemoteRepo, WriteBehind, WriteRequest, WriteResponse, Writers, decode_refusal, percent_encode, wire,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
@@ -34,8 +34,11 @@ const SERVER_WORKERS_LOCAL_MAX: u64 = 64;
 const SERVER_WORKERS_REMOTE_MIN: u64 = 32;
 const SERVER_WORKERS_REMOTE_MAX: u64 = 128;
 const CONNS_IDLE_TIMEOUT_MS: u64 = 600_000;
-const DRIVER_THREADS_MAX: u64 = 32;
-const DRIVER_THREADS_LOCAL_MAX: u64 = 16;
+const DRIVER_THREADS_MAX: u64 = 64;
+const DRIVER_THREADS_LOCAL_MAX: u64 = 48;
+const READ_PIPELINE_DEPTH_DEFAULT: usize = 16;
+const READ_PIPELINE_DEPTH_MAX: usize = 64;
+const READ_LATENCY_SAMPLE_MASK: u64 = 15;
 const POLLER_EVENTS_MAX: usize = 4096;
 const POLL_WAIT_MS: u64 = 5;
 const READ_SCRATCH_BYTES: usize = 64 * 1024;
@@ -1314,6 +1317,55 @@ struct ReadTargets {
     merge_base_target: String,
 }
 
+struct PreparedEndpointTargets {
+    blobs: Vec<Vec<u8>>,
+    diff: Vec<u8>,
+    merge_base: Vec<u8>,
+}
+
+fn format_get_request(endpoint: &Endpoint, target: &str, auth: Option<&str>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    let _ = write!(
+        &mut out,
+        "GET {}{target} HTTP/1.1\r\nhost: {}\r\n{}: {}\r\n",
+        endpoint.base_path,
+        endpoint.authority,
+        nanoversion_protocol::ID_HEADER,
+        Hash::SCHEME,
+    );
+    if let Some(auth) = auth {
+        let _ = write!(&mut out, "authorization: {auth}\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+fn prepare_read_targets(endpoints: &[Endpoint], targets: &ReadTargets, auth: Option<&str>) -> Vec<PreparedEndpointTargets> {
+    endpoints
+        .iter()
+        .map(|endpoint| PreparedEndpointTargets {
+            blobs: targets
+                .blob_targets
+                .iter()
+                .map(|target| format_get_request(endpoint, target, auth))
+                .collect(),
+            diff: format_get_request(endpoint, &targets.diff_target, auth),
+            merge_base: format_get_request(endpoint, &targets.merge_base_target, auth),
+        })
+        .collect()
+}
+
+fn read_pipeline_depth() -> usize {
+    match std::env::var("NV_READ_PIPELINE") {
+        Ok(text) if !text.is_empty() => text
+            .parse::<usize>()
+            .ok()
+            .filter(|&depth| depth > 0)
+            .map_or(READ_PIPELINE_DEPTH_DEFAULT, |depth| depth.min(READ_PIPELINE_DEPTH_MAX)),
+        _ => READ_PIPELINE_DEPTH_DEFAULT,
+    }
+}
+
 fn targets(plan: &FleetPlan, remote: &RemoteRepo) -> Fallible<ReadTargets> {
     let head = remote.get_ref(api::REF_MAIN).map_err(refused)?.ok_or("fleet: no main")?;
     let parent = remote
@@ -1341,14 +1393,223 @@ fn targets(plan: &FleetPlan, remote: &RemoteRepo) -> Fallible<ReadTargets> {
     })
 }
 
+fn find_header_end_fast(buf: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    while offset + 3 < buf.len() {
+        let rel = buf[offset..].iter().position(|&byte| byte == b'\r')?;
+        let pos = offset + rel;
+        if pos + 3 < buf.len() && buf[pos + 1] == b'\n' && buf[pos + 2] == b'\r' && buf[pos + 3] == b'\n' {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    let mut value = 0usize;
+    for &byte in &bytes[start..end] {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as usize)?;
+    }
+    Some(value)
+}
+
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+fn parse_read_head(buf: &[u8]) -> Result<Option<(u16, bool, usize, usize)>, String> {
+    let Some(pos) = find_header_end_fast(buf) else {
+        return Ok(None);
+    };
+    let head = &buf[..pos];
+    let first_end = head.iter().position(|&byte| byte == b'\r').unwrap_or(head.len());
+    let status_line = &head[..first_end];
+    if status_line.len() < 12 || !status_line.starts_with(b"HTTP/1.") || status_line[8] != b' ' {
+        return Err("bad status line".to_string());
+    }
+    let d0 = status_line[9];
+    let d1 = status_line[10];
+    let d2 = status_line[11];
+    if !(d0.is_ascii_digit() && d1.is_ascii_digit() && d2.is_ascii_digit()) {
+        return Err("bad status code".to_string());
+    }
+    let status = u16::from(d0 - b'0') * 100 + u16::from(d1 - b'0') * 10 + u16::from(d2 - b'0');
+    let mut keep_alive = status_line[7] == b'1';
+    let mut body_len = 0usize;
+    let mut cursor = if first_end + 2 <= head.len() { first_end + 2 } else { head.len() };
+    while cursor < head.len() {
+        let rest = &head[cursor..];
+        let line_end = rest.iter().position(|&byte| byte == b'\r').unwrap_or(rest.len());
+        let line = &rest[..line_end];
+        if line.len() > 15 && line[..15].eq_ignore_ascii_case(b"content-length:") {
+            body_len = parse_ascii_usize(&line[15..]).ok_or_else(|| "bad content-length".to_string())?;
+        } else if line.len() > 11
+            && line[..11].eq_ignore_ascii_case(b"connection:")
+            && trim_ascii(&line[11..]).eq_ignore_ascii_case(b"close")
+        {
+            keep_alive = false;
+        }
+        cursor += line_end + 2;
+    }
+    Ok(Some((status, keep_alive, pos + 4, body_len)))
+}
+
+struct ReadConn {
+    stream: TcpStream,
+    connected: bool,
+    readable: bool,
+    writable: bool,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    in_buf: Vec<u8>,
+    in_pos: usize,
+    in_flight: VecDeque<(u8, Instant)>,
+    pending_head: Option<(u16, bool, usize, usize)>,
+}
+
+impl ReadConn {
+    fn open(
+        endpoint: &Endpoint,
+        local: Option<SocketAddr>,
+        poller: &Poller,
+        token: u64,
+        pipeline_depth: usize,
+    ) -> Result<ReadConn, String> {
+        let stream = connect_nonblocking(endpoint.addr, local).map_err(|error| format!("connect: {error}"))?;
+        poller
+            .register(stream.as_raw_fd(), token)
+            .map_err(|error| format!("poller register: {error}"))?;
+        Ok(ReadConn {
+            stream,
+            connected: false,
+            readable: false,
+            writable: false,
+            out_buf: Vec::with_capacity(pipeline_depth * 192),
+            out_pos: 0,
+            in_buf: Vec::with_capacity(pipeline_depth * 1024),
+            in_pos: 0,
+            in_flight: VecDeque::with_capacity(pipeline_depth),
+            pending_head: None,
+        })
+    }
+
+    fn flush_write(&mut self) -> Result<(), ()> {
+        while self.writable && self.out_pos < self.out_buf.len() {
+            match (&self.stream).write(&self.out_buf[self.out_pos..]) {
+                Ok(0) => return Err(()),
+                Ok(count) => self.out_pos += count,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    self.writable = false;
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Err(()),
+            }
+        }
+        if self.out_pos == self.out_buf.len() {
+            self.out_buf.clear();
+            self.out_pos = 0;
+        } else if self.out_pos >= 8192 && self.out_pos * 2 >= self.out_buf.len() {
+            let remaining = self.out_buf.len() - self.out_pos;
+            self.out_buf.copy_within(self.out_pos.., 0);
+            self.out_buf.truncate(remaining);
+            self.out_pos = 0;
+        }
+        Ok(())
+    }
+
+    fn read_more(&mut self, scratch: &mut [u8]) -> Result<bool, ()> {
+        while self.readable {
+            match (&self.stream).read(scratch) {
+                Ok(0) => {
+                    self.readable = false;
+                    return Ok(true);
+                }
+                Ok(count) => self.in_buf.extend_from_slice(&scratch[..count]),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    self.readable = false;
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(false)
+    }
+
+    fn next_response(&mut self) -> Result<Option<(u16, bool)>, String> {
+        if self.pending_head.is_none() {
+            let avail = &self.in_buf[self.in_pos..];
+            if avail.is_empty() {
+                return Ok(None);
+            }
+            self.pending_head = parse_read_head(avail)?;
+        }
+        if let Some((status, keep_alive, head_end, body_len)) = self.pending_head {
+            let need = head_end + body_len;
+            if self.in_buf.len() - self.in_pos < need {
+                return Ok(None);
+            }
+            self.in_pos += need;
+            self.pending_head = None;
+            if self.in_pos == self.in_buf.len() {
+                self.in_buf.clear();
+                self.in_pos = 0;
+            } else if self.in_pos >= 16384 && self.in_pos * 2 >= self.in_buf.len() {
+                let remaining = self.in_buf.len() - self.in_pos;
+                self.in_buf.copy_within(self.in_pos.., 0);
+                self.in_buf.truncate(remaining);
+                self.in_pos = 0;
+            }
+            return Ok(Some((status, keep_alive)));
+        }
+        Ok(None)
+    }
+
+    fn unregister(self, poller: &Poller) -> TcpStream {
+        let _ = poller.unregister(self.stream.as_raw_fd());
+        self.stream
+    }
+}
+
+#[derive(Default)]
+struct ReadDriverStats {
+    counts: [u64; 3],
+    latencies_ms: Vec<f64>,
+    total: u64,
+    refusals: u64,
+}
+
 struct ReadAgent {
     global_id: u64,
     server_idx: usize,
-    conn: Option<AsyncConn>,
+    conn: Option<ReadConn>,
     generation: u32,
     rng: Rng,
     index: usize,
-    in_flight_begin: Option<Instant>,
     backoff_until: Option<Instant>,
     failures: u32,
     done: bool,
@@ -1370,104 +1631,149 @@ impl ReadAgent {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    fn enter_backoff(&mut self, refusals: &mut u64) {
-        *refusals += 1;
+    fn enter_backoff(&mut self, now: Instant, stats: &mut ReadDriverStats) {
+        stats.refusals += 1;
         self.failures = self.failures.saturating_add(1);
-        self.in_flight_begin = None;
-        self.backoff_until = Some(Instant::now() + backoff_duration(self.failures));
+        self.backoff_until = Some(now + backoff_duration(self.failures));
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn issue_next(
+    fn drive(
         &mut self,
         local_idx: usize,
         endpoints: &[Endpoint],
-        auth: Option<&str>,
-        targets: &ReadTargets,
+        prepared: &[PreparedEndpointTargets],
+        pipeline_depth: usize,
+        now: Instant,
         deadline: Instant,
         poller: &Poller,
         scratch: &mut [u8],
-        kinds: &mut [Vec<f64>; 3],
-        refusals: &mut u64,
+        stats: &mut ReadDriverStats,
     ) -> Fallible<()> {
-        if Instant::now() >= deadline {
-            self.done = true;
+        if self.done {
             return Ok(());
         }
-        self.backoff_until = None;
-        let endpoint = &endpoints[self.server_idx];
-        let ordinal = self.global_id / endpoints.len().max(1) as u64;
-        let local = loopback_source(endpoint, ordinal);
         if self.conn.is_none() {
+            if now >= deadline {
+                self.done = true;
+                return Ok(());
+            }
+            self.backoff_until = None;
+            let endpoint = &endpoints[self.server_idx];
+            let ordinal = self.global_id / endpoints.len().max(1) as u64;
+            let local = loopback_source(endpoint, ordinal);
             let token = read_token(local_idx, self.generation);
-            match AsyncConn::open(endpoint, local, poller, token) {
+            match ReadConn::open(endpoint, local, poller, token, pipeline_depth) {
                 Ok(conn) => self.conn = Some(conn),
                 Err(_) => {
-                    self.enter_backoff(refusals);
+                    self.enter_backoff(now, stats);
                     return Ok(());
                 }
             }
         }
-        let target = match self.index % 3 {
-            0 => targets.blob_targets[self.rng.below(READ_BLOBS) as usize].as_str(),
-            1 => targets.diff_target.as_str(),
-            _ => targets.merge_base_target.as_str(),
-        };
-        self.in_flight_begin = Some(Instant::now());
-        let conn = self.conn.as_mut().expect("reader conn");
-        conn.queue_request("GET", target, endpoint, auth, &[]);
-        let event = conn.drive(scratch);
-        self.handle_event(
-            local_idx, event, endpoints, auth, targets, deadline, poller, scratch, kinds, refusals,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn handle_event(
-        &mut self,
-        local_idx: usize,
-        event: ConnEvent,
-        endpoints: &[Endpoint],
-        auth: Option<&str>,
-        targets: &ReadTargets,
-        deadline: Instant,
-        poller: &Poller,
-        scratch: &mut [u8],
-        kinds: &mut [Vec<f64>; 3],
-        refusals: &mut u64,
-    ) -> Fallible<()> {
-        match event {
-            ConnEvent::None | ConnEvent::Connected => Ok(()),
-            ConnEvent::Failed => {
-                self.close_conn(poller);
-                if Instant::now() >= deadline {
-                    self.done = true;
+        let target_set = &prepared[self.server_idx];
+        loop {
+            let Some(conn) = self.conn.as_mut() else {
+                return Ok(());
+            };
+            if !conn.connected {
+                if !conn.writable && !conn.readable {
                     return Ok(());
                 }
-                self.enter_backoff(refusals);
-                Ok(())
-            }
-            ConnEvent::Response { status, keep_alive, .. } => {
-                if !keep_alive {
+                if take_socket_error(conn.stream.as_raw_fd()).is_err() {
                     self.close_conn(poller);
-                }
-                if status == 503 || status == 429 {
-                    if Instant::now() >= deadline {
+                    if now >= deadline {
                         self.done = true;
                         return Ok(());
                     }
-                    self.enter_backoff(refusals);
+                    self.enter_backoff(now, stats);
                     return Ok(());
+                }
+                conn.connected = true;
+                conn.writable = true;
+            }
+            while now < deadline && conn.in_flight.len() < pipeline_depth {
+                let kind = (self.index % 3) as u8;
+                let bytes = match kind {
+                    0 => target_set.blobs[self.rng.below(READ_BLOBS) as usize].as_slice(),
+                    1 => target_set.diff.as_slice(),
+                    _ => target_set.merge_base.as_slice(),
+                };
+                conn.out_buf.extend_from_slice(bytes);
+                conn.in_flight.push_back((kind, now));
+                self.index += 1;
+            }
+            if conn.out_pos < conn.out_buf.len() && conn.writable && conn.flush_write().is_err() {
+                self.close_conn(poller);
+                if now >= deadline {
+                    self.done = true;
+                    return Ok(());
+                }
+                self.enter_backoff(now, stats);
+                return Ok(());
+            }
+            let eof = match conn.read_more(scratch) {
+                Ok(eof) => eof,
+                Err(()) => {
+                    self.close_conn(poller);
+                    if now >= deadline {
+                        self.done = true;
+                        return Ok(());
+                    }
+                    self.enter_backoff(now, stats);
+                    return Ok(());
+                }
+            };
+            let mut got_any = false;
+            let mut close_now = false;
+            let mut backed_off = false;
+            while let Some((status, keep_alive)) = conn.next_response()? {
+                got_any = true;
+                let Some((kind, sent_at)) = conn.in_flight.pop_front() else {
+                    return Err(format!("read agent {}: unexpected pipelined response", self.global_id));
+                };
+                if !keep_alive {
+                    close_now = true;
+                }
+                if status == 503 || status == 429 {
+                    close_now = true;
+                    backed_off = true;
+                    break;
                 }
                 if status != 200 {
                     return Err(format!("read agent {}: unexpected status {status}", self.global_id));
                 }
-                if let Some(begin) = self.in_flight_begin.take() {
-                    kinds[self.index % 3].push(begin.elapsed().as_secs_f64() * 1000.0);
+                stats.counts[kind as usize] += 1;
+                stats.total += 1;
+                if (stats.total & READ_LATENCY_SAMPLE_MASK) == 0 {
+                    stats
+                        .latencies_ms
+                        .push(now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0);
                 }
                 self.failures = 0;
-                self.index += 1;
-                self.issue_next(local_idx, endpoints, auth, targets, deadline, poller, scratch, kinds, refusals)
+                if close_now {
+                    break;
+                }
+            }
+            let empty_in_flight = conn.in_flight.is_empty();
+            if close_now || eof {
+                self.close_conn(poller);
+                if now >= deadline {
+                    self.done = true;
+                    return Ok(());
+                }
+                if backed_off || eof {
+                    self.enter_backoff(now, stats);
+                    return Ok(());
+                }
+                continue;
+            }
+            if now >= deadline && empty_in_flight {
+                self.done = true;
+                return Ok(());
+            }
+            if !got_any {
+                return Ok(());
             }
         }
     }
@@ -1480,15 +1786,14 @@ fn run_read_driver(
     agents_total: u64,
     seed: u64,
     endpoints: &[Endpoint],
-    auth: Option<&str>,
-    targets: &ReadTargets,
+    prepared: &[PreparedEndpointTargets],
+    pipeline_depth: usize,
     deadline: Instant,
-) -> Fallible<([Vec<f64>; 3], u64)> {
+) -> Fallible<ReadDriverStats> {
     let mut poller = Poller::new(POLLER_EVENTS_MAX).map_err(|error| format!("poller: {error}"))?;
     let mut events = Vec::with_capacity(POLLER_EVENTS_MAX);
     let mut scratch = vec![0u8; READ_SCRATCH_BYTES];
-    let mut kinds: [Vec<f64>; 3] = Default::default();
-    let mut refusals: u64 = 0;
+    let mut stats = ReadDriverStats::default();
     let count = endpoints.len() as u64;
     let mut agents = Vec::new();
     let mut id = driver_id;
@@ -1500,7 +1805,6 @@ fn run_read_driver(
             generation: 0,
             rng: Rng::new(mix(seed, id)),
             index: 0,
-            in_flight_begin: None,
             backoff_until: None,
             failures: 0,
             done: false,
@@ -1519,16 +1823,16 @@ fn run_read_driver(
             let idx = next_launch;
             next_launch += 1;
             launched += 1;
-            agents[idx].issue_next(
+            agents[idx].drive(
                 idx,
                 endpoints,
-                auth,
-                targets,
+                prepared,
+                pipeline_depth,
+                now,
                 deadline,
                 &poller,
                 &mut scratch,
-                &mut kinds,
-                &mut refusals,
+                &mut stats,
             )?;
         }
         let mut active = 0usize;
@@ -1542,16 +1846,16 @@ fn run_read_driver(
                     continue;
                 }
                 if now >= until {
-                    agent.issue_next(
+                    agent.drive(
                         idx,
                         endpoints,
-                        auth,
-                        targets,
+                        prepared,
+                        pipeline_depth,
+                        now,
                         deadline,
                         &poller,
                         &mut scratch,
-                        &mut kinds,
-                        &mut refusals,
+                        &mut stats,
                     )?;
                 }
             }
@@ -1565,7 +1869,11 @@ fn run_read_driver(
         poller
             .wait(POLL_WAIT_MS, &mut events)
             .map_err(|error| format!("poller wait: {error}"))?;
-        for readiness in &events {
+        let mut event_now = Instant::now();
+        for (event_idx, readiness) in events.iter().enumerate() {
+            if (event_idx & 63) == 63 {
+                event_now = Instant::now();
+            }
             let (idx, generation) = decode_read_token(readiness.token);
             let Some(agent) = agents.get_mut(idx) else { continue };
             if agent.generation != generation {
@@ -1574,22 +1882,20 @@ fn run_read_driver(
             let Some(conn) = agent.conn.as_mut() else { continue };
             conn.readable |= readiness.readable;
             conn.writable |= readiness.writable;
-            let event = conn.drive(&mut scratch);
-            agent.handle_event(
+            agent.drive(
                 idx,
-                event,
                 endpoints,
-                auth,
-                targets,
+                prepared,
+                pipeline_depth,
+                event_now,
                 deadline,
                 &poller,
                 &mut scratch,
-                &mut kinds,
-                &mut refusals,
+                &mut stats,
             )?;
         }
     }
-    Ok((kinds, refusals))
+    Ok(stats)
 }
 
 fn read_row(plan: &FleetPlan, fleet: &Fleet, agents: u64) -> Fallible<Vec<String>> {
@@ -1597,38 +1903,41 @@ fn read_row(plan: &FleetPlan, fleet: &Fleet, agents: u64) -> Fallible<Vec<String
     let endpoints = parse_endpoints(&fleet.urls)?;
     let auth = auth_header();
     let targets = targets(plan, &connect(&fleet.urls[0])?)?;
+    let prepared = prepare_read_targets(&endpoints, &targets, auth.as_deref());
+    let pipeline_depth = read_pipeline_depth();
     let drivers = driver_count(agents, !fleet.local.is_empty());
     let cpu_before = fleet.cpu_ms();
     let start = Instant::now();
     let deadline = start + Duration::from_secs(plan.seconds);
-    let results: Vec<Fallible<([Vec<f64>; 3], u64)>> = std::thread::scope(|scope| {
+    let results: Vec<Fallible<ReadDriverStats>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..drivers)
             .map(|driver_id| {
                 let endpoints = &endpoints;
-                let targets = &targets;
-                let auth = auth.as_deref();
-                scope.spawn(move || run_read_driver(driver_id, drivers, agents, plan.seed, endpoints, auth, targets, deadline))
+                let prepared = &prepared;
+                scope.spawn(move || run_read_driver(driver_id, drivers, agents, plan.seed, endpoints, prepared, pipeline_depth, deadline))
             })
             .collect();
         handles.into_iter().map(|handle| handle.join().expect("reader driver")).collect()
     });
     let seconds = start.elapsed().as_secs_f64();
-    let mut kinds: [Vec<f64>; 3] = Default::default();
+    let mut counts: [u64; 3] = [0; 3];
+    let mut all = Vec::new();
     let mut refusals: u64 = 0;
     for result in results {
-        let (found, refused_count) = result?;
-        refusals += refused_count;
-        for (kind, latencies) in kinds.iter_mut().zip(found) {
-            kind.extend(latencies);
+        let part = result?;
+        refusals += part.refusals;
+        for (dst, src) in counts.iter_mut().zip(part.counts) {
+            *dst += src;
         }
+        all.extend(part.latencies_ms);
     }
-    let operations: u64 = kinds.iter().map(|kind| kind.len() as u64).sum();
+    let operations: u64 = counts.iter().sum();
     let rates: Vec<String> = ["blob GET", "diff", "merge_base"]
         .iter()
-        .zip(&kinds)
-        .map(|(name, kind)| format!("{name} {:.0}/s", kind.len() as f64 / seconds))
+        .zip(counts)
+        .map(|(name, kind)| format!("{name} {:.0}/s", kind as f64 / seconds))
         .collect();
-    let all = measure::sorted(kinds.concat());
+    let all = measure::sorted(all);
     let cpu_ms = fleet.cpu_ms().saturating_sub(cpu_before);
     json_line(
         plan,
