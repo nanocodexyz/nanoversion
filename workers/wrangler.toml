@@ -19,9 +19,17 @@ bucket_name = "nanoversion-objects"
 name = "REPOS"
 class_name = "RepoObject"
 
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "HubObject"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RepoObject"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["HubObject"]
 
 [vars]
 CACHE_BYTES_MAX = "33554432"

@@ -3,7 +3,8 @@ import { type Answer, concat, toHex } from "./codec";
 import { Combiner, type RepoStorage, type Seed } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
 import { encodePack } from "./pack";
-import { type Env, engines } from "./serve";
+import { type Env, engines, route } from "./serve";
+import { LIVE_PATH, RepoLive } from "./ui/live";
 
 export const LEGACY_REF_PREFIX = "ref/";
 export const WARM_ROWS_MAX = 64;
@@ -60,6 +61,7 @@ function decodeWarm(bytes: Uint8Array): Pending[] {
 export class RepoObject extends DurableObject<Env> {
   private refs = new Map<string, Uint8Array>();
   private combiner: Combiner | null = null;
+  private live: RepoLive | null = null;
   private warmed: Pending[] = [];
   private mirrorPending = new Map<string, Uint8Array>();
   private mirroring = false;
@@ -94,8 +96,11 @@ export class RepoObject extends DurableObject<Env> {
     const cache = new ObjectCache(Number(this.env.REPO_CACHE_BYTES_MAX));
     for (const object of this.warmed) cache.set(object.id, object.bytes);
     this.warmed = [];
-    this.combiner = new Combiner(engines, this.env.OBJECTS, this.storage(), this.refs, cache, repo);
-    return this.combiner;
+    const combiner = new Combiner(engines, this.env.OBJECTS, this.storage(), this.refs, cache, repo);
+    this.combiner = combiner;
+    this.live = new RepoLive(this.ctx, repo, this.refs, this.env.HUB, (call) => combiner.read(call));
+    combiner.onPublish = (changes, batch, answers) => this.live?.published(changes, batch, answers);
+    return combiner;
   }
 
   private storage(): RepoStorage {
@@ -218,6 +223,23 @@ export class RepoObject extends DurableObject<Env> {
   async stats(repo: string): Promise<string> {
     const combiner = this.open(repo);
     const lines = Object.entries(this.counts).map(([key, value]) => "repo_" + key + " " + value);
-    return combiner.stats() + lines.join("\n") + "\n";
+    return combiner.stats() + lines.join("\n") + "\n" + (this.live?.stats() ?? "");
   }
+
+  async fetch(request: Request): Promise<Response> {
+    const routed = route(new URL(request.url).pathname);
+    if (routed === null || routed.path !== LIVE_PATH) return new Response("no route", { status: 404 });
+    this.open(routed.repo);
+    return this.live!.accept(request);
+  }
+
+  webSocketMessage(): void {}
+
+  webSocketClose(socket: WebSocket, code: number): void {
+    try {
+      socket.close(code === 1005 ? 1000 : code, "closed");
+    } catch {}
+  }
+
+  webSocketError(): void {}
 }

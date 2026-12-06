@@ -5,8 +5,10 @@ import { type Env, dropEngine, engines, route, toResponse } from "./serve";
 import { type Call, type Lookaside, flush, newContext, objectKey, run, unavailable } from "./steps";
 
 import { authorize } from "./auth";
+import { handleUi } from "./ui/api";
 
 export { RepoObject } from "./repo";
+export { HubObject } from "./ui/hub";
 
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const COMMIT_PATH = "/v1/edge/commit";
@@ -82,9 +84,10 @@ function learnDictionary(repo: string, hash: Uint8Array | null): void {
   if (hash !== null) dictionaries.set(repo, { hash, checkedMs: Date.now() });
 }
 
-export default {
+const worker = {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/")) return handleUi(request, env, context, (inner) => worker.fetch(inner, env, context));
     const routed = route(url.pathname);
     if (routed === null) return new Response("no route: use /v1/... or /<repo>/v1/...", { status: 404 });
     totals.requests++;
@@ -115,6 +118,8 @@ export default {
     return stateless(env, routed.repo, call, spent);
   },
 };
+
+export default worker;
 
 async function step(env: Env, repo: string, call: Call, spent: Cost): Promise<{ answer: Answer; context: ReturnType<typeof newContext> }> {
   const hash = call.method === "POST" ? await dictionaryOf(env, repo, spent) : dictionaries.get(repo)?.hash;

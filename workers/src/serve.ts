@@ -5,6 +5,7 @@ import nanoversionWasm from "../build/nanoversion.wasm";
 export interface Env {
   OBJECTS: R2Bucket;
   REPOS: DurableObjectNamespace<import("./repo").RepoObject>;
+  HUB?: DurableObjectNamespace;
   CACHE_BYTES_MAX: string;
   REPO_CACHE_BYTES_MAX: string;
   MIRROR_REFS?: string;

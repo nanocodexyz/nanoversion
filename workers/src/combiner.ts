@@ -63,6 +63,7 @@ export class Combiner {
     get: (id) => this.inflight.get(id),
     has: (id) => this.inflight.has(id),
   };
+  onPublish: ((changes: Map<string, Uint8Array>, batch: Call[], answers: Answer[]) => void) | null = null;
   private queue: Queued[] = [];
   private draining = false;
   private chain: Promise<void> = Promise.resolve();
@@ -202,6 +203,7 @@ export class Combiner {
       }
       this.storage.warm(objects.filter((object) => object.bytes.length <= WARM_OBJECT_BYTES_MAX));
       if (overlay.changes.size > 0) this.storage.mirror(overlay.changes);
+      if (overlay.changes.size > 0) this.onPublish?.(overlay.changes, batch, answers);
       this.sample(objects.filter((object) => object.id.startsWith("tree/")).map((object) => [object.id, object.bytes.length]));
     })();
     this.chain = commit.catch(() => {});
