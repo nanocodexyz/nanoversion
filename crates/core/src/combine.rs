@@ -576,6 +576,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             })
             .collect();
         let root = self.rewrite_root_edits(&root, &edits, Flavor::Content)?;
+        self.put_derived_hash(DERIVED_ROOT_TREE, &top, &root)?;
         let changes = stack
             .iter()
             .flat_map(|stacked| stacked.prepared.changes.iter().map(|change| (change.clone(), stacked.id)))
