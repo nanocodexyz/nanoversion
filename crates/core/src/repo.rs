@@ -79,10 +79,11 @@ pub enum Canary {
     TokenIgnoresExpiry,
     TokenIgnoresScope,
     MirrorFollowsFirstParentOnly,
+    GenerationSkipsFreshen,
 }
 
 impl Canary {
-    pub const PLANTED: [Canary; 24] = [
+    pub const PLANTED: [Canary; 25] = [
         Canary::TreeSkipsDelete,
         Canary::CommitSkipsBlobCheck,
         Canary::RebaseDropsTheirs,
@@ -107,6 +108,7 @@ impl Canary {
         Canary::TokenIgnoresExpiry,
         Canary::TokenIgnoresScope,
         Canary::MirrorFollowsFirstParentOnly,
+        Canary::GenerationSkipsFreshen,
     ];
 
     pub fn name(self) -> &'static str {
@@ -136,6 +138,7 @@ impl Canary {
             Canary::TokenIgnoresExpiry => "token-ignores-expiry",
             Canary::TokenIgnoresScope => "token-ignores-scope",
             Canary::MirrorFollowsFirstParentOnly => "mirror-follows-first-parent-only",
+            Canary::GenerationSkipsFreshen => "generation-skips-freshen",
         }
     }
 

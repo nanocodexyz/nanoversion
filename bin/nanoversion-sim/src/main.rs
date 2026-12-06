@@ -2,6 +2,7 @@ mod agent;
 mod auth;
 mod batch;
 mod check;
+mod collect;
 mod edge;
 mod edit;
 mod fault;
@@ -57,6 +58,7 @@ fn caught_by(canary: Canary) -> Invariant {
         Canary::StepAnswersOnMiss => Invariant::Edge,
         Canary::TokenSkipsMac | Canary::TokenIgnoresExpiry | Canary::TokenIgnoresScope => Invariant::Auth,
         Canary::MirrorFollowsFirstParentOnly => Invariant::Mirror,
+        Canary::GenerationSkipsFreshen => Invariant::Collect,
     }
 }
 
@@ -168,6 +170,7 @@ fn twice<T: PartialEq + std::fmt::Debug>(steps: u64, run: &dyn Fn() -> Result<T,
 fn run_seed(seed: u64, steps: u64, canary: Canary, store_canary: StoreCanary, http_canary: HttpCanary) -> Result<Stats, Violation> {
     *REPLAY.lock().expect("replay lock") = replay(seed, steps, canary, store_canary, http_canary);
     twice(steps, &|| stores::run(seed, steps, store_canary))?;
+    twice(steps, &|| collect::run(seed, steps, canary))?;
     if store_canary != StoreCanary::None {
         return Ok(Stats::default());
     }

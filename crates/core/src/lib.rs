@@ -11,6 +11,7 @@ pub mod dictionary;
 pub mod diff;
 pub mod frame;
 pub mod framed;
+pub mod generation;
 pub mod hash;
 pub mod huffman;
 pub mod land;
