@@ -278,3 +278,48 @@ export function concat(parts: Uint8Array[]): Uint8Array {
   }
   return out;
 }
+
+export const WRITES_BATCH_MAX = 256;
+
+export function decodeWriteBatchRequest(bytes: Uint8Array, maxCount = WRITES_BATCH_MAX): Uint8Array[] | null {
+  if (bytes.length < 4) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = view.getUint32(0, true);
+  if (count > maxCount) return null;
+  const bodies: Uint8Array[] = [];
+  let offset = 4;
+  for (let index = 0; index < count; index++) {
+    if (offset + 4 > bytes.length) return null;
+    const length = view.getUint32(offset, true);
+    offset += 4;
+    if (offset + length > bytes.length) return null;
+    bodies.push(bytes.subarray(offset, offset + length));
+    offset += length;
+  }
+  return offset === bytes.length ? bodies : null;
+}
+
+export function encodeWriteBatchResponse(answers: { status: number; body: Uint8Array }[]): Uint8Array {
+  let length = 4;
+  for (const answer of answers) length += 6 + answer.body.length;
+  const out = new Uint8Array(length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, answers.length, true);
+  let offset = 4;
+  for (const answer of answers) {
+    view.setUint16(offset, answer.status, true);
+    view.setUint32(offset + 2, answer.body.length, true);
+    out.set(answer.body, offset + 6);
+    offset += 6 + answer.body.length;
+  }
+  return out;
+}
+
+export function encodeWsWriteResponse(tag: number, status: number, body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(6 + body.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, tag, true);
+  view.setUint16(4, status, true);
+  out.set(body, 6);
+  return out;
+}

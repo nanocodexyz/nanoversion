@@ -12,6 +12,7 @@ export interface Scope {
   repo: string;
   lane: number;
   lanes: number;
+  hint?: number;
 }
 
 export function laneCount(configured: string | undefined): number {
@@ -31,9 +32,9 @@ export function laneName(repo: string, lane: number): string {
   return lane === 0 ? repo : repo + LANE_NAME_SEPARATOR + lane;
 }
 
-export function scopeOf(repo: string, lanes: number, lane: number): Scope {
+export function scopeOf(repo: string, lanes: number, lane: number, hint?: number): Scope {
   if (!(Number.isInteger(lane) && lane >= 0 && lane < lanes)) throw new Error("lane within lanes");
-  return { repo, lane, lanes };
+  return hint !== undefined && Number.isInteger(hint) && hint >= 0 && hint < lanes ? { repo, lane, lanes, hint } : { repo, lane, lanes };
 }
 
 export function refOfTarget(path: string): string | null {

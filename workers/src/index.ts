@@ -1,12 +1,13 @@
-import { type Answer, BINARY_TYPE, decodeWants, encodeObjects, encodeWants, frameIsSelfContained, isObjectPath } from "./codec";
+import { type Answer, BINARY_TYPE, WRITES_BATCH_MAX, decodeWants, decodeWriteBatchRequest, encodeObjects, encodeWants, encodeWriteBatchResponse, frameIsSelfContained, isObjectPath } from "./codec";
 import { TRAIN_BYTES_PATH } from "./combiner";
 import { type CacheView, ObjectCache, FETCH_PARALLEL_MAX, counters, parallel } from "./objects";
 import { DictionaryRef } from "./refs";
 import { type Env, dropEngine, engines, route, toResponse } from "./serve";
 import { type Call, type Lookaside, flush, newContext, objectKey, run, unavailable } from "./steps";
 
-import { authorize } from "./auth";
+import { authorize, encodeAuthorize } from "./auth";
 import { type CheckoutDeps, checkoutImmutable, checkoutObject, checkoutStats } from "./checkout";
+import { WS_HINT_HEADER, WS_LANES_HEADER, WS_LANE_HEADER, WS_WRITE_PATH } from "./repo";
 import { LANES_MAX, laneCount, laneName, laneOf, mergeRefLists, refOfTarget, scopeOf, sumStats } from "./lanes";
 import { handleUi } from "./ui/api";
 import { handlePage } from "./ui/pages";
@@ -31,6 +32,7 @@ let cache: ObjectCache | null = null;
 const laneCounts = new Map<string, number>();
 const laneAsks = new Map<string, Promise<number>>();
 const lastHitLanes = new Map<string, number>();
+const seedLanes = new Map<string, number>();
 const dictionaries = new Map<string, { hash: Uint8Array | undefined; checkedMs: number }>();
 const totals = { ...counters(), lookasides: 0, requests: 0, edgeHits: 0, isolateHits: 0, objectStoreReads: 0, durableCalls: 0, framesFast: 0, framesStepped: 0, trained: 0, trainMs: 0 };
 
@@ -198,9 +200,11 @@ const worker = {
     totals.requests++;
     const endpoint = routed.path.split("/")[2] ?? "";
     if (endpoint === "edge") return new Response("internal endpoint", { status: 404 });
+    const spent = cost(context, url.origin);
+    if (routed.path === WS_WRITE_PATH) return wsUpgrade(request, url, env, routed.repo, spent);
+    if (request.method === "POST" && routed.path === "/v1/writes") return writesPost(request, env, routed.repo, spent);
     const refused = await authorize(engines(), env.NV_AUTH_KEYS, routed.repo, request, routed.path + url.search, endpoint);
     if (refused !== null) return refused;
-    const spent = cost(context, url.origin);
     const target = routed.path + url.search;
     if (request.method === "GET") {
       if (endpoint === "object" || endpoint === "frame") {
@@ -278,10 +282,11 @@ async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<R
   const lanes = await lanesOf(env, repo, spent);
   const prepared = performance.now();
   const lane = laneOf(landsOn, lanes);
+  if (call.body[0] === 0 || !seedLanes.has(repo)) seedLanes.set(repo, lane);
   spent.durable++;
   totals.durableCalls++;
   const handed = performance.now();
-  const written = await laneStub(env, repo, lane).write(scopeOf(repo, lanes, lane), call.body);
+  const written = await laneStub(env, repo, lane).write(scopeOf(repo, lanes, lane, seedLanes.get(repo)), call.body);
   const answered = performance.now();
   const timing = written.timing;
   const phases: Record<string, number> = {
@@ -296,6 +301,129 @@ async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<R
   learnDictionary(repo, written.dictionary);
   if (written.train !== null) spent.background(trainFor(env, repo, lanes, spent.origin, written.train));
   return toResponse(written.answer, costHeaders(spent));
+}
+
+async function wsUpgrade(request: Request, url: URL, env: Env, repo: string, spent: Cost): Promise<Response> {
+  if (request.method !== "GET") return new Response("method not allowed", { status: 405 });
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response("want a WebSocket upgrade", { status: 426 });
+  const ref = url.searchParams.get("ref");
+  const laneParam = url.searchParams.get("lane");
+  if (ref === null && laneParam === null) return new Response("ws requires ?ref=<name> or ?lane=<n>", { status: 400 });
+  if (env.NV_AUTH_KEYS !== undefined && env.NV_AUTH_KEYS !== "") {
+    const authTarget = ref !== null ? "/v1/land/" + encodeURIComponent(ref) + "/" + "0".repeat(64) : "/v1/commit";
+    const input = encodeAuthorize(env.NV_AUTH_KEYS, repo, Date.now() / 1000, request.headers.get("authorization") ?? "", "POST", authTarget, new Uint8Array(0));
+    const refused = engines().authorize(input);
+    if (refused !== null) return new Response(refused.body, { status: refused.status, headers: refused.headers });
+  }
+  const lanes = await lanesOf(env, repo, spent);
+  let lane: number;
+  if (ref !== null) {
+    lane = laneOf(ref, lanes);
+  } else {
+    lane = Number(laneParam);
+    if (!Number.isInteger(lane) || lane < 0 || lane >= lanes) return new Response("invalid lane", { status: 400 });
+  }
+  const hint = seedLanes.get(repo);
+  const headers = new Headers(request.headers);
+  headers.set(WS_LANES_HEADER, String(lanes));
+  headers.set(WS_LANE_HEADER, String(lane));
+  if (hint !== undefined) headers.set(WS_HINT_HEADER, String(hint));
+  const forwarded = new Request(new URL("/" + repo + WS_WRITE_PATH + url.search, url.origin).toString(), { method: "GET", headers });
+  spent.durable++;
+  totals.durableCalls++;
+  return laneStub(env, repo, lane).fetch(forwarded);
+}
+
+async function writesPost(request: Request, env: Env, repo: string, spent: Cost): Promise<Response> {
+  const begun = performance.now();
+  const raw = new Uint8Array(await request.arrayBuffer());
+  const bodies = decodeWriteBatchRequest(raw, WRITES_BATCH_MAX);
+  if (bodies === null) {
+    if (env.NV_AUTH_KEYS !== undefined && env.NV_AUTH_KEYS !== "") {
+      const refused = engines().authorize(encodeAuthorize(env.NV_AUTH_KEYS, repo, Date.now() / 1000, request.headers.get("authorization") ?? "", "POST", "/v1/commit", new Uint8Array(0)));
+      if (refused !== null) return new Response(refused.body, { status: refused.status, headers: refused.headers });
+    }
+    return new Response("invalid write batch", { status: 400 });
+  }
+  if (env.NV_AUTH_KEYS !== undefined && env.NV_AUTH_KEYS !== "") {
+    const authHeader = request.headers.get("authorization") ?? "";
+    const nowS = Date.now() / 1000;
+    if (bodies.length === 0) {
+      const refused = engines().authorize(encodeAuthorize(env.NV_AUTH_KEYS, repo, nowS, authHeader, "POST", "/v1/commit", new Uint8Array(0)));
+      if (refused !== null) return new Response(refused.body, { status: refused.status, headers: refused.headers });
+    } else {
+      for (const body of bodies) {
+        const refused = engines().authorize(encodeAuthorize(env.NV_AUTH_KEYS, repo, nowS, authHeader, "POST", "/v1/write", body));
+        if (refused !== null) return new Response(refused.body, { status: refused.status, headers: refused.headers });
+      }
+    }
+  }
+  if (bodies.length === 0) {
+    return new Response(encodeWriteBatchResponse([]), { status: 200, headers: { "content-type": BINARY_TYPE, ...costHeaders(spent) } });
+  }
+  const lanes = await lanesOf(env, repo, spent);
+  const prepared = performance.now();
+  const answers: { status: number; body: Uint8Array }[] = new Array(bodies.length);
+  const byLane = new Map<number, { index: number; body: Uint8Array }[]>();
+  const unlanded: { index: number; body: Uint8Array }[] = [];
+  for (let index = 0; index < bodies.length; index++) {
+    const body = bodies[index];
+    let landsOn: string | null = null;
+    try {
+      landsOn = writeLandRef(body);
+    } catch {}
+    if (landsOn === null) {
+      unlanded.push({ index, body });
+      continue;
+    }
+    const lane = laneOf(landsOn, lanes);
+    const group = byLane.get(lane);
+    if (group === undefined) byLane.set(lane, [{ index, body }]);
+    else group.push({ index, body });
+  }
+  spent.durable += byLane.size;
+  totals.durableCalls += byLane.size;
+  const handed = performance.now();
+  let maxQueue = 0;
+  let maxCompute = 0;
+  let maxDurable = 0;
+  let maxBatch = 0;
+  let hasTiming = false;
+  await Promise.all([
+    ...[...byLane].map(async ([lane, items]) => {
+      if (!seedLanes.has(repo)) seedLanes.set(repo, lane);
+      const written = await laneStub(env, repo, lane).writeBatchRpc(
+        scopeOf(repo, lanes, lane, seedLanes.get(repo)),
+        items.map((item) => item.body),
+      );
+      for (let i = 0; i < items.length; i++) answers[items[i].index] = { status: written.answers[i].status, body: written.answers[i].body };
+      learnDictionary(repo, written.dictionary);
+      if (written.train !== null) spent.background(trainFor(env, repo, lanes, spent.origin, written.train));
+      for (const timing of written.timings) {
+        if (timing === null) continue;
+        hasTiming = true;
+        maxQueue = Math.max(maxQueue, timing.queueMs);
+        maxCompute = Math.max(maxCompute, timing.computeMs);
+        maxDurable = Math.max(maxDurable, timing.durableMs);
+        maxBatch = Math.max(maxBatch, timing.batch);
+      }
+    }),
+    ...unlanded.map(async ({ index, body }) => {
+      const { answer } = await step(env, repo, { method: "POST", target: "/v1/write", body }, spent);
+      answers[index] = { status: answer.status, body: answer.body };
+    }),
+  ]);
+  const answered = performance.now();
+  const phases: Record<string, number> = {
+    isolate: answered - spent.startedMs,
+    admit: begun - spent.startedMs,
+    prepare: prepared - begun,
+    land: answered - handed,
+  };
+  if (hasTiming) Object.assign(phases, { queue: maxQueue, compute: maxCompute, durable: maxDurable, rpc: Math.max(0, answered - handed - maxDurable), batch: maxBatch });
+  spent.timing = serverTiming(phases);
+  if (byLane.size === 1) spent.lane = [...byLane.keys()][0];
+  return new Response(encodeWriteBatchResponse(answers), { status: 200, headers: { "content-type": BINARY_TYPE, ...costHeaders(spent) } });
 }
 
 async function framesOf(env: Env, repo: string, ids: string[], spent: Cost): Promise<Map<string, Uint8Array>> {

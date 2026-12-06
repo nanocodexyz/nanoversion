@@ -1,11 +1,42 @@
+import { randomBytes } from "node:crypto";
+import http from "node:http";
+import http2 from "node:http2";
+import net from "node:net";
 import { performance } from "node:perf_hooks";
+import tls from "node:tls";
 
 const HASH_BYTES = 32;
 const FRAMES_WANTS_MAX = 4096;
 const TREE_VERSION = 1;
 const DIRECTORY_TAG = 0;
+const FNV_OFFSET = 0x811c9dc5;
+const FNV_PRIME = 0x01000193;
+const WRITES_BATCH_MAX = 256;
+const H2_SESSIONS_DEFAULT = 24;
+const BATCH_FLUSH_WAIT_MS = 2;
+const DO_MEMORY_GB = 128 / 1024;
+const R2_CLASS_A_ACTIONS = new Set([
+  "ListBuckets",
+  "PutBucket",
+  "ListObjects",
+  "PutObject",
+  "CopyObject",
+  "CompleteMultipartUpload",
+  "CreateMultipartUpload",
+  "ListMultipartUploads",
+  "UploadPart",
+  "UploadPartCopy",
+  "ListParts",
+  "PutBucketEncryption",
+  "PutBucketCors",
+  "PutBucketLifecycleConfiguration",
+  "PutObjectAcl",
+]);
+const H2_FORBIDDEN_HEADERS = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "host"]);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+type Transport = "http" | "ws" | "batch";
 
 interface Options {
   url: string;
@@ -20,6 +51,10 @@ interface Options {
   script: string;
   settleMs: number;
   refs: number;
+  transport: Transport;
+  batchSize: number;
+  sessions: number;
+  wsConns: number;
 }
 
 function options(): Options {
@@ -38,6 +73,22 @@ function options(): Options {
   if (process.env.CF_ACCESS_CLIENT_ID) headers["cf-access-client-id"] = process.env.CF_ACCESS_CLIENT_ID;
   if (process.env.CF_ACCESS_CLIENT_SECRET) headers["cf-access-client-secret"] = process.env.CF_ACCESS_CLIENT_SECRET;
   const url = value("url", "http://127.0.0.1:8787").replace(/\/$/, "");
+  const transportRaw = value("transport", "http");
+  if (transportRaw !== "http" && transportRaw !== "ws" && transportRaw !== "batch") {
+    throw new Error("transport must be http, ws, or batch");
+  }
+  const batchSize = Number(value("batch-size", "64"));
+  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > WRITES_BATCH_MAX) {
+    throw new Error("batch-size must be an integer from 1 to " + WRITES_BATCH_MAX);
+  }
+  const sessions = Number(value("sessions", String(H2_SESSIONS_DEFAULT)));
+  if (!Number.isInteger(sessions) || sessions < 1 || sessions > 128) {
+    throw new Error("sessions must be an integer from 1 to 128");
+  }
+  const wsConns = Number(value("ws-conns", "0"));
+  if (!Number.isInteger(wsConns) || wsConns < 0 || wsConns > 128) {
+    throw new Error("ws-conns must be an integer from 0 to 128");
+  }
   return {
     url,
     agents: Number(value("agents", "64")),
@@ -48,10 +99,20 @@ function options(): Options {
     checkoutParallel: Number(value("checkout-parallel", "16")),
     checkoutMode: value("checkout-mode", "frames"),
     headers,
-    script: value("script", "nanoversion"),
+    script: value("script", "nanoversion-edge"),
     settleMs: Number(value("settle-ms", "11000")),
     refs: Number(value("refs", "1")),
+    transport: transportRaw,
+    batchSize,
+    sessions,
+    wsConns,
   };
+}
+
+function laneOf(ref: string, lanes: number): number {
+  let hash = FNV_OFFSET;
+  for (const byte of encoder.encode(ref)) hash = Math.imul(hash ^ byte, FNV_PRIME) >>> 0;
+  return hash % lanes;
 }
 
 class Bytes {
@@ -109,6 +170,40 @@ function writeRequest(parent: Uint8Array | null, message: string, edits: [string
   return out.finish();
 }
 
+function encodeWriteBatchRequest(bodies: Uint8Array[]): Uint8Array {
+  let length = 4;
+  for (const body of bodies) length += 4 + body.length;
+  const out = new Uint8Array(length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, bodies.length, true);
+  let offset = 4;
+  for (const body of bodies) {
+    view.setUint32(offset, body.length, true);
+    out.set(body, offset + 4);
+    offset += 4 + body.length;
+  }
+  return out;
+}
+
+function decodeWriteBatchResponse(bytes: Uint8Array): { status: number; body: Uint8Array }[] {
+  if (bytes.length < 4) throw new Error("write batch response truncated");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = view.getUint32(0, true);
+  const answers: { status: number; body: Uint8Array }[] = [];
+  let offset = 4;
+  for (let index = 0; index < count; index++) {
+    if (offset + 6 > bytes.length) throw new Error("write batch entry truncated");
+    const status = view.getUint16(offset, true);
+    const length = view.getUint32(offset + 2, true);
+    offset += 6;
+    if (offset + length > bytes.length) throw new Error("write batch body truncated");
+    answers.push({ status, body: bytes.slice(offset, offset + length) });
+    offset += length;
+  }
+  if (offset !== bytes.length) throw new Error("write batch response has trailing bytes");
+  return answers;
+}
+
 function wants(namespace: number, hashes: Uint8Array[]): Uint8Array {
   const out = new Bytes();
   out.u32(hashes.length);
@@ -137,9 +232,16 @@ function latency(samples: number[]): Record<string, number> {
   return { p50: percentile(sorted, 50), p90: percentile(sorted, 90), p99: percentile(sorted, 99), max: percentile(sorted, 100) };
 }
 
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function round4(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
 const cost = { durable: 0, r2Reads: 0, r2Writes: 0, requests: 0, bytesIn: 0, bytesOut: 0 };
 const cacheTiers = new Map<string, number>();
-
 const phaseSamples = new Map<string, number[]>();
 const laneSamples = new Map<number, number[]>();
 
@@ -156,6 +258,517 @@ function recordTiming(header: string | null, lane: string | null, elapsedMs: num
   const samples = laneSamples.get(Number(lane)) ?? [];
   samples.push(elapsedMs);
   laneSamples.set(Number(lane), samples);
+}
+
+interface HttpReply {
+  status: number;
+  body: Uint8Array;
+  timing: string | null;
+  lane: string | null;
+  costHeader: string | null;
+  cacheTier: string | null;
+}
+
+interface H2Slot {
+  session: http2.ClientHttp2Session;
+  inflight: number;
+  usable: boolean;
+}
+
+class HttpPool {
+  private readonly parsed: URL;
+  private readonly basePath: string;
+  private readonly isHttps: boolean;
+  private readonly h1Agent: http.Agent | null;
+  private readonly h2Slots: (H2Slot | null)[];
+  private rr = 0;
+
+  constructor(private readonly opts: Options) {
+    this.parsed = new URL(opts.url);
+    this.basePath = this.parsed.pathname.replace(/\/$/, "");
+    this.isHttps = this.parsed.protocol === "https:";
+    this.h1Agent = this.isHttps
+      ? null
+      : new http.Agent({
+          keepAlive: true,
+          keepAliveMsecs: 30_000,
+          maxSockets: 1024,
+          maxFreeSockets: 256,
+          scheduling: "fifo",
+        });
+    this.h2Slots = this.isHttps ? new Array<H2Slot | null>(opts.sessions).fill(null) : [];
+  }
+
+  private openH2(index: number): H2Slot {
+    const session = http2.connect(this.parsed.origin, {
+      peerMaxConcurrentStreams: 1000,
+      maxSessionMemory: 64,
+    });
+    const slot: H2Slot = { session, inflight: 0, usable: true };
+    const drop = (): void => {
+      slot.usable = false;
+      if (this.h2Slots[index] === slot) this.h2Slots[index] = null;
+    };
+    session.on("goaway", () => {
+      slot.usable = false;
+      if (this.h2Slots[index] === slot) this.h2Slots[index] = null;
+    });
+    session.on("close", drop);
+    session.on("error", drop);
+    this.h2Slots[index] = slot;
+    return slot;
+  }
+
+  private pickH2(): H2Slot {
+    let bestIndex = -1;
+    let bestInflight = Infinity;
+    const count = this.h2Slots.length;
+    const start = this.rr++ % count;
+    for (let step = 0; step < count; step++) {
+      const index = (start + step) % count;
+      const slot = this.h2Slots[index];
+      if (slot === null || !slot.usable || slot.session.closed || slot.session.destroyed) {
+        return this.openH2(index);
+      }
+      if (slot.inflight < bestInflight) {
+        bestInflight = slot.inflight;
+        bestIndex = index;
+        if (bestInflight === 0) break;
+      }
+    }
+    return this.h2Slots[bestIndex] ?? this.openH2(start);
+  }
+
+  private requestH2(method: string, path: string, body?: Uint8Array, attempt = 0): Promise<HttpReply> {
+    const slot = this.pickH2();
+    slot.inflight++;
+    return new Promise((resolve, reject) => {
+      const headers: http2.OutgoingHttpHeaders = {
+        ":method": method,
+        ":path": this.basePath + path,
+      };
+      for (const [name, value] of Object.entries(this.opts.headers)) {
+        const lower = name.toLowerCase();
+        if (!H2_FORBIDDEN_HEADERS.has(lower)) headers[lower] = value;
+      }
+      if (body !== undefined) {
+        headers["content-type"] = "application/octet-stream";
+        headers["content-length"] = body.length;
+      }
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        slot.inflight = Math.max(0, slot.inflight - 1);
+      };
+      let stream: http2.ClientHttp2Stream;
+      try {
+        stream = slot.session.request(headers, { endStream: body === undefined });
+      } catch (error) {
+        finish();
+        if (attempt < 2) {
+          slot.usable = false;
+          resolve(this.requestH2(method, path, body, attempt + 1));
+          return;
+        }
+        reject(error);
+        return;
+      }
+      let status = 0;
+      let timing: string | null = null;
+      let lane: string | null = null;
+      let costHeader: string | null = null;
+      let cacheTier: string | null = null;
+      const chunks: Buffer[] = [];
+      const headerValue = (value: string | string[] | number | undefined): string | null => {
+        if (value === undefined) return null;
+        return Array.isArray(value) ? value.join(", ") : String(value);
+      };
+      stream.on("response", (responseHeaders) => {
+        status = Number(responseHeaders[":status"] ?? 0);
+        timing = headerValue(responseHeaders["server-timing"]);
+        lane = headerValue(responseHeaders["x-nv-lane"]);
+        costHeader = headerValue(responseHeaders["x-nv-cost"]);
+        cacheTier = headerValue(responseHeaders["x-nv-cache"]);
+      });
+      stream.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+      });
+      stream.on("end", () => {
+        finish();
+        const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+        resolve({
+          status,
+          body: new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength),
+          timing,
+          lane,
+          costHeader,
+          cacheTier,
+        });
+      });
+      stream.on("error", (error) => {
+        finish();
+        if (attempt < 2 && (stream.rstCode === http2.constants.NGHTTP2_REFUSED_STREAM || slot.session.closed || slot.session.destroyed)) {
+          resolve(this.requestH2(method, path, body, attempt + 1));
+          return;
+        }
+        reject(error);
+      });
+      if (body !== undefined) {
+        stream.end(Buffer.from(body.buffer, body.byteOffset, body.byteLength));
+      }
+    });
+  }
+
+  private requestH1(method: string, path: string, body?: Uint8Array): Promise<HttpReply> {
+    return new Promise((resolve, reject) => {
+      const headers: http.OutgoingHttpHeaders = { ...this.opts.headers };
+      if (body !== undefined) {
+        headers["content-type"] = "application/octet-stream";
+        headers["content-length"] = body.length;
+      }
+      const req = http.request(
+        {
+          protocol: this.parsed.protocol,
+          hostname: this.parsed.hostname,
+          port: this.parsed.port ? Number(this.parsed.port) : 80,
+          method,
+          path: this.basePath + path,
+          headers,
+          agent: this.h1Agent ?? undefined,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          const headerValue = (value: string | string[] | undefined): string | null => {
+            if (value === undefined) return null;
+            return Array.isArray(value) ? value.join(", ") : value;
+          };
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+            resolve({
+              status: res.statusCode ?? 0,
+              body: new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength),
+              timing: headerValue(res.headers["server-timing"]),
+              lane: headerValue(res.headers["x-nv-lane"]),
+              costHeader: headerValue(res.headers["x-nv-cost"]),
+              cacheTier: headerValue(res.headers["x-nv-cache"]),
+            });
+          });
+          res.on("error", reject);
+        },
+      );
+      req.on("error", reject);
+      if (body !== undefined) req.end(Buffer.from(body.buffer, body.byteOffset, body.byteLength));
+      else req.end();
+    });
+  }
+
+  request(method: string, path: string, body?: Uint8Array): Promise<HttpReply> {
+    return this.isHttps ? this.requestH2(method, path, body) : this.requestH1(method, path, body);
+  }
+
+  close(): void {
+    this.h1Agent?.destroy();
+    for (let index = 0; index < this.h2Slots.length; index++) {
+      const slot = this.h2Slots[index];
+      if (slot !== null) {
+        slot.usable = false;
+        slot.session.close();
+        this.h2Slots[index] = null;
+      }
+    }
+  }
+}
+
+class WsWriteClient {
+  private socket: net.Socket | tls.TLSSocket;
+  private nextTag = 1;
+  private pending = new Map<number, { resolve: (reply: { status: number; body: Uint8Array }) => void; reject: (error: Error) => void }>();
+  private buf = Buffer.alloc(0);
+  private offset = 0;
+  private fragments: Buffer[] = [];
+  private closed = false;
+
+  private constructor(socket: net.Socket | tls.TLSSocket, trailing: Buffer) {
+    this.socket = socket;
+    if (trailing.length > 0) this.buf = trailing;
+    socket.on("data", (chunk: Buffer) => this.onData(chunk));
+    socket.on("close", () => this.failAll(new Error("websocket closed")));
+    socket.on("error", (error) => this.failAll(error));
+    if (this.buf.length > 0) this.parseFrames();
+  }
+
+  static connect(opts: Options, query: string): Promise<WsWriteClient> {
+    const parsed = new URL(opts.url);
+    const basePath = parsed.pathname.replace(/\/$/, "");
+    const isTls = parsed.protocol === "https:";
+    const port = parsed.port ? Number(parsed.port) : isTls ? 443 : 80;
+    const key = randomBytes(16).toString("base64");
+    return new Promise((resolve, reject) => {
+      const socket = isTls
+        ? tls.connect({ host: parsed.hostname, port, servername: parsed.hostname, ALPNProtocols: ["http/1.1"] })
+        : net.connect({ host: parsed.hostname, port });
+      socket.setNoDelay(true);
+      let handshakeBuf = Buffer.alloc(0);
+      let done = false;
+      const fail = (error: Error): void => {
+        if (done) return;
+        done = true;
+        socket.destroy();
+        reject(error);
+      };
+      const onData = (chunk: Buffer): void => {
+        handshakeBuf = handshakeBuf.length === 0 ? chunk : Buffer.concat([handshakeBuf, chunk]);
+        const end = handshakeBuf.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        const head = handshakeBuf.subarray(0, end).toString("latin1");
+        const statusLine = head.split("\r\n", 1)[0] ?? "";
+        if (!statusLine.includes(" 101 ")) {
+          fail(new Error("websocket upgrade failed: " + statusLine));
+          return;
+        }
+        done = true;
+        socket.off("data", onData);
+        socket.off("error", fail);
+        socket.off("close", onClose);
+        const trailing = handshakeBuf.subarray(end + 4);
+        resolve(new WsWriteClient(socket, trailing.length > 0 ? Buffer.from(trailing) : Buffer.alloc(0)));
+      };
+      const onClose = (): void => fail(new Error("websocket closed during handshake"));
+      socket.on("data", onData);
+      socket.on("error", fail);
+      socket.on("close", onClose);
+      socket.on(isTls ? "secureConnect" : "connect", () => {
+        const linesOut = [
+          "GET " + basePath + "/v1/ws" + query + " HTTP/1.1",
+          "Host: " + parsed.host,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Key: " + key,
+          "Sec-WebSocket-Version: 13",
+        ];
+        for (const [name, value] of Object.entries(opts.headers)) linesOut.push(name + ": " + value);
+        linesOut.push("", "");
+        socket.write(linesOut.join("\r\n"));
+      });
+    });
+  }
+
+  sendWrite(body: Uint8Array): Promise<{ status: number; body: Uint8Array }> {
+    if (this.closed) return Promise.reject(new Error("websocket closed"));
+    const tag = this.nextTag >>> 0;
+    this.nextTag = (this.nextTag + 1) >>> 0;
+    const payload = Buffer.allocUnsafe(4 + body.length);
+    payload.writeUInt32LE(tag, 0);
+    payload.set(body, 4);
+    cost.bytesOut += payload.length;
+    return new Promise((resolve, reject) => {
+      this.pending.set(tag, { resolve, reject });
+      this.sendFrame(0x2, payload);
+    });
+  }
+
+  private sendFrame(opcode: number, payload: Buffer): void {
+    const length = payload.length;
+    const headerLen = length < 126 ? 2 : length < 65536 ? 4 : 10;
+    const frame = Buffer.allocUnsafe(headerLen + 4 + length);
+    frame[0] = 0x80 | opcode;
+    if (length < 126) {
+      frame[1] = 0x80 | length;
+    } else if (length < 65536) {
+      frame[1] = 0x80 | 126;
+      frame.writeUInt16BE(length, 2);
+    } else {
+      frame[1] = 0x80 | 127;
+      frame.writeBigUInt64BE(BigInt(length), 2);
+    }
+    const mask = randomBytes(4);
+    frame[headerLen] = mask[0];
+    frame[headerLen + 1] = mask[1];
+    frame[headerLen + 2] = mask[2];
+    frame[headerLen + 3] = mask[3];
+    const start = headerLen + 4;
+    for (let index = 0; index < length; index++) frame[start + index] = payload[index] ^ mask[index & 3];
+    this.socket.write(frame);
+  }
+
+  private onData(chunk: Buffer): void {
+    const remaining = this.buf.length - this.offset;
+    if (remaining === 0) {
+      this.buf = chunk;
+      this.offset = 0;
+    } else if (this.offset > 0) {
+      this.buf = Buffer.concat([this.buf.subarray(this.offset), chunk]);
+      this.offset = 0;
+    } else {
+      this.buf = Buffer.concat([this.buf, chunk]);
+    }
+    this.parseFrames();
+  }
+
+  private parseFrames(): void {
+    while (this.buf.length - this.offset >= 2) {
+      const b0 = this.buf[this.offset];
+      const b1 = this.buf[this.offset + 1];
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let length = b1 & 0x7f;
+      let pos = this.offset + 2;
+      if (length === 126) {
+        if (this.buf.length - pos < 2) return;
+        length = this.buf.readUInt16BE(pos);
+        pos += 2;
+      } else if (length === 127) {
+        if (this.buf.length - pos < 8) return;
+        length = Number(this.buf.readBigUInt64BE(pos));
+        pos += 8;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (this.buf.length - pos < maskLen + length) return;
+      let payload: Buffer;
+      if (masked) {
+        const mask = this.buf.subarray(pos, pos + 4);
+        pos += 4;
+        payload = Buffer.allocUnsafe(length);
+        for (let index = 0; index < length; index++) payload[index] = this.buf[pos + index] ^ mask[index & 3];
+      } else {
+        payload = this.buf.subarray(pos, pos + length);
+      }
+      this.offset = pos + length;
+      if (opcode === 0x9) {
+        this.sendFrame(0xa, Buffer.from(payload));
+        continue;
+      }
+      if (opcode === 0xa) continue;
+      if (opcode === 0x8) {
+        this.close();
+        return;
+      }
+      if (!fin) {
+        this.fragments.push(Buffer.from(payload));
+        continue;
+      }
+      let message = payload;
+      if (opcode === 0x0 && this.fragments.length > 0) {
+        this.fragments.push(Buffer.from(payload));
+        message = Buffer.concat(this.fragments);
+        this.fragments = [];
+      }
+      if (message.length < 6) continue;
+      cost.bytesIn += message.length;
+      const tag = message.readUInt32LE(0);
+      const status = message.readUInt16LE(4);
+      const body = new Uint8Array(message.subarray(6));
+      const waiter = this.pending.get(tag);
+      if (waiter !== undefined) {
+        this.pending.delete(tag);
+        waiter.resolve({ status, body });
+      }
+    }
+    if (this.offset === this.buf.length) {
+      this.buf = Buffer.alloc(0);
+      this.offset = 0;
+    }
+  }
+
+  private failAll(error: Error): void {
+    this.closed = true;
+    for (const waiter of this.pending.values()) waiter.reject(error);
+    this.pending.clear();
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.sendFrame(0x8, Buffer.alloc(0));
+    } catch {}
+    this.socket.end();
+  }
+}
+
+interface QueuedBatchWrite {
+  body: Uint8Array;
+  sentMs: number;
+  resolve: (reply: { status: number; body: Uint8Array; timing: string | null; lane: string | null }) => void;
+  reject: (error: Error) => void;
+}
+
+class LaneWriteBatcher {
+  private queues = new Map<number, QueuedBatchWrite[]>();
+  private timers = new Map<number, ReturnType<typeof setTimeout>>();
+  private activeAgents = new Map<number, number>();
+  httpRequests = 0;
+
+  constructor(
+    private readonly pool: HttpPool,
+    private readonly batchSize: number,
+    activePerLane: Map<number, number>,
+  ) {
+    for (const [lane, count] of activePerLane) this.activeAgents.set(lane, count);
+  }
+
+  enqueue(lane: number, body: Uint8Array, sentMs: number): Promise<{ status: number; body: Uint8Array; timing: string | null; lane: string | null }> {
+    return new Promise((resolve, reject) => {
+      let queue = this.queues.get(lane);
+      if (queue === undefined) {
+        queue = [];
+        this.queues.set(lane, queue);
+      }
+      queue.push({ body, sentMs, resolve, reject });
+      const target = Math.max(1, Math.min(this.batchSize, this.activeAgents.get(lane) ?? this.batchSize));
+      if (queue.length >= target) {
+        this.flush(lane);
+      } else if (!this.timers.has(lane)) {
+        this.timers.set(
+          lane,
+          setTimeout(() => this.flush(lane), BATCH_FLUSH_WAIT_MS),
+        );
+      }
+    });
+  }
+
+  agentDone(lane: number): void {
+    const remaining = Math.max(0, (this.activeAgents.get(lane) ?? 0) - 1);
+    this.activeAgents.set(lane, remaining);
+    const queue = this.queues.get(lane);
+    if (queue !== undefined && queue.length > 0 && queue.length >= remaining) {
+      this.flush(lane);
+    }
+  }
+
+  private flush(lane: number): void {
+    const timer = this.timers.get(lane);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.timers.delete(lane);
+    }
+    const queue = this.queues.get(lane);
+    if (queue === undefined || queue.length === 0) return;
+    while (queue.length > 0) {
+      const taken = queue.splice(0, this.batchSize);
+      this.httpRequests++;
+      const payload = encodeWriteBatchRequest(taken.map((item) => item.body));
+      void callPool(this.pool, "POST", "/v1/writes", payload)
+        .then((response) => {
+          if (response.status !== 200) {
+            for (const item of taken) item.resolve({ status: response.status, body: response.body, timing: response.timing, lane: response.lane });
+            return;
+          }
+          const decoded = decodeWriteBatchResponse(response.body);
+          if (decoded.length !== taken.length) throw new Error("write batch returned " + decoded.length + " of " + taken.length);
+          for (let index = 0; index < taken.length; index++) {
+            taken[index].resolve({ status: decoded[index].status, body: decoded[index].body, timing: index === 0 ? response.timing : null, lane: response.lane });
+          }
+        })
+        .catch((error: unknown) => {
+          const err = error instanceof Error ? error : new Error(String(error));
+          for (const item of taken) item.reject(err);
+        });
+    }
+  }
 }
 
 function laneHistograms(before: Map<string, number>, after: Map<string, number>, lanes: number): Record<string, unknown>[] {
@@ -202,29 +815,23 @@ function laneHistograms(before: Map<string, number>, after: Map<string, number>,
   return rows;
 }
 
-async function call(opts: Options, method: string, path: string, body?: Uint8Array): Promise<{ status: number; body: Uint8Array; timing: string | null; lane: string | null }> {
-  const response = await fetch(opts.url + path, {
-    method,
-    headers: { ...opts.headers, ...(body ? { "content-type": "application/octet-stream" } : {}) },
-    body: body as BodyInit | undefined,
-  });
-  const bytes = new Uint8Array(await response.arrayBuffer());
+async function callPool(pool: HttpPool, method: string, path: string, body?: Uint8Array): Promise<{ status: number; body: Uint8Array; timing: string | null; lane: string | null }> {
+  const response = await pool.request(method, path, body);
   cost.requests++;
   cost.bytesOut += body?.length ?? 0;
-  cost.bytesIn += bytes.length;
-  for (const part of (response.headers.get("x-nv-cost") ?? "").split(",")) {
+  cost.bytesIn += response.body.length;
+  for (const part of (response.costHeader ?? "").split(",")) {
     const [name, count] = part.split("=");
     if (name === "do") cost.durable += Number(count);
     if (name === "r2-reads") cost.r2Reads += Number(count);
     if (name === "r2-writes") cost.r2Writes += Number(count);
   }
-  const tier = response.headers.get("x-nv-cache");
-  if (tier !== null) cacheTiers.set(tier, (cacheTiers.get(tier) ?? 0) + 1);
-  return { status: response.status, body: bytes, timing: response.headers.get("server-timing"), lane: response.headers.get("x-nv-lane") };
+  if (response.cacheTier !== null) cacheTiers.set(response.cacheTier, (cacheTiers.get(response.cacheTier) ?? 0) + 1);
+  return { status: response.status, body: response.body, timing: response.timing, lane: response.lane };
 }
 
-async function stats(opts: Options): Promise<Map<string, number>> {
-  const response = await call(opts, "GET", "/v1/stats");
+async function stats(pool: HttpPool): Promise<Map<string, number>> {
+  const response = await callPool(pool, "GET", "/v1/stats");
   const out = new Map<string, number>();
   for (const line of decoder.decode(response.body).split("\n")) {
     const [name, value] = line.split(" ");
@@ -296,8 +903,8 @@ function decodePack(bytes: Uint8Array): Map<string, Uint8Array> {
   return out;
 }
 
-async function checkoutPacks(opts: Options, head: Uint8Array): Promise<{ files: number; bytes: number }> {
-  const first = await call(opts, "GET", "/v1/pack/changeset/" + hex(head));
+async function checkoutPacks(pool: HttpPool, head: Uint8Array): Promise<{ files: number; bytes: number }> {
+  const first = await callPool(pool, "GET", "/v1/pack/changeset/" + hex(head));
   if (first.status !== 200) throw new Error("pack " + first.status);
   const held = decodePack(first.body);
   const [rootId] = held.keys();
@@ -307,7 +914,7 @@ async function checkoutPacks(opts: Options, head: Uint8Array): Promise<{ files: 
   let bytes = 0;
   while (level.length > 0) {
     const absent = level.filter((tree) => !held.has("tree/" + tree));
-    const fetched = await Promise.all(absent.map((tree) => call(opts, "GET", "/v1/pack/tree/" + tree)));
+    const fetched = await Promise.all(absent.map((tree) => callPool(pool, "GET", "/v1/pack/tree/" + tree)));
     for (const got of fetched) {
       if (got.status !== 200) throw new Error("pack " + got.status);
       for (const [id, value] of decodePack(got.body)) held.set(id, value);
@@ -321,7 +928,7 @@ async function checkoutPacks(opts: Options, head: Uint8Array): Promise<{ files: 
       }
     }
     const missing = blobs.filter((blob) => !held.has("blob/" + blob));
-    for (const got of await Promise.all(missing.map((blob) => call(opts, "GET", "/v1/frame/blob/" + blob)))) {
+    for (const got of await Promise.all(missing.map((blob) => callPool(pool, "GET", "/v1/frame/blob/" + blob)))) {
       if (got.status !== 200) throw new Error("blob " + got.status);
       bytes += got.body.length;
     }
@@ -332,14 +939,14 @@ async function checkoutPacks(opts: Options, head: Uint8Array): Promise<{ files: 
   return { files, bytes };
 }
 
-async function checkout(opts: Options, head: Uint8Array): Promise<{ files: number; bytes: number }> {
-  if (opts.checkoutMode === "pack") return checkoutPacks(opts, head);
-  const root = await call(opts, "GET", "/v1/root-tree/" + hex(head));
+async function checkout(pool: HttpPool, opts: Options, head: Uint8Array): Promise<{ files: number; bytes: number }> {
+  if (opts.checkoutMode === "pack") return checkoutPacks(pool, head);
+  const root = await callPool(pool, "GET", "/v1/root-tree/" + hex(head));
   if (root.status !== 200) throw new Error("root-tree " + root.status);
   let level: Uint8Array[] = [root.body.slice(0, HASH_BYTES)];
   const blobs: Uint8Array[] = [];
   while (level.length > 0) {
-    const answered = await call(opts, "POST", "/v1/objects", wants(3, level));
+    const answered = await callPool(pool, "POST", "/v1/objects", wants(3, level));
     if (answered.status !== 200) throw new Error("trees " + answered.status);
     const next: Uint8Array[] = [];
     for (const tree of decodeObjects(answered.body)) {
@@ -351,7 +958,7 @@ async function checkout(opts: Options, head: Uint8Array): Promise<{ files: numbe
   let bytes = 0;
   if (opts.checkoutMode === "frames") {
     for (let start = 0; start < blobs.length; start += FRAMES_WANTS_MAX) {
-      const got = await call(opts, "POST", "/v1/frames", wants(1, blobs.slice(start, start + FRAMES_WANTS_MAX)));
+      const got = await callPool(pool, "POST", "/v1/frames", wants(1, blobs.slice(start, start + FRAMES_WANTS_MAX)));
       if (got.status !== 200) throw new Error("frames " + got.status);
       for (const frame of decodeObjects(got.body)) {
         if (frame === null) throw new Error("blob missing");
@@ -365,7 +972,7 @@ async function checkout(opts: Options, head: Uint8Array): Promise<{ files: numbe
     Array.from({ length: 8 }, async () => {
       while (frames.length > 0) {
         const blob = frames.pop()!;
-        const got = await call(opts, "GET", "/v1/frame/blob/" + hex(blob));
+        const got = await callPool(pool, "GET", "/v1/frame/blob/" + hex(blob));
         if (got.status !== 200) throw new Error("blob " + got.status);
         bytes += got.body.length;
       }
@@ -374,157 +981,349 @@ async function checkout(opts: Options, head: Uint8Array): Promise<{ files: numbe
   return { files: blobs.length, bytes };
 }
 
-async function analytics(opts: Options, startedIso: string, endedIso: string): Promise<unknown> {
-  const token = process.env.CF_API_TOKEN;
-  const account = process.env.CF_ACCOUNT_ID;
-  if (!token || !account) return "set CF_API_TOKEN (Account Analytics: Read) and CF_ACCOUNT_ID for CPU time and billed operation counts";
-  const query = `query ($account: String!, $script: String!, $start: Time!, $end: Time!) {
-    viewer { accounts(filter: { accountTag: $account }) {
-      workers: workersInvocationsAdaptive(limit: 100, filter: { scriptName: $script, datetime_geq: $start, datetime_leq: $end }) {
-        sum { requests subrequests errors } quantiles { cpuTimeP50 cpuTimeP99 }
-      }
-      durable: durableObjectsInvocationsAdaptiveGroups(limit: 100, filter: { datetime_geq: $start, datetime_leq: $end }) { sum { requests } }
-      durableCpu: durableObjectsPeriodicGroups(limit: 100, filter: { datetime_geq: $start, datetime_leq: $end }) { sum { cpuTime activeTime storageRowsWritten storageRowsRead } }
-      r2: r2OperationsAdaptiveGroups(limit: 100, filter: { datetime_geq: $start, datetime_leq: $end }) { sum { requests } dimensions { actionType } }
-    } }
-  }`;
+interface AnalyticsResponse {
+  data?: {
+    viewer?: {
+      accounts?: {
+        workers?: { sum?: { requests?: number; subrequests?: number; errors?: number; cpuTimeUs?: number }; quantiles?: { cpuTimeP50?: number; cpuTimeP99?: number } }[];
+        durable?: { sum?: { requests?: number } }[];
+        durableCpu?: { sum?: { cpuTime?: number; activeTime?: number; storageRowsWritten?: number; storageRowsRead?: number } }[];
+        r2?: { sum?: { requests?: number }; dimensions?: { actionType?: string } }[];
+      }[];
+    };
+  };
+  errors?: { message?: string }[];
+}
+
+async function queryGraphql(token: string, query: string, variables: Record<string, string>): Promise<AnalyticsResponse> {
   const response = await fetch("https://api.cloudflare.com/client/v4/graphql", {
     method: "POST",
     headers: { authorization: "Bearer " + token, "content-type": "application/json" },
-    body: JSON.stringify({ query, variables: { account, script: opts.script, start: startedIso, end: endedIso } }),
+    body: JSON.stringify({ query, variables }),
   });
-  return response.json();
+  return (await response.json()) as AnalyticsResponse;
+}
+
+async function analytics(opts: Options, startedIso: string, endedIso: string): Promise<AnalyticsResponse | string> {
+  const token = process.env.CF_API_TOKEN;
+  const account = process.env.CF_ACCOUNT_ID;
+  if (!token || !account) return "set CF_API_TOKEN (Account Analytics: Read) and CF_ACCOUNT_ID for CPU time and billed operation counts";
+  const buildQuery = (withCpuSum: boolean): string =>
+    "query ($account: String!, $script: String!, $start: Time!, $end: Time!) {\n" +
+    "  viewer { accounts(filter: { accountTag: $account }) {\n" +
+    "    workers: workersInvocationsAdaptive(limit: 100, filter: { scriptName: $script, datetime_geq: $start, datetime_leq: $end }) {\n" +
+    "      sum { requests subrequests errors" +
+    (withCpuSum ? " cpuTimeUs" : "") +
+    " } quantiles { cpuTimeP50 cpuTimeP99 }\n" +
+    "    }\n" +
+    "    durable: durableObjectsInvocationsAdaptiveGroups(limit: 100, filter: { datetime_geq: $start, datetime_leq: $end }) { sum { requests } }\n" +
+    "    durableCpu: durableObjectsPeriodicGroups(limit: 100, filter: { datetime_geq: $start, datetime_leq: $end }) { sum { cpuTime activeTime storageRowsWritten storageRowsRead } }\n" +
+    "    r2: r2OperationsAdaptiveGroups(limit: 100, filter: { datetime_geq: $start, datetime_leq: $end }) { sum { requests } dimensions { actionType } }\n" +
+    "  } }\n" +
+    "}";
+  const variables = { account, script: opts.script, start: startedIso, end: endedIso };
+  const first = await queryGraphql(token, buildQuery(true), variables);
+  if (first.errors?.some((err) => (err.message ?? "").includes("cpuTimeUs"))) {
+    return queryGraphql(token, buildQuery(false), variables);
+  }
+  return first;
+}
+
+function billedFromAnalytics(raw: AnalyticsResponse | string, ok: number): Record<string, unknown> | null {
+  if (typeof raw === "string") return null;
+  const account = raw.data?.viewer?.accounts?.[0];
+  if (account === undefined) return null;
+  let workerReqs = 0;
+  let workerCpuUs = 0;
+  let hasCpuSum = false;
+  let workerCpuFallbackUs = 0;
+  for (const row of account.workers ?? []) {
+    const reqs = row.sum?.requests ?? 0;
+    workerReqs += reqs;
+    if (typeof row.sum?.cpuTimeUs === "number") {
+      hasCpuSum = true;
+      workerCpuUs += row.sum.cpuTimeUs;
+    } else if (typeof row.quantiles?.cpuTimeP50 === "number") {
+      workerCpuFallbackUs += reqs * row.quantiles.cpuTimeP50;
+    }
+  }
+  if (!hasCpuSum) workerCpuUs = workerCpuFallbackUs;
+  let doReqs = 0;
+  for (const row of account.durable ?? []) doReqs += row.sum?.requests ?? 0;
+  let doCpuUs = 0;
+  let doActiveUs = 0;
+  let doRowsWritten = 0;
+  let doRowsRead = 0;
+  for (const row of account.durableCpu ?? []) {
+    doCpuUs += row.sum?.cpuTime ?? 0;
+    doActiveUs += row.sum?.activeTime ?? 0;
+    doRowsWritten += row.sum?.storageRowsWritten ?? 0;
+    doRowsRead += row.sum?.storageRowsRead ?? 0;
+  }
+  let r2ClassA = 0;
+  let r2ClassB = 0;
+  for (const row of account.r2 ?? []) {
+    const reqs = row.sum?.requests ?? 0;
+    if (R2_CLASS_A_ACTIONS.has(row.dimensions?.actionType ?? "")) r2ClassA += reqs;
+    else r2ClassB += reqs;
+  }
+  const denom = Math.max(ok, 1);
+  const workerCpuMs = workerCpuUs / 1000;
+  const doCpuMs = doCpuUs / 1000;
+  const doActiveMs = doActiveUs / 1000;
+  const doGbSec = (doActiveUs / 1_000_000) * DO_MEMORY_GB;
+  const workerRequestsUsd = (workerReqs / denom) * 0.3;
+  const workerCpuUsd = (workerCpuMs / denom) * 0.02;
+  const durableObjectRequestsUsd = (doReqs / denom) * 0.15;
+  const durableObjectDurationUsd = (doGbSec / denom) * 12.5;
+  const sqliteRowsWrittenUsd = (doRowsWritten / denom) * 1.0;
+  const sqliteRowsReadUsd = (doRowsRead / denom) * 0.001;
+  const r2ClassAUsd = (r2ClassA / denom) * 4.5;
+  const r2ClassBUsd = (r2ClassB / denom) * 0.36;
+  const total =
+    workerRequestsUsd +
+    workerCpuUsd +
+    durableObjectRequestsUsd +
+    durableObjectDurationUsd +
+    sqliteRowsWrittenUsd +
+    sqliteRowsReadUsd +
+    r2ClassAUsd +
+    r2ClassBUsd;
+  return {
+    workerRequests: round4(workerRequestsUsd),
+    workerCpu: round4(workerCpuUsd),
+    durableObjectRequests: round4(durableObjectRequestsUsd),
+    durableObjectDuration: round4(durableObjectDurationUsd),
+    sqliteRowsWritten: round4(sqliteRowsWrittenUsd),
+    sqliteRowsRead: round4(sqliteRowsReadUsd),
+    r2ClassA: round4(r2ClassAUsd),
+    r2ClassB: round4(r2ClassBUsd),
+    total: round4(total),
+    workerCpuSource: hasCpuSum ? "sum.cpuTimeUs" : "quantiles.cpuTimeP50*requests",
+    raw: {
+      workerRequests: workerReqs,
+      workerCpuMs: round2(workerCpuMs),
+      workerCpuMsPerLand: round4(workerCpuMs / denom),
+      durableObjectRequests: doReqs,
+      durableObjectCpuMs: round2(doCpuMs),
+      durableObjectActiveMs: round2(doActiveMs),
+      durableObjectGbSec: round4(doGbSec),
+      sqliteRowsWritten: doRowsWritten,
+      sqliteRowsRead: doRowsRead,
+      r2ClassA,
+      r2ClassB,
+    },
+  };
 }
 
 async function main(): Promise<void> {
   const opts = options();
-  const seedEdits: [string, string][] = Array.from({ length: opts.seedFiles }, (_, file) => {
-    const path = "src/d" + (file % 50) + "/f" + file + ".txt";
-    return [path, lines(path, 20)];
-  });
-  const seeded = await call(opts, "POST", "/v1/write", writeRequest(null, "seed", seedEdits, opts.ref));
-  if (seeded.status !== 200) throw new Error("seed write answered " + seeded.status + ": " + decoder.decode(seeded.body));
-  const seedHead = landedHead(seeded.body).head;
-  const before = await stats(opts);
-  const costBefore = { ...cost };
-  const startedIso = new Date().toISOString();
-  const samples: number[] = [];
-  const statuses = new Map<number, number>();
-  let rebased = 0;
-  const started = performance.now();
-  await Promise.all(
-    Array.from({ length: opts.agents }, async (_, agent) => {
-      let base = seedHead;
-      const ref = opts.refs === 1 ? opts.ref : opts.ref + "-" + (agent % opts.refs);
-      for (let land = 0; land < opts.lands; land++) {
-        const file = "src/d" + (agent % 50) + "/f" + (agent % opts.seedFiles) + ".txt";
-        const edits: [string, string][] = [
-          [file, lines(file, 20).replace(" line 3\n", " line 3 by agent " + agent + " land " + land + "\n")],
-          ["agents/a" + agent + "/l" + (land % 8) + ".txt", "agent " + agent + " land " + land + "\n"],
-        ];
-        const sent = performance.now();
-        const answer = await call(opts, "POST", "/v1/write", writeRequest(base, "a" + agent + " l" + land, edits, ref));
-        samples.push(performance.now() - sent);
-        recordTiming(answer.timing, answer.lane, performance.now() - sent);
-        statuses.set(answer.status, (statuses.get(answer.status) ?? 0) + 1);
-        if (answer.status !== 200) continue;
-        const landed = landedHead(answer.body);
-        if (landed.rebased) rebased++;
-        base = landed.head;
+  const pool = new HttpPool(opts);
+  const wsAll: WsWriteClient[] = [];
+  try {
+    const seedEdits: [string, string][] = Array.from({ length: opts.seedFiles }, (_, file) => {
+      const path = "src/d" + (file % 50) + "/f" + file + ".txt";
+      return [path, lines(path, 20)];
+    });
+    const seeded = await callPool(pool, "POST", "/v1/write", writeRequest(null, "seed", seedEdits, opts.ref));
+    if (seeded.status !== 200) throw new Error("seed write answered " + seeded.status + ": " + decoder.decode(seeded.body));
+    const seedHead = landedHead(seeded.body).head;
+    const before = await stats(pool);
+    const lanesCount = Math.max(1, before.get("repo_lanes") ?? 1);
+    const agentRefs = Array.from({ length: opts.agents }, (_, agent) => (opts.refs === 1 ? opts.ref : opts.ref + "-" + (agent % opts.refs)));
+    const agentLanes = agentRefs.map((ref) => laneOf(ref, lanesCount));
+    const agentsPerLane = new Map<number, number>();
+    const refsPerLane = new Map<number, Set<string>>();
+    for (let agent = 0; agent < opts.agents; agent++) {
+      const lane = agentLanes[agent];
+      agentsPerLane.set(lane, (agentsPerLane.get(lane) ?? 0) + 1);
+      let refs = refsPerLane.get(lane);
+      if (refs === undefined) {
+        refs = new Set<string>();
+        refsPerLane.set(lane, refs);
       }
-    }),
-  );
-  const elapsed = performance.now() - started;
-  if (opts.settleMs > 0) await new Promise((resolve) => setTimeout(resolve, opts.settleMs));
-  const after = await stats(opts);
-  const landCost = { durable: cost.durable - costBefore.durable, r2Reads: cost.r2Reads - costBefore.r2Reads, r2Writes: cost.r2Writes - costBefore.r2Writes };
-  const delta = (name: string): number => (after.get(name) ?? 0) - (before.get(name) ?? 0);
-  const lands = opts.agents * opts.lands;
-  const ok = statuses.get(200) ?? 0;
-  const head = await call(opts, "GET", "/v1/ref/" + opts.ref);
-  const headHash = head.body.slice(1, 1 + HASH_BYTES);
-  cacheTiers.clear();
-  const checkoutSamples: number[] = [];
-  let checkoutFiles = 0;
-  let checkoutBytes = 0;
-  const checkoutStarted = performance.now();
-  let remaining = opts.checkouts;
-  await Promise.all(
-    Array.from({ length: Math.min(opts.checkoutParallel, opts.checkouts) }, async () => {
-      while (remaining > 0) {
-        remaining--;
-        const sent = performance.now();
-        const done = await checkout(opts, headHash);
-        checkoutSamples.push(performance.now() - sent);
-        checkoutFiles += done.files;
-        checkoutBytes += done.bytes;
-      }
-    }),
-  );
-  const checkoutElapsed = performance.now() - checkoutStarted;
-  const endedIso = new Date().toISOString();
-  const tiers = Object.fromEntries(cacheTiers);
-  const served = [...cacheTiers.values()].reduce((total, count) => total + count, 0);
-  const packs = delta("repo_packs");
-  const sqliteRows = delta("repo_sqliteRows");
-  const perMillion = (count: number, price: number): number => Math.round(((count / Math.max(ok, 1)) * price) * 100) / 100;
-  const report = {
-    url: opts.url,
-    ref: opts.ref,
-    agents: opts.agents,
-    refs: opts.refs,
-    lands,
-    landed: ok,
-    statuses: Object.fromEntries(statuses),
-    rebased,
-    landsPerSecond: Math.round((ok * 1000) / elapsed),
-    writeLatencyMs: latency(samples),
-    writePhasesMs: Object.fromEntries([...phaseSamples].sort(([left], [right]) => (left < right ? -1 : 1)).map(([name, values]) => [name, latency(values)])),
-    lanes: laneHistograms(before, after, after.get("repo_lanes") ?? 1),
-    durableObject: {
-      batches: delta("repo_batches"),
-      callsPerBatch: Number((delta("repo_calls") / Math.max(delta("repo_batches"), 1)).toFixed(1)),
-      packs,
-      packObjectsPerLand: Number((delta("repo_packObjects") / Math.max(ok, 1)).toFixed(1)),
-      packBytesPerLand: Math.round(delta("repo_putBytes") / Math.max(ok, 1)),
-      putMsPerPack: Math.round(delta("repo_putMs") / Math.max(packs, 1)),
-      commitWaitMsPerBatch: Math.round(delta("repo_commitWaitMs") / Math.max(delta("repo_batches"), 1)),
-      storeReadsPerLand: Number((delta("repo_storeReads") / Math.max(ok, 1)).toFixed(2)),
-      failedBatches: delta("repo_failedBatches"),
-      note: "stats are per Durable Object (exact) plus the one isolate that answered /v1/stats (partial)",
-    },
-    costCountsPerLand: {
-      workerRequests: 1,
-      durableObjectRequests: Number((landCost.durable / Math.max(ok, 1)).toFixed(2)),
-      r2ClassA: Number(((landCost.r2Writes + delta("repo_flushes") + delta("repo_directPacks") + delta("repo_mirrorPuts")) / Math.max(ok, 1)).toFixed(3)),
-      r2ClassB: Number(((landCost.r2Reads + delta("repo_storeReads") + delta("repo_packReads")) / Math.max(ok, 1)).toFixed(3)),
-      sqliteRowsWritten: Number((sqliteRows / Math.max(ok, 1)).toFixed(2)),
-    },
-    estimatedUsdPerMillionLands: {
-      workers: 0.3,
-      durableObjectRequests: perMillion(landCost.durable, 0.15),
-      r2ClassA: perMillion(landCost.r2Writes + delta("repo_flushes") + delta("repo_directPacks") + delta("repo_mirrorPuts"), 4.5),
-      r2ClassB: perMillion(landCost.r2Reads + delta("repo_storeReads") + delta("repo_packReads"), 0.36),
-      sqliteRows: perMillion(sqliteRows, 1.0),
-      note: "list prices; excludes Worker and Durable Object duration/CPU (see analytics)",
-    },
-    checkout: {
-      checkouts: opts.checkouts,
-      parallel: opts.checkoutParallel,
-      mode: opts.checkoutMode,
-      filesEach: Math.round(checkoutFiles / Math.max(opts.checkouts, 1)),
-      checkoutsPerSecond: Number(((opts.checkouts * 1000) / checkoutElapsed).toFixed(2)),
-      filesPerSecond: Math.round((checkoutFiles * 1000) / checkoutElapsed),
-      megabytesPerSecond: Number((checkoutBytes / 1e6 / (checkoutElapsed / 1000)).toFixed(2)),
-      latencyMs: latency(checkoutSamples),
-      cacheTiers: tiers,
-      edgeCacheHitRate: Number(((cacheTiers.get("edge") ?? 0) / Math.max(served, 1)).toFixed(4)),
-      anyCacheHitRate: Number((((cacheTiers.get("edge") ?? 0) + (cacheTiers.get("isolate") ?? 0)) / Math.max(served, 1)).toFixed(4)),
-    },
-    totals: { requests: cost.requests, bytesSent: cost.bytesOut, bytesReceived: cost.bytesIn },
-    analytics: await analytics(opts, startedIso, endedIso),
-  };
-  console.log(JSON.stringify(report, null, 2));
+      refs.add(agentRefs[agent]);
+    }
+    const wsByLane = new Map<number, WsWriteClient[]>();
+    let wsUpgrades = 0;
+    let wsMessages = 0;
+    const costBefore = { ...cost };
+    const startedIso = new Date().toISOString();
+    if (opts.transport === "ws") {
+      const activeLanes = [...agentsPerLane.keys()];
+      const connsPerLane = opts.wsConns > 0 ? opts.wsConns : activeLanes.length === 1 ? Math.max(1, Math.min(16, Math.ceil(opts.agents / 128))) : 1;
+      await Promise.all(
+        activeLanes.map(async (lane) => {
+          const laneRefs = refsPerLane.get(lane)!;
+          const query = laneRefs.size === 1 ? "?ref=" + encodeURIComponent([...laneRefs][0]) : "?lane=" + lane;
+          const conns = await Promise.all(Array.from({ length: connsPerLane }, () => WsWriteClient.connect(opts, query)));
+          wsByLane.set(lane, conns);
+          wsAll.push(...conns);
+          wsUpgrades += conns.length;
+        }),
+      );
+      cost.requests += wsUpgrades;
+      cost.durable += wsUpgrades;
+    }
+    const batcher = opts.transport === "batch" ? new LaneWriteBatcher(pool, opts.batchSize, agentsPerLane) : null;
+    const samples: number[] = [];
+    const statuses = new Map<number, number>();
+    let rebased = 0;
+    let httpWriteRequests = 0;
+    const started = performance.now();
+    await Promise.all(
+      Array.from({ length: opts.agents }, async (_, agent) => {
+        let base = seedHead;
+        const ref = agentRefs[agent];
+        const lane = agentLanes[agent];
+        const wsList = wsByLane.get(lane);
+        const ws = wsList !== undefined ? wsList[agent % wsList.length] : null;
+        try {
+          for (let land = 0; land < opts.lands; land++) {
+            const file = "src/d" + (agent % 50) + "/f" + (agent % opts.seedFiles) + ".txt";
+            const edits: [string, string][] = [
+              [file, lines(file, 20).replace(" line 3\n", " line 3 by agent " + agent + " land " + land + "\n")],
+              ["agents/a" + agent + "/l" + (land % 8) + ".txt", "agent " + agent + " land " + land + "\n"],
+            ];
+            const payload = writeRequest(base, "a" + agent + " l" + land, edits, ref);
+            const sent = performance.now();
+            let answer: { status: number; body: Uint8Array; timing: string | null; lane: string | null };
+            if (opts.transport === "ws") {
+              wsMessages++;
+              const replied = await ws!.sendWrite(payload);
+              answer = { status: replied.status, body: replied.body, timing: null, lane: String(lane) };
+            } else if (opts.transport === "batch") {
+              answer = await batcher!.enqueue(lane, payload, sent);
+            } else {
+              httpWriteRequests++;
+              answer = await callPool(pool, "POST", "/v1/write", payload);
+            }
+            const elapsedMs = performance.now() - sent;
+            samples.push(elapsedMs);
+            recordTiming(answer.timing, answer.lane, elapsedMs);
+            statuses.set(answer.status, (statuses.get(answer.status) ?? 0) + 1);
+            if (answer.status !== 200) continue;
+            const landed = landedHead(answer.body);
+            if (landed.rebased) rebased++;
+            base = landed.head;
+          }
+        } finally {
+          batcher?.agentDone(lane);
+        }
+      }),
+    );
+    const elapsed = performance.now() - started;
+    for (const ws of wsAll) ws.close();
+    if (opts.transport === "batch") httpWriteRequests = batcher!.httpRequests;
+    if (opts.transport === "ws") httpWriteRequests = wsUpgrades;
+    if (opts.settleMs > 0) await new Promise((resolve) => setTimeout(resolve, opts.settleMs));
+    const after = await stats(pool);
+    const landCost = { durable: cost.durable - costBefore.durable, r2Reads: cost.r2Reads - costBefore.r2Reads, r2Writes: cost.r2Writes - costBefore.r2Writes };
+    const delta = (name: string): number => (after.get(name) ?? 0) - (before.get(name) ?? 0);
+    const lands = opts.agents * opts.lands;
+    const ok = statuses.get(200) ?? 0;
+    const headRef = opts.refs === 1 ? opts.ref : opts.ref + "-0";
+    const head = await callPool(pool, "GET", "/v1/ref/" + encodeURIComponent(headRef));
+    const headHash = head.body.slice(1, 1 + HASH_BYTES);
+    cacheTiers.clear();
+    const checkoutSamples: number[] = [];
+    let checkoutFiles = 0;
+    let checkoutBytes = 0;
+    const checkoutStarted = performance.now();
+    let remaining = opts.checkouts;
+    await Promise.all(
+      Array.from({ length: Math.min(opts.checkoutParallel, opts.checkouts) }, async () => {
+        while (remaining > 0) {
+          remaining--;
+          const sent = performance.now();
+          const done = await checkout(pool, opts, headHash);
+          checkoutSamples.push(performance.now() - sent);
+          checkoutFiles += done.files;
+          checkoutBytes += done.bytes;
+        }
+      }),
+    );
+    const checkoutElapsed = performance.now() - checkoutStarted;
+    const endedIso = new Date().toISOString();
+    const tiers = Object.fromEntries(cacheTiers);
+    const served = [...cacheTiers.values()].reduce((total, count) => total + count, 0);
+    const packs = delta("repo_packs");
+    const sqliteRows = delta("repo_sqliteRows");
+    const doBilledRequests = opts.transport === "ws" ? wsUpgrades + wsMessages / 20 : landCost.durable;
+    const perMillion = (count: number, price: number): number => round4((count / Math.max(ok, 1)) * price);
+    const estWorkers = perMillion(httpWriteRequests, 0.3);
+    const estDo = perMillion(doBilledRequests, 0.15);
+    const estR2A = perMillion(landCost.r2Writes + delta("repo_flushes") + delta("repo_directPacks") + delta("repo_mirrorPuts"), 4.5);
+    const estR2B = perMillion(landCost.r2Reads + delta("repo_storeReads") + delta("repo_packReads"), 0.36);
+    const estSqlite = perMillion(sqliteRows, 1.0);
+    const analyticsResult = await analytics(opts, startedIso, endedIso);
+    const billedUsdPerMillionLands = billedFromAnalytics(analyticsResult, ok);
+    const report = {
+      url: opts.url,
+      transport: opts.transport,
+      batchSize: opts.transport === "batch" ? opts.batchSize : undefined,
+      wsConnections: opts.transport === "ws" ? wsUpgrades : undefined,
+      ref: opts.ref,
+      agents: opts.agents,
+      refs: opts.refs,
+      lands,
+      landed: ok,
+      statuses: Object.fromEntries(statuses),
+      rebased,
+      landsPerSecond: Math.round((ok * 1000) / elapsed),
+      writeLatencyMs: latency(samples),
+      writePhasesMs: Object.fromEntries([...phaseSamples].sort(([left], [right]) => (left < right ? -1 : 1)).map(([name, values]) => [name, latency(values)])),
+      lanes: laneHistograms(before, after, after.get("repo_lanes") ?? 1),
+      durableObject: {
+        batches: delta("repo_batches"),
+        callsPerBatch: Number((delta("repo_calls") / Math.max(delta("repo_batches"), 1)).toFixed(1)),
+        packs,
+        packObjectsPerLand: Number((delta("repo_packObjects") / Math.max(ok, 1)).toFixed(1)),
+        packBytesPerLand: Math.round(delta("repo_putBytes") / Math.max(ok, 1)),
+        putMsPerPack: Math.round(delta("repo_putMs") / Math.max(packs, 1)),
+        commitWaitMsPerBatch: Math.round(delta("repo_commitWaitMs") / Math.max(delta("repo_batches"), 1)),
+        storeReadsPerLand: Number((delta("repo_storeReads") / Math.max(ok, 1)).toFixed(2)),
+        failedBatches: delta("repo_failedBatches"),
+        note: "stats are per Durable Object (exact) plus the one isolate that answered /v1/stats (partial)",
+      },
+      costCountsPerLand: {
+        workerRequests: Number((httpWriteRequests / Math.max(ok, 1)).toFixed(4)),
+        durableObjectRequests: Number((doBilledRequests / Math.max(ok, 1)).toFixed(4)),
+        r2ClassA: Number(((landCost.r2Writes + delta("repo_flushes") + delta("repo_directPacks") + delta("repo_mirrorPuts")) / Math.max(ok, 1)).toFixed(4)),
+        r2ClassB: Number(((landCost.r2Reads + delta("repo_storeReads") + delta("repo_packReads")) / Math.max(ok, 1)).toFixed(4)),
+        sqliteRowsWritten: Number((sqliteRows / Math.max(ok, 1)).toFixed(4)),
+      },
+      estimatedUsdPerMillionLands: {
+        workers: estWorkers,
+        durableObjectRequests: estDo,
+        r2ClassA: estR2A,
+        r2ClassB: estR2B,
+        sqliteRows: estSqlite,
+        totalExclCpuDuration: round4(estWorkers + estDo + estR2A + estR2B + estSqlite),
+        note: "list prices; excludes Worker CPU and Durable Object activeTime GB-s (see billedUsdPerMillionLands when analytics configured)",
+      },
+      billedUsdPerMillionLands,
+      checkout: {
+        checkouts: opts.checkouts,
+        parallel: opts.checkoutParallel,
+        mode: opts.checkoutMode,
+        filesEach: Math.round(checkoutFiles / Math.max(opts.checkouts, 1)),
+        checkoutsPerSecond: Number(((opts.checkouts * 1000) / Math.max(checkoutElapsed, 1)).toFixed(2)),
+        filesPerSecond: Math.round((checkoutFiles * 1000) / Math.max(checkoutElapsed, 1)),
+        megabytesPerSecond: Number((checkoutBytes / 1e6 / Math.max(checkoutElapsed / 1000, 0.001)).toFixed(2)),
+        latencyMs: latency(checkoutSamples),
+        cacheTiers: tiers,
+        edgeCacheHitRate: Number(((cacheTiers.get("edge") ?? 0) / Math.max(served, 1)).toFixed(4)),
+        anyCacheHitRate: Number((((cacheTiers.get("edge") ?? 0) + (cacheTiers.get("isolate") ?? 0)) / Math.max(served, 1)).toFixed(4)),
+      },
+      totals: { requests: cost.requests, bytesSent: cost.bytesOut, bytesReceived: cost.bytesIn },
+      analytics: analyticsResult,
+    };
+    console.log(JSON.stringify(report, null, 2));
+  } finally {
+    for (const ws of wsAll) ws.close();
+    pool.close();
+  }
 }
 
 await main();

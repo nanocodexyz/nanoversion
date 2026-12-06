@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
-import { type Answer, concat, toHex } from "./codec";
+import { encodeAuthorize } from "./auth";
+import { type Answer, concat, encodeWsWriteResponse, toHex } from "./codec";
 import { Combiner, type RepoStorage, type Seed } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
 import { type PackEntry, encodePack, indexPack } from "./pack";
@@ -10,6 +11,7 @@ import { type Env, engines, route } from "./serve";
 import { type LandTiming } from "./timing";
 import { type LiveItem } from "./ui/live";
 import { LIVE_PATH, RepoLive, addStats, emptyStats } from "./ui/live";
+import { writeLandRef } from "./ui/wire";
 
 export const LEGACY_REF_PREFIX = "ref/";
 export const WARM_ROW_BYTES_MAX = 1024 * 1024;
@@ -25,8 +27,21 @@ export const PACK_READ_GAP_BYTES_MAX = 256 * 1024;
 export const DICTIONARY_RECHECK_MS = 30_000;
 export const SAMPLES_FORWARD_MS = 250;
 export const SAMPLES_FORWARD_MAX = 4096;
-export const RELAY_INTERVAL_MS = 1000;
+export const RELAY_INTERVAL_MS = 200;
 export const RELAY_LANDS_MAX = 60;
+export const WS_WRITE_PATH = "/v1/ws";
+export const WS_WRITE_TAG = "write";
+export const WS_LANES_HEADER = "x-nv-ws-lanes";
+export const WS_LANE_HEADER = "x-nv-ws-lane";
+export const WS_HINT_HEADER = "x-nv-ws-hint";
+
+interface WsWriteMeta {
+  repo: string;
+  lanes: number;
+  lane: number;
+  hint?: number;
+  auth: string;
+}
 
 interface LogBatch {
   seq: number;
@@ -156,7 +171,8 @@ export class RepoObject extends DurableObject<Env> {
   private samplesUnwanted = false;
   private relayOut: LiveItem | null = null;
   private relayTimer: ReturnType<typeof setTimeout> | null = null;
-  readonly rpcs = { write: 0, writeBatch: 0, land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
+  private lastRelayMs = 0;
+  readonly rpcs = { write: 0, writeBatch: 0, wsWrite: 0, land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
   readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
@@ -214,6 +230,9 @@ export class RepoObject extends DurableObject<Env> {
 
   private open(scope: Scope): Combiner {
     this.scope = scope;
+    if (this.lastSiblingLane === null && scope.hint !== undefined && scope.hint !== scope.lane && scope.hint >= 0 && scope.hint < scope.lanes) {
+      this.lastSiblingLane = scope.hint;
+    }
     if (this.combiner !== null) return this.combiner;
     const repo = scope.repo;
     if (this.repo !== repo) {
@@ -227,7 +246,16 @@ export class RepoObject extends DurableObject<Env> {
     const combiner = new Combiner(engines, this.env.OBJECTS, this.storage(), this.refs, cache, repo);
     this.combiner = combiner;
     const relay = scope.lane === 0 ? null : (item: LiveItem) => this.relaySoon(item);
-    this.live = new RepoLive(this.ctx, repo, this.refs, this.env.HUB, (call) => combiner.read(call), relay);
+    const liveState = new Proxy(this.ctx, {
+      get: (target, prop) => {
+        if (prop === "getWebSockets") {
+          return (tag?: string) => target.getWebSockets(tag).filter((ws) => !target.getTags(ws).includes(WS_WRITE_TAG));
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    this.live = new RepoLive(liveState, repo, this.refs, this.env.HUB, (call) => combiner.read(call), relay);
     combiner.onPublish = (changes, batch, answers) => {
       this.live?.published(changes, batch, answers);
       const dictionary = changes.get(DICTIONARY_REF);
@@ -292,8 +320,11 @@ export class RepoObject extends DurableObject<Env> {
         held.more += dropped;
       }
     }
-    this.relayTimer ??= setTimeout(() => {
+    if (this.relayTimer !== null) return;
+    const delay = Math.max(0, this.lastRelayMs + RELAY_INTERVAL_MS - Date.now());
+    this.relayTimer = setTimeout(() => {
       this.relayTimer = null;
+      this.lastRelayMs = Date.now();
       const taken = this.relayOut;
       this.relayOut = null;
       const scope = this.scope;
@@ -301,7 +332,7 @@ export class RepoObject extends DurableObject<Env> {
       void this.stub(0)
         .relay(scopeOf(scope.repo, scope.lanes, 0), taken)
         .catch(() => {});
-    }, RELAY_INTERVAL_MS);
+    }, delay);
   }
 
   private teachLanes(dictionary: Uint8Array): void {
@@ -688,6 +719,7 @@ export class RepoObject extends DurableObject<Env> {
       rest = rest.filter((id) => !have.has(id));
     };
     if (this.lastSiblingLane !== null) await tryLane(this.lastSiblingLane);
+    if (rest.length > 0 && scope.hint !== undefined) await tryLane(scope.hint);
     if (rest.length > 0) await tryLane(laneOf("main", scope.lanes));
     if (rest.length === 0) return found;
     const others = Array.from({ length: scope.lanes }, (_, lane) => lane).filter((lane) => !tried.has(lane));
@@ -751,18 +783,93 @@ export class RepoObject extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const routed = route(new URL(request.url).pathname);
-    if (routed === null || routed.path !== LIVE_PATH) return new Response("no route", { status: 404 });
-    this.open(scopeOf(routed.repo, Math.max(this.laneCount, 1), 0));
-    return this.live!.accept(request);
+    if (routed === null) return new Response("no route", { status: 404 });
+    if (routed.path === LIVE_PATH) {
+      this.open(scopeOf(routed.repo, Math.max(this.laneCount, 1), 0));
+      return this.live!.accept(request);
+    }
+    if (routed.path === WS_WRITE_PATH) {
+      if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response("want a WebSocket upgrade", { status: 426 });
+      const lanes = Number(request.headers.get(WS_LANES_HEADER) ?? Math.max(this.laneCount, 1));
+      const lane = Number(request.headers.get(WS_LANE_HEADER) ?? 0);
+      const hintRaw = request.headers.get(WS_HINT_HEADER);
+      const hint = hintRaw !== null ? Number(hintRaw) : undefined;
+      this.open(scopeOf(routed.repo, lanes, lane, hint));
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.ctx.acceptWebSocket(server, [WS_WRITE_TAG]);
+      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+      const meta: WsWriteMeta = {
+        repo: routed.repo,
+        lanes,
+        lane,
+        hint,
+        auth: this.env.NV_AUTH_KEYS ? (request.headers.get("authorization") ?? "") : "",
+      };
+      server.serializeAttachment(meta);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    return new Response("no route", { status: 404 });
   }
 
-  webSocketMessage(): void {}
+  webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
+    if (!this.ctx.getTags(socket).includes(WS_WRITE_TAG)) return;
+    if (!(message instanceof ArrayBuffer) || message.byteLength < 4) return;
+    const tag = new DataView(message).getUint32(0, true);
+    const body = new Uint8Array(message, 4);
+    const meta = socket.deserializeAttachment() as WsWriteMeta | null;
+    if (meta === null) {
+      try {
+        socket.send(encodeWsWriteResponse(tag, 500, encoder.encode("missing socket scope")));
+      } catch {}
+      return;
+    }
+    const scope = scopeOf(meta.repo, meta.lanes, meta.lane, meta.hint);
+    const combiner = this.open(scope);
+    let landsOn: string | null = null;
+    try {
+      landsOn = writeLandRef(body);
+    } catch {
+      try {
+        socket.send(encodeWsWriteResponse(tag, 400, encoder.encode("invalid write request")));
+      } catch {}
+      return;
+    }
+    if (landsOn === null || laneOf(landsOn, scope.lanes) !== scope.lane) {
+      try {
+        socket.send(encodeWsWriteResponse(tag, 400, encoder.encode("write ref does not belong to this lane")));
+      } catch {}
+      return;
+    }
+    if (this.env.NV_AUTH_KEYS !== undefined && this.env.NV_AUTH_KEYS !== "") {
+      const input = encodeAuthorize(this.env.NV_AUTH_KEYS, scope.repo, Date.now() / 1000, meta.auth, "POST", "/v1/write", body);
+      const refused = engines().authorize(input);
+      if (refused !== null) {
+        try {
+          socket.send(encodeWsWriteResponse(tag, refused.status, refused.body));
+        } catch {}
+        return;
+      }
+    }
+    this.rpcs.wsWrite++;
+    void this.adoptDictionary(combiner, scope).catch(() => {});
+    const task = combiner.submitTimed({ method: "POST", target: "/v1/write", body }).then(({ answer }) => {
+      try {
+        socket.send(encodeWsWriteResponse(tag, answer.status, answer.body));
+      } catch {}
+    });
+    this.ctx.waitUntil(task);
+  }
 
   webSocketClose(socket: WebSocket, code: number): void {
     try {
-      socket.close(code === 1005 ? 1000 : code, "closed");
+      socket.close(code === 1005 || code === 1006 ? 1000 : code, "closed");
     } catch {}
   }
 
-  webSocketError(): void {}
+  webSocketError(socket: WebSocket): void {
+    try {
+      socket.close(1011, "error");
+    } catch {}
+  }
 }
