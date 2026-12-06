@@ -118,7 +118,7 @@ async function main(): Promise<void> {
   let packSequence = 0;
   const index = new Map<string, Uint8Array>();
   const storage = {
-    writePack: async (objects: Pending[]): Promise<void> => {
+    writeBatch: async (objects: Pending[]): Promise<void> => {
       const { bytes, offsets } = encodePack(objects);
       await bucket.put("bench/packs/" + packSequence++, bytes);
       objects.forEach((object, position) => index.set(object.id, bytes.subarray(offsets[position], offsets[position] + object.bytes.length)));
@@ -128,8 +128,6 @@ async function main(): Promise<void> {
       if (found.length > 0) await delay();
       return found;
     },
-    publish: (): void => {},
-    warm: (): void => {},
     mirror: (): void => {},
   };
   const combiner = new Combiner(() => durable, bucket, storage, refs, new ObjectCache(CACHE_BYTES_MAX), "bench");

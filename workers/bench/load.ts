@@ -18,6 +18,7 @@ interface Options {
   checkoutMode: string;
   headers: Record<string, string>;
   script: string;
+  settleMs: number;
 }
 
 function options(): Options {
@@ -47,6 +48,7 @@ function options(): Options {
     checkoutMode: value("checkout-mode", "frames"),
     headers,
     script: value("script", "nanoversion"),
+    settleMs: Number(value("settle-ms", "11000")),
   };
 }
 
@@ -314,6 +316,7 @@ async function main(): Promise<void> {
     }),
   );
   const elapsed = performance.now() - started;
+  if (opts.settleMs > 0) await new Promise((resolve) => setTimeout(resolve, opts.settleMs));
   const after = await stats(opts);
   const landCost = { durable: cost.durable - costBefore.durable, r2Reads: cost.r2Reads - costBefore.r2Reads, r2Writes: cost.r2Writes - costBefore.r2Writes };
   const delta = (name: string): number => (after.get(name) ?? 0) - (before.get(name) ?? 0);
@@ -371,14 +374,14 @@ async function main(): Promise<void> {
     costCountsPerLand: {
       workerRequests: 1,
       durableObjectRequests: Number((landCost.durable / Math.max(ok, 1)).toFixed(2)),
-      r2ClassA: Number(((landCost.r2Writes + packs + delta("repo_mirrorPuts")) / Math.max(ok, 1)).toFixed(3)),
+      r2ClassA: Number(((landCost.r2Writes + delta("repo_flushes") + delta("repo_directPacks") + delta("repo_mirrorPuts")) / Math.max(ok, 1)).toFixed(3)),
       r2ClassB: Number(((landCost.r2Reads + delta("repo_storeReads") + delta("repo_packReads")) / Math.max(ok, 1)).toFixed(3)),
       sqliteRowsWritten: Number((sqliteRows / Math.max(ok, 1)).toFixed(2)),
     },
     estimatedUsdPerMillionLands: {
       workers: 0.3,
       durableObjectRequests: perMillion(landCost.durable, 0.15),
-      r2ClassA: perMillion(landCost.r2Writes + packs + delta("repo_mirrorPuts"), 4.5),
+      r2ClassA: perMillion(landCost.r2Writes + delta("repo_flushes") + delta("repo_directPacks") + delta("repo_mirrorPuts"), 4.5),
       r2ClassB: perMillion(landCost.r2Reads + delta("repo_storeReads") + delta("repo_packReads"), 0.36),
       sqliteRows: perMillion(sqliteRows, 1.0),
       note: "list prices; excludes Worker and Durable Object duration/CPU (see analytics)",

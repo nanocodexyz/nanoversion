@@ -10,14 +10,11 @@ export const ROUND_PATH = "/v1/edge/round";
 export const TRAIN_PATH = "/v1/edge/train";
 export const TRAIN_CLASS_BYTES = 699_050;
 export const TRAIN_CLASS_SAMPLES_MAX = 2048;
-export const WARM_OBJECT_BYTES_MAX = 1024;
 export const CREATED_CHANGESETS_MAX = 65536;
 
 export interface RepoStorage {
-  writePack(objects: Pending[]): Promise<void>;
+  writeBatch(objects: Pending[], refs: Map<string, Uint8Array>, generation: number): Promise<void>;
   readIndexed: Lookaside;
-  publish(changes: Map<string, Uint8Array>): void;
-  warm(objects: Pending[]): void;
   mirror(changes: Map<string, Uint8Array>): void;
 }
 
@@ -50,7 +47,6 @@ export class Combiner {
     storeReadMs: 0,
     stepMs: 0,
     commitWaitMs: 0,
-    publishMs: 0,
     refWrites: 0,
     failedBatches: 0,
     computeMs: 0,
@@ -184,7 +180,7 @@ export class Combiner {
     }
     for (const [name, hash] of overlay.changes) this.speculative.set(name, hash);
     if (target === TRAIN_PATH && overlay.changes.size === 0) this.samples.requested = false;
-    const flushed = this.writePack(objects);
+    const flushed = this.writeBatch(objects, overlay.changes, generation);
     const previous = this.chain;
     const commit = (async () => {
       const waited = Date.now();
@@ -193,9 +189,6 @@ export class Combiner {
       this.totals.commitWaitMs += Date.now() - waited;
       if (generation !== this.generation) throw new Error("an earlier batch failed");
       if (overlay.changes.size > 0) {
-        const publishing = Date.now();
-        this.storage.publish(overlay.changes);
-        this.totals.publishMs += Date.now() - publishing;
         for (const [name, hash] of overlay.changes) this.published.set(name, hash);
         this.totals.refWrites++;
         if (overlay.changes.has(DICTIONARY_REF)) this.totals.trained++;
@@ -204,7 +197,6 @@ export class Combiner {
         this.cache.set(object.id, object.bytes);
         this.inflight.delete(object.id);
       }
-      this.storage.warm(objects.filter((object) => object.bytes.length <= WARM_OBJECT_BYTES_MAX));
       if (overlay.changes.size > 0) this.storage.mirror(overlay.changes);
       if (overlay.changes.size > 0) this.onPublish?.(overlay.changes, batch, answers);
       this.sample(objects.filter((object) => object.id.startsWith("tree/")).map((object) => [object.id, object.bytes.length]));
@@ -222,10 +214,10 @@ export class Combiner {
     void tracked.finally(() => this.commits.delete(tracked));
   }
 
-  private async writePack(objects: Pending[]): Promise<void> {
-    if (objects.length === 0) return;
+  private async writeBatch(objects: Pending[], refs: Map<string, Uint8Array>, generation: number): Promise<void> {
+    if (objects.length === 0 && refs.size === 0) return;
     const started = Date.now();
-    await this.storage.writePack(objects);
+    await this.storage.writeBatch(objects, refs, generation);
     this.totals.putMs += Date.now() - started;
     this.totals.put++;
     this.totals.packs++;
