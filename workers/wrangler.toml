@@ -1,4 +1,4 @@
-name = "nanoversion"
+name = "nanoversion-edge"
 main = "src/index.ts"
 compatibility_date = "2025-11-01"
 
@@ -19,7 +19,7 @@ fallthrough = false
 
 [[r2_buckets]]
 binding = "OBJECTS"
-bucket_name = "nanoversion-objects"
+bucket_name = "nanoversion-edge-objects"
 
 [[durable_objects.bindings]]
 name = "REPOS"

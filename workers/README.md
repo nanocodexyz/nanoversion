@@ -18,7 +18,7 @@ The nanoversion server at the edge: the same Rust core compiled to wasm32, objec
 
 | binding | kind | holds |
 | --- | --- | --- |
-| `OBJECTS` | R2 bucket `nanoversion-objects` | packs at `{repo}/packs/{uuid}`, objects written outside packs at `{repo}/{namespace}/{hex}`, a mirror of refs at `{repo}/refs/{name}`; every object is a native frame |
+| `OBJECTS` | R2 bucket `nanoversion-edge-objects` | packs at `{repo}/packs/{uuid}`, objects written outside packs at `{repo}/{namespace}/{hex}`, a mirror of refs at `{repo}/refs/{name}`; every object is a native frame |
 | `REPOS` | Durable Object class `RepoObject` (SQLite-backed, migration `v1`) | refs, the pack index and the warm set, one object per repository |
 | `CACHE_BYTES_MAX` | var | frame cache bound per Worker isolate (32 MiB) |
 | `REPO_CACHE_BYTES_MAX` | var | frame cache bound per Durable Object (64 MiB) |
@@ -69,7 +69,7 @@ Pages that name a ref follow it: the log prepends new changesets, and an open fi
 cd workers
 npm ci
 npx wrangler login
-npx wrangler r2 bucket create nanoversion-objects
+npx wrangler r2 bucket create nanoversion-edge-objects
 npx wrangler deploy
 ```
 
