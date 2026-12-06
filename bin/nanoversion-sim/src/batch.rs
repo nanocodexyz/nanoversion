@@ -113,6 +113,14 @@ impl Sim {
             self.agents[agent].work = next;
         }
         self.queue.splice(0..0, round.deferred);
+        if let Some(job) = &round.history
+            && self.prng.chance(900)
+        {
+            let (result, counts) = self.op_lane(|lane| lane.publish_root(job));
+            self.event(format!("publish root of {:?}: {result:?}", job.top));
+            self.check_cost("publish root", counts, Cost::change(1, 1, 1))?;
+            self.check_behind()?;
+        }
         if let Some(job) = round.history
             && self.prng.chance(700)
         {

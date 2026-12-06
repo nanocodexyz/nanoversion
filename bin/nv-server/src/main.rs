@@ -453,8 +453,14 @@ impl Handler for ServeHandler {
     fn handle(&self, request: Request) -> Response {
         if request.method == "GET" && request.path() == "/v1/stats" {
             let usage = self.service.repo.store.inner.inner.young().log_usage();
+            let lanes = self
+                .service
+                .combiner
+                .as_ref()
+                .map(|combiner| combiner.stats.lines())
+                .unwrap_or_default();
             return stats_response(format!(
-                "{}store_objects {}
+                "{}{lanes}store_objects {}
 store_index_bytes {}
 store_segments {}
 store_refreshes {}

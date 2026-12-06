@@ -4,8 +4,10 @@ use nanoversion_core::{
     Hash, HistoryJob, LandLog, LandOutcome, ObjectStore, Prepare, Prepared, RefStore, Refusal, Repo, StoreError, Touched,
 };
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CombinerConfig {
@@ -37,7 +39,33 @@ struct Job {
     prepared: Prepared,
 }
 
+#[derive(Default)]
+pub struct LaneStats {
+    rounds: AtomicU64,
+    lands: AtomicU64,
+    landed: AtomicU64,
+    round_us: AtomicU64,
+}
+
+impl LaneStats {
+    pub fn lines(&self) -> String {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        format!(
+            "lane_rounds {}
+lane_lands {}
+lane_landed {}
+lane_round_us {}
+",
+            read(&self.rounds),
+            read(&self.lands),
+            read(&self.landed),
+            read(&self.round_us)
+        )
+    }
+}
+
 pub struct Combiner<S> {
+    pub stats: Arc<LaneStats>,
     repo: Arc<Repo<S>>,
     lanes: Mutex<BTreeMap<String, SyncSender<Job>>>,
     writers: Mutex<Option<Arc<Writers>>>,
@@ -49,6 +77,7 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
         assert!(config.lanes_max > 0 && config.mailbox_lands_max > 0 && config.history_jobs_max > 0);
         assert!(config.writer_queue_puts_max > 0);
         Combiner {
+            stats: Arc::new(LaneStats::default()),
             repo,
             lanes: Mutex::new(BTreeMap::new()),
             writers: Mutex::new(None),
@@ -109,11 +138,14 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
             Arc::new(TreeCache::new(self.config.history_tree_cache_entries_max)),
         );
         let name = ref_name.to_string();
+        let stats = Arc::clone(&self.stats);
         let cache_entries_max = self.config.history_tree_cache_entries_max;
         spawn(format!("history {ref_name}"), move || {
             run_history(history_repo, &jobs, cache_entries_max)
         })?;
-        spawn(format!("land {ref_name}"), move || run_lane(&lane_repo, &name, &receiver, &history))?;
+        spawn(format!("land {ref_name}"), move || {
+            run_lane(&lane_repo, &name, &receiver, &history, &stats)
+        })?;
         lanes.insert(ref_name.to_string(), sender.clone());
         Ok(sender)
     }
@@ -150,8 +182,10 @@ fn run_history<S: ObjectStore + RefStore>(mut repo: Repo<S>, jobs: &Receiver<His
                 Err(_) => return,
             },
         };
+        let _ = repo.publish_root(&job);
         let mut touched = Touched::of(&job.changes.iter().map(|(change, _)| change.clone()).collect::<Vec<_>>());
         while let Ok(following) = jobs.try_recv() {
+            let _ = repo.publish_root(&following);
             let changes: Vec<_> = following.changes.iter().map(|(change, _)| change.clone()).collect();
             if following.head != job.top || touched.overlaps(&changes) {
                 next = Some(following);
@@ -159,6 +193,7 @@ fn run_history<S: ObjectStore + RefStore>(mut repo: Repo<S>, jobs: &Receiver<His
             }
             touched.extend(&Touched::of(&changes));
             job.top = following.top;
+            job.root = following.root;
             job.changes.extend(following.changes);
         }
         if repo.derive_history(&job).is_err() {
@@ -167,7 +202,13 @@ fn run_history<S: ObjectStore + RefStore>(mut repo: Repo<S>, jobs: &Receiver<His
     }
 }
 
-fn run_lane<S: ObjectStore + RefStore>(repo: &Repo<S>, ref_name: &str, receiver: &Receiver<Job>, history: &SyncSender<HistoryJob>) {
+fn run_lane<S: ObjectStore + RefStore>(
+    repo: &Repo<S>,
+    ref_name: &str,
+    receiver: &Receiver<Job>,
+    history: &SyncSender<HistoryJob>,
+    stats: &LaneStats,
+) {
     let batch_max = repo.config.land_batch_max as usize;
     assert!(batch_max > 0);
     let mut log = LandLog::new();
@@ -185,7 +226,14 @@ fn run_lane<S: ObjectStore + RefStore>(repo: &Repo<S>, ref_name: &str, receiver:
                 Err(_) => break,
             }
         }
+        let started = Instant::now();
+        let lands = waiting.len() as u64;
         let round = repo.land_round(ref_name, std::mem::take(&mut waiting), &mut log);
+        let landed = round.finished.iter().filter(|(_, result)| result.is_ok()).count() as u64;
+        stats.rounds.fetch_add(1, Ordering::Relaxed);
+        stats.lands.fetch_add(lands, Ordering::Relaxed);
+        stats.landed.fetch_add(landed, Ordering::Relaxed);
+        stats.round_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         for (reply, result) in round.finished {
             reply(result);
         }

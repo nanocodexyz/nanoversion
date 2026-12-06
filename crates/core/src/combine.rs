@@ -82,6 +82,8 @@ pub struct LandLog {
     trees: Option<Arc<TreeCache>>,
     objects: Option<ObjectCache>,
     ancestry: AncestryMap,
+    trusted: bool,
+    root: Option<(Hash, Hash)>,
 }
 
 impl LandLog {
@@ -94,6 +96,7 @@ impl LandLog {
     }
 
     fn reset(&mut self, head: Option<Hash>) {
+        self.trusted = false;
         self.heads.clear();
         if let Some(head) = head {
             self.heads.push_back((head, Touched::default()));
@@ -106,6 +109,10 @@ impl LandLog {
             self.heads.pop_front();
         }
         self.heads.push_back((head, touched));
+    }
+
+    fn knows(&self, head: &Hash) -> bool {
+        self.heads.iter().rev().any(|(known, _)| known == head)
     }
 
     pub fn since(&self, from: &Hash) -> Option<Touched> {
@@ -128,6 +135,7 @@ pub struct Round<T> {
 pub struct HistoryJob {
     pub head: Hash,
     pub top: Hash,
+    pub root: Hash,
     pub changes: Vec<(Change, Hash)>,
 }
 
@@ -142,12 +150,14 @@ struct Pending<T> {
     finished: Vec<(T, Result<LandOutcome, Refusal>)>,
     deferred: Vec<(usize, T, Prepared)>,
     history: Option<HistoryJob>,
+    held: Vec<(usize, T, Prepared, Result<LandOutcome, Refusal>)>,
+    trusted: bool,
 }
 
 enum Valid {
     Ready(Prepared),
     Retry(Prepared),
-    Done(Result<LandOutcome, Refusal>),
+    Done(Result<LandOutcome, Refusal>, Prepared),
 }
 
 fn landed(changeset: Hash, previous: Option<Hash>, rebased: bool, attempts: u32) -> LandOutcome {
@@ -290,6 +300,8 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             finished: Vec::new(),
             deferred: Vec::new(),
             history: None,
+            held: Vec::new(),
+            trusted: false,
         };
         scoped.round(ref_name, items, log, &mut pending);
         drop(scoped);
@@ -314,15 +326,38 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     }
 
     fn round<T>(&self, ref_name: &str, items: Vec<(T, Prepared)>, log: &mut LandLog, pending: &mut Pending<T>) {
-        let head = match self.store.get_ref(ref_name) {
-            Ok(head) => head,
-            Err(error) => {
-                for (order, (tag, prepared)) in items.into_iter().enumerate() {
-                    self.retry_later(pending, order, tag, prepared, Some(error.clone()));
-                }
-                return;
+        pending.trusted = log.trusted && items.iter().all(|(_, prepared)| prepared.onto.is_none_or(|onto| log.knows(&onto)));
+        let published = self.round_on(ref_name, items, log, pending);
+        for (order, tag, prepared, result) in std::mem::take(&mut pending.held) {
+            match published {
+                true => pending.finished.push((tag, result)),
+                false => pending.deferred.push((order, tag, prepared)),
             }
+        }
+    }
+
+    fn refuse<T>(&self, pending: &mut Pending<T>, order: usize, tag: T, prepared: Prepared, result: Result<LandOutcome, Refusal>) {
+        match pending.trusted {
+            true => pending.held.push((order, tag, prepared, result)),
+            false => pending.finished.push((tag, result)),
+        }
+    }
+
+    fn round_on<T>(&self, ref_name: &str, items: Vec<(T, Prepared)>, log: &mut LandLog, pending: &mut Pending<T>) -> bool {
+        let trusted = pending.trusted;
+        let head = match trusted {
+            true => log.last(),
+            false => match self.store.get_ref(ref_name) {
+                Ok(head) => head,
+                Err(error) => {
+                    for (order, (tag, prepared)) in items.into_iter().enumerate() {
+                        self.retry_later(pending, order, tag, prepared, Some(error.clone()));
+                    }
+                    return false;
+                }
+            },
         };
+        log.trusted = false;
         self.log_sync(log, head);
         let mut known = std::mem::take(&mut log.ancestry);
         if known.len() as u64 > self.config.land_overlay_objects_max {
@@ -331,21 +366,25 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         let (stack, touched) = self.stack_items(head, items, log, &mut known, pending);
         log.ancestry = known;
         if stack.is_empty() {
-            return;
+            return false;
         }
-        let (stack, history) = match self.stack_trees(head, &stack) {
+        let (stack, history) = match self.stack_trees(head, &stack, log) {
             Ok(history) => (stack, history),
             Err(Refusal::Store(error)) => {
                 for stacked in stack {
                     self.retry_later(pending, stacked.order, stacked.tag, stacked.prepared, Some(error.clone()));
                 }
-                return;
+                return false;
             }
             Err(_) => (self.stack_eagerly(head, stack, pending), None),
         };
-        if !stack.is_empty() && self.publish(ref_name, head, stack, touched, log, pending) {
-            pending.history = history;
+        if stack.is_empty() || !self.publish(ref_name, head, stack, touched, log, pending) {
+            return false;
         }
+        log.trusted = true;
+        log.root = history.as_ref().map(|job| (job.top, job.root));
+        pending.history = history;
+        true
     }
 
     fn retry_later<T>(&self, pending: &mut Pending<T>, order: usize, tag: T, mut prepared: Prepared, error: Option<StoreError>) {
@@ -418,8 +457,8 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                     self.retry_later(pending, order, tag, item, error);
                     continue;
                 }
-                Valid::Done(result) => {
-                    pending.finished.push((tag, result));
+                Valid::Done(result, item) => {
+                    self.refuse(pending, order, tag, item, result);
                     continue;
                 }
             };
@@ -436,7 +475,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                     id,
                 }),
                 Err(Refusal::Store(error)) => self.retry_later(pending, order, tag, item, Some(error)),
-                Err(refusal) => pending.finished.push((tag, Err(refusal))),
+                Err(refusal) => self.refuse(pending, order, tag, item, Err(refusal)),
             }
         }
         (stack, batch)
@@ -477,7 +516,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 item.store_error = Some(error);
                 Valid::Retry(item)
             }
-            Prepare::Done(result) => Valid::Done(result),
+            Prepare::Done(result) => Valid::Done(result, item),
         }
     }
 
@@ -506,7 +545,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         Ok(id)
     }
 
-    fn stack_trees<T>(&self, head: Option<Hash>, stack: &[Stacked<T>]) -> Result<Option<HistoryJob>, Refusal> {
+    fn stack_trees<T>(&self, head: Option<Hash>, stack: &[Stacked<T>], log: &LandLog) -> Result<Option<HistoryJob>, Refusal> {
         let top = stack.last().expect("stack is not empty").id;
         if self.config.canary == Canary::CombinerReplaysStack {
             for stacked in stack {
@@ -522,7 +561,10 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             self.history_tree(&top)?;
             return Ok(None);
         };
-        let root = self.root_tree(&head)?;
+        let root = match log.root {
+            Some((top, root)) if top == head => root,
+            _ => self.root_tree(&head)?,
+        };
         let edits: Vec<Edit> = stack
             .iter()
             .flat_map(|stacked| {
@@ -534,12 +576,18 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             })
             .collect();
         let root = self.rewrite_root_edits(&root, &edits, Flavor::Content)?;
-        self.put_derived_hash(DERIVED_ROOT_TREE, &top, &root)?;
         let changes = stack
             .iter()
             .flat_map(|stacked| stacked.prepared.changes.iter().map(|change| (change.clone(), stacked.id)))
             .collect();
-        Ok(Some(HistoryJob { head, top, changes }))
+        Ok(Some(HistoryJob { head, top, root, changes }))
+    }
+
+    pub fn publish_root(&self, job: &HistoryJob) -> Result<(), Refusal> {
+        if self.derived_hash(DERIVED_ROOT_TREE, &job.top)?.is_some() {
+            return Ok(());
+        }
+        self.put_derived_hash(DERIVED_ROOT_TREE, &job.top, &job.root)
     }
 
     pub fn derive_history(&self, job: &HistoryJob) -> Result<(), Refusal> {
@@ -580,7 +628,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             match id {
                 Ok(id) => rebuilt.push(Stacked { id, ..stacked }),
                 Err(Refusal::Store(error)) => self.retry_later(pending, stacked.order, stacked.tag, stacked.prepared, Some(error)),
-                Err(refusal) => pending.finished.push((stacked.tag, Err(refusal))),
+                Err(refusal) => self.refuse(pending, stacked.order, stacked.tag, stacked.prepared, Err(refusal)),
             }
         }
         rebuilt
@@ -595,6 +643,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         log: &mut LandLog,
         pending: &mut Pending<T>,
     ) -> bool {
+        let trusted = pending.trusted;
         let top = stack.last().expect("stack is not empty").id;
         let (swapped, error) = match self.store.compare_and_swap(ref_name, head, top) {
             Ok(swapped) => (swapped, None),
@@ -604,9 +653,15 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             true => true,
             false => match self.landed_anyway(ref_name, &top) {
                 Ok(found) => found,
-                Err(refusal) => {
+                Err(Refusal::Store(failed)) => {
                     for stacked in stack {
-                        pending.finished.push((stacked.tag, Err(refusal.clone())));
+                        pending.finished.push((stacked.tag, Err(Refusal::Store(failed.clone()))));
+                    }
+                    return false;
+                }
+                Err(_) => {
+                    for stacked in stack {
+                        self.retry_later(pending, stacked.order, stacked.tag, stacked.prepared, error.clone());
                     }
                     return false;
                 }
@@ -614,7 +669,10 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         };
         if !on_main {
             for stacked in stack {
-                self.retry_later(pending, stacked.order, stacked.tag, stacked.prepared, error.clone());
+                match (trusted, &error) {
+                    (true, None) => pending.deferred.push((stacked.order, stacked.tag, stacked.prepared)),
+                    _ => self.retry_later(pending, stacked.order, stacked.tag, stacked.prepared, error.clone()),
+                }
             }
             return false;
         }
