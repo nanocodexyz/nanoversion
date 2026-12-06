@@ -67,16 +67,21 @@ export interface Pending {
 }
 
 export interface Counters {
+  storeReads: number;
+  storeReadMs: number;
+  lookasides: number;
+  stepMs: number;
   steps: number;
   rounds: number;
   fetched: number;
   fetchedBytes: number;
   put: number;
   putBytes: number;
+  putMs: number;
 }
 
 export function counters(): Counters {
-  return { steps: 0, rounds: 0, fetched: 0, fetchedBytes: 0, put: 0, putBytes: 0 };
+  return { storeReads: 0, storeReadMs: 0, lookasides: 0, stepMs: 0, steps: 0, rounds: 0, fetched: 0, fetchedBytes: 0, put: 0, putBytes: 0, putMs: 0 };
 }
 
 export async function parallel<T>(items: T[], workersMax: number, work: (item: T) => Promise<void>): Promise<void> {

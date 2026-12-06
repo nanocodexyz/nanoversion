@@ -15,7 +15,8 @@ PIDS=()
 cleanup() {
   kill "${PIDS[@]}" 2>/dev/null || true
   pkill -f "workerd serve.*127.0.0.1:$PORT" 2>/dev/null || true
-  rm -rf "$WORK"
+  wait 2>/dev/null || true
+  rm -rf "$WORK" 2>/dev/null || { sleep 1; rm -rf "$WORK"; }
 }
 trap cleanup EXIT
 fail() {

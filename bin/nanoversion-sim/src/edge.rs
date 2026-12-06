@@ -1,6 +1,8 @@
 use crate::fault::FaultStore;
 use crate::prng::Prng;
+use nanoversion_core::Canary;
 use nanoversion_core::codec::DecodeError;
+use nanoversion_core::frame::{decode, parse};
 use nanoversion_core::{Config, Hash, LandOutcome, Namespace, ObjectStore, RefStore, Refusal, StoreError};
 use nanoversion_http::Request;
 use nanoversion_protocol::wire::decode_land;
@@ -63,7 +65,7 @@ impl Host for EdgeHost {
             }
             return Ok(());
         }
-        self.store.put(namespace, key, bytes)?;
+        self.store.put(namespace, key, &unframe(&self.store, namespace, key, bytes))?;
         let mut state = self.lock();
         state.absent.remove(&(namespace, *key));
         state.fresh.insert((namespace, *key));
@@ -177,7 +179,10 @@ impl Edge {
                 return Err(format!("round {round} needs nothing yet does not answer"));
             }
             for (namespace, key) in needs {
-                let found = match store.get(namespace, &key) {
+                let found = match store.get(namespace, &key).and_then(|found| match found {
+                    Some(_) => store.memory.inner.get(namespace, &key),
+                    None => Ok(None),
+                }) {
                     Ok(found) => found,
                     Err(error) => return Ok(Err(Refusal::Store(error))),
                 };
@@ -206,6 +211,28 @@ impl Edge {
         }
         Ok(())
     }
+}
+
+fn unframe(store: &FaultStore, namespace: Namespace, key: &Hash, frame: &[u8]) -> Vec<u8> {
+    let header = parse(frame).expect("the edge writes frames that parse");
+    let dictionary = header
+        .dictionary
+        .map(|id| store.memory.dictionary(&id).expect("the edge frames against a stored dictionary"));
+    let base = header.base.map(|base| {
+        store
+            .memory
+            .get(namespace, &base.key)
+            .expect("delta base readable")
+            .expect("the edge deltas against a stored base")
+    });
+    let bytes =
+        decode(frame, &header, dictionary.as_deref(), base.as_deref(), u64::MAX, Canary::None).expect("the edge writes frames that decode");
+    let addressed = matches!(namespace, Namespace::Blob | Namespace::Tree | Namespace::Changeset);
+    assert!(
+        !addressed || Hash::of(&bytes) == *key,
+        "the edge framed {namespace:?} {key:?} over other bytes"
+    );
+    bytes
 }
 
 fn protocol_of(error: DecodeError) -> Refusal {

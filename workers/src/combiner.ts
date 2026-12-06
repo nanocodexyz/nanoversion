@@ -1,96 +1,274 @@
-import { type Answer, decodeAnswers, encodeCalls } from "./codec";
+import { type Answer, decodeAnswers, encodeCalls, encodeWants } from "./codec";
 import { type Context } from "./engine";
-import { type ObjectCache } from "./objects";
-import { DurableRefs, RefOverlay } from "./refs";
-import { type Bucket, type Call, type Engines, flush, newContext, run, unavailable } from "./steps";
+import { type ObjectCache, type Pending } from "./objects";
+import { DICTIONARY_REF, RefOverlay } from "./refs";
+import { type Bucket, type Call, type Engines, type Held, type Lookaside, newContext, run, unavailable } from "./steps";
 
 export const BATCH_CALLS_MAX = 128;
+export const PIPELINE_BATCHES_MAX = 8;
 export const ROUND_PATH = "/v1/edge/round";
-export const REF_KEY_PREFIX = "ref/";
+export const TRAIN_PATH = "/v1/edge/train";
+export const TRAIN_CLASS_BYTES = 699_050;
+export const TRAIN_SAMPLES_MAX = 4096;
+export const WARM_OBJECT_BYTES_MAX = 1024;
+export const CREATED_CHANGESETS_MAX = 65536;
 
-export interface RefStorage {
-  put(entries: Record<string, Uint8Array>): Promise<void>;
+export interface RepoStorage {
+  writePack(objects: Pending[]): Promise<void>;
+  readIndexed: Lookaside;
+  publish(changes: Map<string, Uint8Array>): void;
+  warm(objects: Pending[]): void;
+  mirror(changes: Map<string, Uint8Array>): void;
+}
+
+export interface Seed {
+  id: string;
+  bytes: Uint8Array;
 }
 
 interface Queued extends Call {
+  seeds: Seed[];
   resolve(answer: Answer): void;
 }
 
+const CLASS_BLOB = 0;
+const CLASS_OTHER = 1;
+
 export class Combiner {
-  readonly totals = { calls: 0, batches: 0, batchMax: 0, rounds: 0, fetched: 0, put: 0, refWrites: 0, failedBatches: 0 };
+  readonly totals = {
+    calls: 0,
+    batches: 0,
+    batchMax: 0,
+    rounds: 0,
+    fetched: 0,
+    storeReads: 0,
+    put: 0,
+    putBytes: 0,
+    putMs: 0,
+    packs: 0,
+    packObjects: 0,
+    storeReadMs: 0,
+    stepMs: 0,
+    commitWaitMs: 0,
+    publishMs: 0,
+    refWrites: 0,
+    failedBatches: 0,
+    computeMs: 0,
+    pipelinedMax: 0,
+    trained: 0,
+  };
+  readonly speculative: Map<string, Uint8Array>;
+  readonly inflight = new Map<string, Uint8Array>();
+  readonly held: Held = {
+    get: (id) => this.inflight.get(id),
+    has: (id) => this.inflight.has(id),
+  };
   private queue: Queued[] = [];
   private draining = false;
+  private chain: Promise<void> = Promise.resolve();
+  private commits = new Set<Promise<void>>();
+  private generation = 0;
+  private created = new Set<string>();
+  private samples = { bytes: [0, 0], ids: [] as string[], requested: false };
 
   constructor(
     private engines: Engines,
     private bucket: Bucket,
-    private storage: RefStorage,
-    readonly refs: Map<string, Uint8Array>,
+    private storage: RepoStorage,
+    readonly published: Map<string, Uint8Array>,
     readonly cache: ObjectCache,
     readonly repo: string,
-  ) {}
+  ) {
+    this.speculative = new Map(published);
+  }
+
+  dictionary(): Uint8Array | null {
+    return this.published.get(DICTIONARY_REF) ?? null;
+  }
 
   read(call: Call): Promise<Answer> {
-    const context = newContext(this.repo, this.cache, new RefOverlay(new DurableRefs(this.refs)));
+    const context = newContext(this.repo, this.cache, new RefOverlay(this.published));
+    context.index = this.storage.readIndexed;
     return run(this.engines, this.bucket, context, call);
   }
 
-  submit(call: Call): Promise<Answer> {
+  submit(call: Call, seeds: Seed[] = []): Promise<Answer> {
     return new Promise<Answer>((resolve) => {
-      this.queue.push({ ...call, resolve });
+      this.queue.push({ ...call, seeds, resolve });
       if (!this.draining) void this.drain();
     });
+  }
+
+  sample(objects: [string, number][]): void {
+    if (this.dictionary() !== null || this.samples.requested) return;
+    for (const [id, bytes] of objects) {
+      const kind = id.startsWith("blob/") ? CLASS_BLOB : CLASS_OTHER;
+      if (this.samples.bytes[kind] >= TRAIN_CLASS_BYTES || this.samples.ids.length >= TRAIN_SAMPLES_MAX) continue;
+      this.samples.ids.push(id);
+      this.samples.bytes[kind] += bytes;
+    }
+    if (this.trainReady() && !this.draining) void this.drain();
+  }
+
+  private trainReady(): boolean {
+    return this.dictionary() === null && !this.samples.requested && this.samples.bytes.every((bytes) => bytes >= TRAIN_CLASS_BYTES);
+  }
+
+  async settled(): Promise<void> {
+    while (this.draining || this.commits.size > 0) {
+      await Promise.all([...this.commits]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   private async drain(): Promise<void> {
     this.draining = true;
     try {
-      while (this.queue.length > 0) await this.combine(this.queue.splice(0, BATCH_CALLS_MAX));
+      while (this.queue.length > 0 || this.trainReady()) {
+        while (this.commits.size >= PIPELINE_BATCHES_MAX) await Promise.race(this.commits);
+        if (this.trainReady()) {
+          this.samples.requested = true;
+          await this.combine([], TRAIN_PATH, encodeWants(this.samples.ids));
+          continue;
+        }
+        const batch = this.queue.splice(0, BATCH_CALLS_MAX);
+        await this.combine(batch, ROUND_PATH, encodeCalls(batch));
+      }
     } finally {
       this.draining = false;
     }
   }
 
-  private async combine(batch: Queued[]): Promise<void> {
-    const overlay = new RefOverlay(new DurableRefs(this.refs));
-    const context = newContext(this.repo, this.cache, overlay);
-    let answers: Answer[] = [];
-    try {
-      const round = await run(this.engines, this.bucket, context, { method: "POST", target: ROUND_PATH, body: encodeCalls(batch) });
-      answers = round.status === 200 ? decodeAnswers(round.body) : batch.map(() => round);
-      if (answers.length !== batch.length) throw new Error("round answered " + answers.length + " of " + batch.length + " calls");
-      await flush(this.bucket, context);
-      await this.publish(overlay);
-    } catch (error) {
-      this.totals.failedBatches++;
-      answers = batch.map(() => unavailable(this.engines, "edge batch failed: " + String(error)));
+  private async combine(batch: Queued[], target: string, body: Uint8Array): Promise<void> {
+    const generation = this.generation;
+    const overlay = new RefOverlay(this.speculative);
+    const context = newContext(this.repo, this.cache, overlay, this.held);
+    context.index = this.storage.readIndexed;
+    const written = new Map<string, Pending>();
+    context.fresh = this.created;
+    for (const call of batch) {
+      for (const seed of call.seeds) {
+        context.fetched.set(seed.id, seed.bytes);
+        this.remember(seed.id);
+        written.set(seed.id, seed);
+        this.cache.set(seed.id, seed.bytes);
+      }
     }
-    this.account(context, batch.length);
-    batch.forEach((call, index) => call.resolve(answers[index]));
+    const started = performance.now();
+    let answers: Answer[];
+    try {
+      const answer = await run(this.engines, this.bucket, context, { method: "POST", target, body });
+      if (target === TRAIN_PATH && answer.status !== 200) throw new Error("train answered " + answer.status);
+      answers = target !== ROUND_PATH ? [] : answer.status === 200 ? decodeAnswers(answer.body) : batch.map(() => answer);
+      if (answers.length !== batch.length) throw new Error("round answered " + answers.length + " of " + batch.length + " calls");
+    } catch (error) {
+      this.account(context, batch.length, started);
+      this.fail(generation);
+      this.resolveFailed(batch, error);
+      return;
+    }
+    this.account(context, batch.length, started);
+    if (generation !== this.generation) {
+      this.resolveFailed(batch, "an earlier batch failed");
+      return;
+    }
+    for (const object of context.pending.values()) written.set(object.id, object);
+    const objects = [...written.values()];
+    for (const object of objects) {
+      this.inflight.set(object.id, object.bytes);
+      if (object.id.startsWith("changeset/")) this.remember(object.id);
+    }
+    for (const [name, hash] of overlay.changes) this.speculative.set(name, hash);
+    if (target === TRAIN_PATH && overlay.changes.size === 0) this.samples.requested = false;
+    const flushed = this.writePack(objects);
+    const previous = this.chain;
+    const commit = (async () => {
+      const waited = Date.now();
+      await previous;
+      await flushed;
+      this.totals.commitWaitMs += Date.now() - waited;
+      if (generation !== this.generation) throw new Error("an earlier batch failed");
+      if (overlay.changes.size > 0) {
+        const publishing = Date.now();
+        this.storage.publish(overlay.changes);
+        this.totals.publishMs += Date.now() - publishing;
+        for (const [name, hash] of overlay.changes) this.published.set(name, hash);
+        this.totals.refWrites++;
+        if (overlay.changes.has(DICTIONARY_REF)) this.totals.trained++;
+      }
+      for (const object of objects) {
+        this.cache.set(object.id, object.bytes);
+        this.inflight.delete(object.id);
+      }
+      this.storage.warm(objects.filter((object) => object.bytes.length <= WARM_OBJECT_BYTES_MAX));
+      if (overlay.changes.size > 0) this.storage.mirror(overlay.changes);
+      this.sample(objects.filter((object) => object.id.startsWith("tree/")).map((object) => [object.id, object.bytes.length]));
+    })();
+    this.chain = commit.catch(() => {});
+    const tracked = commit.then(
+      () => batch.forEach((call, index) => call.resolve(answers[index])),
+      (error) => {
+        this.fail(generation);
+        this.resolveFailed(batch, error);
+      },
+    );
+    this.commits.add(tracked);
+    this.totals.pipelinedMax = Math.max(this.totals.pipelinedMax, this.commits.size);
+    void tracked.finally(() => this.commits.delete(tracked));
   }
 
-  private async publish(overlay: RefOverlay): Promise<void> {
-    if (overlay.changes.size === 0) return;
-    const entries: Record<string, Uint8Array> = {};
-    for (const [name, hash] of overlay.changes) entries[REF_KEY_PREFIX + name] = hash;
-    await this.storage.put(entries);
-    for (const [name, hash] of overlay.changes) this.refs.set(name, hash);
-    this.totals.refWrites++;
+  private async writePack(objects: Pending[]): Promise<void> {
+    if (objects.length === 0) return;
+    const started = Date.now();
+    await this.storage.writePack(objects);
+    this.totals.putMs += Date.now() - started;
+    this.totals.put++;
+    this.totals.packs++;
+    this.totals.packObjects += objects.length;
+    for (const object of objects) this.totals.putBytes += object.bytes.length;
   }
 
-  private account(context: Context, calls: number): void {
+  private remember(id: string): void {
+    if (this.created.size >= CREATED_CHANGESETS_MAX) this.created.clear();
+    this.created.add(id);
+  }
+
+  private resolveFailed(batch: Queued[], error: unknown): void {
+    const answer = unavailable(this.engines, "edge batch failed: " + String(error));
+    for (const call of batch) call.resolve(answer);
+  }
+
+  private fail(generation: number): void {
+    if (generation !== this.generation) return;
+    this.generation++;
+    this.totals.failedBatches++;
+    this.speculative.clear();
+    for (const [name, hash] of this.published) this.speculative.set(name, hash);
+    this.inflight.clear();
+    this.samples.requested = false;
+    this.engines().reset();
+  }
+
+  private account(context: Context, calls: number, started: number): void {
+    this.totals.computeMs += performance.now() - started;
     this.totals.calls += calls;
     this.totals.batches++;
     this.totals.batchMax = Math.max(this.totals.batchMax, calls);
     this.totals.rounds += context.counters.rounds;
     this.totals.fetched += context.counters.fetched;
-    this.totals.put += context.counters.put;
+    this.totals.storeReads += context.counters.storeReads;
+    this.totals.storeReadMs += context.counters.storeReadMs;
+    this.totals.stepMs += context.counters.stepMs;
+  }
+
+  object(id: string): Uint8Array | undefined {
+    return this.held.get(id) ?? this.cache.get(id);
   }
 
   stats(): string {
-    const lines = Object.entries(this.totals).map(([key, value]) => "repo_" + key + " " + value);
-    lines.push("repo_refs " + this.refs.size, "repo_cache_objects " + this.cache.size, "repo_cache_bytes " + this.cache.bytesHeld);
-    lines.push("repo_cache_hits " + this.cache.hits, "repo_cache_misses " + this.cache.misses);
+    const lines = Object.entries(this.totals).map(([key, value]) => "repo_" + key + " " + Math.round(value));
+    lines.push("repo_refs " + this.published.size, "repo_cache_objects " + this.cache.size, "repo_cache_bytes " + this.cache.bytesHeld);
+    lines.push("repo_cache_hits " + this.cache.hits, "repo_cache_misses " + this.cache.misses, "repo_dictionary " + (this.dictionary() === null ? 0 : 1));
     return lines.join("\n") + "\n";
   }
 }

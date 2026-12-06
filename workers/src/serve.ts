@@ -1,12 +1,13 @@
-import { BINARY_TYPE, type Answer } from "./codec";
+import { BINARY_TYPE } from "./codec";
 import { Engine } from "./engine";
 import nanoversionWasm from "../build/nanoversion.wasm";
 
 export interface Env {
   OBJECTS: R2Bucket;
-  REPOS: DurableObjectNamespace;
+  REPOS: DurableObjectNamespace<import("./repo").RepoObject>;
   CACHE_BYTES_MAX: string;
   REPO_CACHE_BYTES_MAX: string;
+  MIRROR_REFS?: string;
   NV_AUTH_KEYS?: string;
 }
 
@@ -34,8 +35,8 @@ export function route(pathname: string): { repo: string; path: string } | null {
   return { repo, path };
 }
 
-export function toResponse(answer: Answer, extra: Record<string, string> = {}): Response {
-  const headers = new Headers(answer.headers);
+export function toResponse(answer: { status: number; headers: string[][]; body: Uint8Array }, extra: Record<string, string> = {}): Response {
+  const headers = new Headers(answer.headers as [string, string][]);
   for (const [name, value] of Object.entries(extra)) headers.set(name, value);
   return new Response(answer.body, { status: answer.status, headers });
 }

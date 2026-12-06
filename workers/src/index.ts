@@ -1,24 +1,85 @@
-import { BINARY_TYPE, isObjectPath, rawFrame } from "./codec";
-import { ObjectCache, counters } from "./objects";
+import { type Answer, BINARY_TYPE, concat, decodeCommitted, decodeWants, encodeObjects, frameIsSelfContained, fromHex, isObjectPath } from "./codec";
+import { ObjectCache, FETCH_PARALLEL_MAX, counters, parallel } from "./objects";
+import { DictionaryRef } from "./refs";
 import { type Env, dropEngine, engines, route, toResponse } from "./serve";
-import { type Call, flush, newContext, objectKey, run, unavailable } from "./steps";
+import { type Call, type Lookaside, flush, newContext, objectKey, run, unavailable } from "./steps";
 
 import { authorize } from "./auth";
 
 export { RepoObject } from "./repo";
 
 const IMMUTABLE = "public, max-age=31536000, immutable";
+const COMMIT_PATH = "/v1/edge/commit";
+const COMMITTED_HEADER = "x-nv-committed";
+const DICTIONARY_RECHECK_MS = 30_000;
+const OBJECTS_WANTS_MAX = 4096;
+const OBJECTS_RESPONSE_BYTES_MAX = 32 * 1024 * 1024;
+const FRAME_BUFFER_BYTES_MAX = 1024 * 1024;
+const SEED_BYTES_MAX = 16 * 1024 * 1024;
+const REPAIR_OBJECTS_MAX = 32;
 const REPO_ENDPOINTS: Record<string, Set<string>> = {
-  GET: new Set(["ref", "refs", "stats"]),
-  POST: new Set(["land", "ref", "write"]),
+  GET: new Set(["ref", "refs"]),
+  POST: new Set(["land", "ref"]),
 };
 
 let cache: ObjectCache | null = null;
-const totals = { ...counters(), requests: 0, edgeHits: 0, isolateHits: 0, storeReads: 0 };
+const dictionaries = new Map<string, { hash: Uint8Array | undefined; checkedMs: number }>();
+const totals = { ...counters(), repaired: 0, lookasides: 0, requests: 0, edgeHits: 0, isolateHits: 0, objectStoreReads: 0, durableCalls: 0, framesFast: 0, framesStepped: 0 };
+
+interface Cost {
+  durable: number;
+  storeReads: number;
+  storeWrites: number;
+  cache: string;
+  background(work: Promise<unknown>): void;
+}
+
+function cost(context: ExecutionContext): Cost {
+  return { durable: 0, storeReads: 0, storeWrites: 0, cache: "", background: (work) => context.waitUntil(work) };
+}
 
 function isolateCache(env: Env): ObjectCache {
   cache ??= new ObjectCache(Number(env.CACHE_BYTES_MAX));
   return cache;
+}
+
+function repoStub(env: Env, repo: string): DurableObjectStub<import("./repo").RepoObject> {
+  return env.REPOS.get(env.REPOS.idFromName(repo));
+}
+
+function lookaside(env: Env, repo: string, spent: Cost, repair = false): Lookaside {
+  return async (ids) => {
+    spent.durable++;
+    totals.durableCalls++;
+    totals.lookasides++;
+    const found = (await repoStub(env, repo).objects(repo, ids)) as [string, Uint8Array][];
+    if (repair) {
+      const repaired = found.slice(0, REPAIR_OBJECTS_MAX);
+      totals.repaired += repaired.length;
+      spent.background(Promise.all(repaired.map(([id, bytes]) => env.OBJECTS.put(objectKey(repo, id), bytes))));
+    }
+    return found;
+  };
+}
+
+function costHeaders(spent: Cost): Record<string, string> {
+  const headers: Record<string, string> = { "x-nv-cost": "do=" + spent.durable + ",r2-reads=" + spent.storeReads + ",r2-writes=" + spent.storeWrites };
+  if (spent.cache !== "") headers["x-nv-cache"] = spent.cache;
+  return headers;
+}
+
+async function dictionaryOf(env: Env, repo: string, spent: Cost): Promise<Uint8Array | undefined> {
+  const known = dictionaries.get(repo);
+  if (known !== undefined && (known.hash !== undefined || Date.now() - known.checkedMs < DICTIONARY_RECHECK_MS)) return known.hash;
+  spent.durable++;
+  totals.durableCalls++;
+  const hash = (await repoStub(env, repo).dictionary(repo)) ?? undefined;
+  dictionaries.set(repo, { hash, checkedMs: Date.now() });
+  return hash;
+}
+
+function learnDictionary(repo: string, hash: Uint8Array | null): void {
+  if (hash !== null) dictionaries.set(repo, { hash, checkedMs: Date.now() });
 }
 
 export default {
@@ -31,55 +92,189 @@ export default {
     if (endpoint === "edge") return new Response("internal endpoint", { status: 404 });
     const refused = await authorize(engines(), env.NV_AUTH_KEYS, routed.repo, request, routed.path + url.search, endpoint);
     if (refused !== null) return refused;
-    if (REPO_ENDPOINTS[request.method]?.has(endpoint)) {
-      const stub = env.REPOS.get(env.REPOS.idFromName(routed.repo));
-      const forwarded = await stub.fetch(new Request(request.url.replace(url.pathname, "/" + routed.repo + routed.path), request));
-      if (endpoint !== "stats") return forwarded;
-      return new Response((await forwarded.text()) + edgeStats(env), { headers: { "content-type": "text/plain" } });
+    const spent = cost(context);
+    const target = routed.path + url.search;
+    if (endpoint === "stats") {
+      const repoStats = await repoStub(env, routed.repo).stats(routed.repo);
+      return new Response(repoStats + edgeStats(env), { headers: { "content-type": "text/plain" } });
     }
-    const call: Call = { method: request.method, target: routed.path + url.search, body: new Uint8Array(await request.arrayBuffer()) };
+    if (REPO_ENDPOINTS[request.method]?.has(endpoint)) {
+      spent.durable++;
+      totals.durableCalls++;
+      const body = new Uint8Array(await request.arrayBuffer());
+      const answer = await repoStub(env, routed.repo).call(routed.repo, request.method, target, body);
+      return toResponse(answer, costHeaders(spent));
+    }
     if (request.method === "GET" && (endpoint === "object" || endpoint === "frame")) {
       const [, , , namespace, hex] = routed.path.split("/");
-      if (isObjectPath(namespace, hex)) return objectGet(request, env, context, routed.repo, endpoint, namespace + "/" + hex, call);
+      if (isObjectPath(namespace, hex)) return objectGet(request, env, context, routed.repo, endpoint, namespace + "/" + hex, spent);
     }
-    return stateless(env, routed.repo, call);
+    const call: Call = { method: request.method, target, body: new Uint8Array(await request.arrayBuffer()) };
+    if (request.method === "POST" && routed.path === "/v1/frames") return framesPost(env, routed.repo, call, spent);
+    if (request.method === "POST" && routed.path === "/v1/write") return write(env, routed.repo, call, spent);
+    return stateless(env, routed.repo, call, spent);
   },
 };
 
-async function stateless(env: Env, repo: string, call: Call): Promise<Response> {
-  const context = newContext(repo, isolateCache(env), null);
+async function step(env: Env, repo: string, call: Call, spent: Cost): Promise<{ answer: Answer; context: ReturnType<typeof newContext> }> {
+  const hash = call.method === "POST" ? await dictionaryOf(env, repo, spent) : dictionaries.get(repo)?.hash;
+  const context = newContext(repo, isolateCache(env), new DictionaryRef(hash), null, lookaside(env, repo, spent));
   try {
     const answer = await run(engines, env.OBJECTS, context, call);
     await flush(env.OBJECTS, context);
-    return toResponse(answer, { "x-nv-rounds": String(context.counters.rounds) });
+    return { answer, context };
   } catch (error) {
     dropEngine();
-    return toResponse(unavailable(engines, "edge: " + String(error)));
+    return { answer: unavailable(engines, "edge: " + String(error)), context };
   } finally {
-    for (const key of ["steps", "rounds", "fetched", "fetchedBytes", "put", "putBytes"] as const) totals[key] += context.counters[key];
+    for (const key of ["storeReads", "storeReadMs", "stepMs", "steps", "rounds", "fetched", "fetchedBytes", "put", "putBytes", "putMs"] as const) totals[key] += context.counters[key];
+    spent.storeReads += context.counters.storeReads;
+    spent.storeWrites += context.counters.put;
   }
 }
 
-async function objectGet(request: Request, env: Env, context: ExecutionContext, repo: string, endpoint: string, id: string, call: Call): Promise<Response> {
+async function stateless(env: Env, repo: string, call: Call, spent: Cost): Promise<Response> {
+  const { answer, context } = await step(env, repo, call, spent);
+  return toResponse(answer, { ...costHeaders(spent), "x-nv-rounds": String(context.counters.rounds) });
+}
+
+async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<Response> {
+  const hash = await dictionaryOf(env, repo, spent);
+  const context = newContext(repo, isolateCache(env), new DictionaryRef(hash), null, lookaside(env, repo, spent));
+  let committed: Answer;
+  try {
+    committed = await run(engines, env.OBJECTS, context, { method: "POST", target: COMMIT_PATH, body: call.body });
+  } catch (error) {
+    dropEngine();
+    return toResponse(unavailable(engines, "edge: " + String(error)), costHeaders(spent));
+  }
+  const landing = committed.status === 200 && committed.headers.some(([name]) => name === COMMITTED_HEADER);
+  const changeset = landing ? decodeCommitted(committed.body) : null;
+  const pendingBytes = [...context.pending.values()].reduce((total, object) => total + object.bytes.length, 0);
+  const handOff = changeset !== null && pendingBytes <= SEED_BYTES_MAX;
+  const written = handOff ? [...context.pending.values()] : await flush(env.OBJECTS, context);
+  const seed = changeset === null ? undefined : written.find((object) => object.id === "changeset/" + changeset.hex);
+  spent.storeReads += context.counters.storeReads;
+  spent.storeWrites += context.counters.put;
+  for (const key of ["storeReads", "storeReadMs", "stepMs", "steps", "rounds", "fetched", "fetchedBytes", "put", "putBytes", "putMs"] as const) totals[key] += context.counters[key];
+  if (changeset === null) return toResponse(committed, costHeaders(spent));
+  const samples: [string, number][] = hash === undefined ? written.filter((object) => object.id.startsWith("blob/")).map((object) => [object.id, object.bytes.length]) : [];
+  const seeds = handOff ? written : seed === undefined ? [] : [seed];
+  spent.durable++;
+  totals.durableCalls++;
+  const landed = await repoStub(env, repo).land(repo, "/v1/land/" + encodeURIComponent(changeset.ref) + "/" + changeset.hex, seeds, samples);
+  learnDictionary(repo, landed.dictionary);
+  for (const object of landed.objects) isolateCache(env).set(object.id, object.bytes);
+  if (landed.answer.status !== 200) return toResponse(landed.answer, costHeaders(spent));
+  const body = concat([fromHex(changeset.hex), Uint8Array.of(1), landed.answer.body]);
+  return new Response(body, { headers: { "content-type": BINARY_TYPE, ...costHeaders(spent) } });
+}
+
+async function frameOf(env: Env, repo: string, id: string, spent: Cost): Promise<Uint8Array | null> {
+  const held = isolateCache(env).get(id);
+  if (held !== undefined) return held;
+  const object = await env.OBJECTS.get(objectKey(repo, id));
+  spent.storeReads++;
+  totals.objectStoreReads++;
+  if (object === null) return (await lookaside(env, repo, spent, true)([id]))[0]?.[1] ?? null;
+  const bytes = new Uint8Array(await object.arrayBuffer());
+  isolateCache(env).set(id, bytes);
+  return bytes;
+}
+
+async function framesPost(env: Env, repo: string, call: Call, spent: Cost): Promise<Response> {
+  const ids = decodeWants(call.body, OBJECTS_WANTS_MAX);
+  if (ids === null) return stateless(env, repo, call, spent);
+  const found: (Uint8Array | null)[] = new Array(ids.length).fill(null);
+  let selfContained = true;
+  await parallel(
+    ids.map((id, index) => ({ id, index })),
+    FETCH_PARALLEL_MAX,
+    async ({ id, index }) => {
+      const frame = await frameOf(env, repo, id, spent);
+      if (frame !== null && !frameIsSelfContained(frame)) selfContained = false;
+      found[index] = frame;
+    },
+  );
+  if (!selfContained) {
+    totals.framesStepped++;
+    return stateless(env, repo, call, spent);
+  }
+  totals.framesFast++;
+  let bytes = 0;
+  let answered = 0;
+  for (const frame of found) {
+    const size = 5 + (frame?.length ?? 0);
+    if (answered > 0 && bytes + size > OBJECTS_RESPONSE_BYTES_MAX) break;
+    bytes += size;
+    answered++;
+  }
+  return new Response(encodeObjects(found.slice(0, answered)), { headers: { "content-type": BINARY_TYPE, ...costHeaders(spent) } });
+}
+
+function peeked(first: Uint8Array, reader: ReadableStreamDefaultReader<Uint8Array>): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(first);
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+}
+
+async function storedFrame(env: Env, repo: string, id: string, spent: Cost): Promise<BodyInit | null> {
+  const held = isolateCache(env).get(id);
+  if (held !== undefined) {
+    spent.cache = "isolate";
+    totals.isolateHits++;
+    return frameIsSelfContained(held) ? held : null;
+  }
+  const object = await env.OBJECTS.get(objectKey(repo, id));
+  spent.storeReads++;
+  totals.objectStoreReads++;
+  spent.cache = "store";
+  if (object === null) {
+    const held = (await lookaside(env, repo, spent, true)([id]))[0]?.[1];
+    return held !== undefined && frameIsSelfContained(held) ? held : null;
+  }
+  if (object.size <= FRAME_BUFFER_BYTES_MAX) {
+    const bytes = new Uint8Array(await object.arrayBuffer());
+    isolateCache(env).set(id, bytes);
+    return frameIsSelfContained(bytes) ? bytes : null;
+  }
+  const reader = object.body.getReader();
+  const first = await reader.read();
+  if (first.done || !frameIsSelfContained(first.value)) {
+    await reader.cancel();
+    return null;
+  }
+  return peeked(first.value, reader);
+}
+
+async function objectGet(request: Request, env: Env, context: ExecutionContext, repo: string, endpoint: string, id: string, spent: Cost): Promise<Response> {
   const edge = caches.default;
   const key = new Request(new URL("/" + repo + "/v1/" + endpoint + "/" + id, request.url).toString());
   const hit = await edge.match(key);
   if (hit !== undefined) {
     totals.edgeHits++;
-    return hit;
+    const headers = new Headers(hit.headers);
+    headers.set("x-nv-cache", "edge");
+    return new Response(hit.body, { status: hit.status, headers });
   }
-  let bytes = isolateCache(env).get(id);
-  if (bytes !== undefined) {
-    totals.isolateHits++;
-  } else {
-    const object = await env.OBJECTS.get(objectKey(repo, id));
-    totals.storeReads++;
-    if (object === null) return stateless(env, repo, call);
-    bytes = new Uint8Array(await object.arrayBuffer());
-    isolateCache(env).set(id, bytes);
+  const headers = { "content-type": BINARY_TYPE, "cache-control": IMMUTABLE, etag: '"' + id.split("/")[1] + '"' };
+  let body: BodyInit | null = endpoint === "frame" ? await storedFrame(env, repo, id, spent) : null;
+  if (body === null) {
+    const { answer } = await step(env, repo, { method: "GET", target: "/v1/" + endpoint + "/" + id, body: new Uint8Array(0) }, spent);
+    if (answer.status !== 200) return toResponse(answer, costHeaders(spent));
+    body = answer.body;
   }
-  const body = endpoint === "frame" ? rawFrame(bytes) : bytes;
-  const response = new Response(body, { headers: { "content-type": BINARY_TYPE, "cache-control": IMMUTABLE, etag: '"' + id.split("/")[1] + '"' } });
+  const response = new Response(body, { headers: { ...headers, ...costHeaders(spent) } });
   context.waitUntil(edge.put(key, response.clone()));
   return response;
 }

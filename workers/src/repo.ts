@@ -1,36 +1,223 @@
-import { Combiner, REF_KEY_PREFIX } from "./combiner";
-import { ObjectCache } from "./objects";
-import { type Env, engines, route, toResponse } from "./serve";
+import { DurableObject } from "cloudflare:workers";
+import { type Answer, concat, toHex } from "./codec";
+import { Combiner, type RepoStorage, type Seed } from "./combiner";
+import { ObjectCache, type Pending } from "./objects";
+import { encodePack } from "./pack";
+import { type Env, engines } from "./serve";
 
-export class RepoObject implements DurableObject {
+export const LEGACY_REF_PREFIX = "ref/";
+export const WARM_ROWS_MAX = 64;
+export const WARM_ROW_BYTES_MAX = 1024 * 1024;
+export const MIRROR_INTERVAL_MS = 1000;
+
+export interface Landed {
+  answer: Answer;
+  dictionary: Uint8Array | null;
+  objects: Seed[];
+}
+
+const LANDED_CHANGESET_OFFSET = 1;
+const HASH_BYTES = 32;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function buffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+function encodeWarm(objects: Pending[]): Uint8Array {
+  const parts: Uint8Array[] = [];
+  let bytes = 0;
+  for (const object of objects) {
+    const id = encoder.encode(object.id);
+    if (bytes + 8 + id.length + object.bytes.length > WARM_ROW_BYTES_MAX) break;
+    const header = new Uint8Array(8);
+    const view = new DataView(header.buffer);
+    view.setUint32(0, id.length, true);
+    view.setUint32(4, object.bytes.length, true);
+    parts.push(header, id, object.bytes);
+    bytes += 8 + id.length + object.bytes.length;
+  }
+  return concat(parts);
+}
+
+function decodeWarm(bytes: Uint8Array): Pending[] {
+  const objects: Pending[] = [];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+  while (offset + 8 <= bytes.length) {
+    const idBytes = view.getUint32(offset, true);
+    const length = view.getUint32(offset + 4, true);
+    if (offset + 8 + idBytes + length > bytes.length) break;
+    const id = decoder.decode(bytes.subarray(offset + 8, offset + 8 + idBytes));
+    objects.push({ id, bytes: bytes.slice(offset + 8 + idBytes, offset + 8 + idBytes + length) });
+    offset += 8 + idBytes + length;
+  }
+  return objects;
+}
+
+export class RepoObject extends DurableObject<Env> {
   private refs = new Map<string, Uint8Array>();
   private combiner: Combiner | null = null;
+  private warmed: Pending[] = [];
+  private mirrorPending = new Map<string, Uint8Array>();
+  private mirroring = false;
+  private repo = "";
+  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0 };
 
-  constructor(
-    private state: DurableObjectState,
-    private env: Env,
-  ) {
-    state.blockConcurrencyWhile(async () => {
-      const stored = await state.storage.list<Uint8Array>({ prefix: REF_KEY_PREFIX });
-      for (const [key, hash] of stored) this.refs.set(key.slice(REF_KEY_PREFIX.length), new Uint8Array(hash));
+  constructor(state: DurableObjectState, env: Env) {
+    super(state, env);
+    void state.blockConcurrencyWhile(async () => {
+      const sql = state.storage.sql;
+      sql.exec("CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, hash BLOB NOT NULL)");
+      sql.exec("CREATE TABLE IF NOT EXISTS warm (seq INTEGER PRIMARY KEY AUTOINCREMENT, objects BLOB NOT NULL)");
+      sql.exec("CREATE TABLE IF NOT EXISTS packs (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE)");
+      sql.exec("CREATE TABLE IF NOT EXISTS objects (id TEXT PRIMARY KEY, pack INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL) WITHOUT ROWID");
+      for (const row of sql.exec<{ name: string; hash: ArrayBuffer }>("SELECT name, hash FROM refs")) this.refs.set(row.name, new Uint8Array(row.hash));
+      if (this.refs.size === 0) {
+        const legacy = await state.storage.list<Uint8Array>({ prefix: LEGACY_REF_PREFIX });
+        for (const [key, hash] of legacy) {
+          const name = key.slice(LEGACY_REF_PREFIX.length);
+          this.refs.set(name, new Uint8Array(hash));
+          sql.exec("INSERT INTO refs (name, hash) VALUES (?, ?)", name, buffer(new Uint8Array(hash)));
+        }
+      }
+      for (const row of sql.exec<{ objects: ArrayBuffer }>("SELECT objects FROM warm ORDER BY seq")) this.warmed.push(...decodeWarm(new Uint8Array(row.objects)));
+      this.counts.warmLoaded = this.warmed.length;
     });
   }
 
-  async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const routed = route(url.pathname);
-    if (routed === null) return new Response("no route", { status: 404 });
-    this.combiner ??= new Combiner(
-      engines,
-      this.env.OBJECTS,
-      this.state.storage,
-      this.refs,
-      new ObjectCache(Number(this.env.REPO_CACHE_BYTES_MAX)),
-      routed.repo,
+  private open(repo: string): Combiner {
+    if (this.combiner !== null) return this.combiner;
+    this.repo = repo;
+    const cache = new ObjectCache(Number(this.env.REPO_CACHE_BYTES_MAX));
+    for (const object of this.warmed) cache.set(object.id, object.bytes);
+    this.warmed = [];
+    this.combiner = new Combiner(engines, this.env.OBJECTS, this.storage(), this.refs, cache, repo);
+    return this.combiner;
+  }
+
+  private storage(): RepoStorage {
+    const sql = this.ctx.storage.sql;
+    return {
+      writePack: async (objects) => {
+        const key = this.repo + "/packs/" + crypto.randomUUID();
+        const { bytes, offsets } = encodePack(objects);
+        await this.env.OBJECTS.put(key, bytes);
+        const pack = sql.exec<{ seq: number }>("INSERT INTO packs (key) VALUES (?) RETURNING seq", key).one().seq;
+        objects.forEach((object, index) => {
+          sql.exec("INSERT OR IGNORE INTO objects (id, pack, offset, length) VALUES (?, ?, ?, ?)", object.id, pack, offsets[index], object.bytes.length);
+        });
+      },
+      readIndexed: (ids) => this.readIndexed(ids),
+      publish: (changes) => {
+        for (const [name, hash] of changes) {
+          sql.exec("INSERT INTO refs (name, hash) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET hash = excluded.hash", name, buffer(hash));
+        }
+      },
+      warm: (objects) => {
+        if (objects.length === 0) return;
+        sql.exec("INSERT INTO warm (objects) VALUES (?)", buffer(encodeWarm(objects)));
+        sql.exec("DELETE FROM warm WHERE seq <= (SELECT MAX(seq) FROM warm) - ?", WARM_ROWS_MAX);
+        this.counts.warmRows++;
+      },
+      mirror: (changes) => {
+        if (this.env.MIRROR_REFS === "0") return;
+        for (const [name, hash] of changes) this.mirrorPending.set(name, hash);
+        if (!this.mirroring) this.ctx.waitUntil(this.mirror());
+      },
+    };
+  }
+
+  private async mirror(): Promise<void> {
+    this.mirroring = true;
+    try {
+      while (this.mirrorPending.size > 0) {
+        await new Promise((resolve) => setTimeout(resolve, MIRROR_INTERVAL_MS));
+        const batch = [...this.mirrorPending];
+        this.mirrorPending.clear();
+        await Promise.all(batch.map(([name, hash]) => this.env.OBJECTS.put(this.repo + "/refs/" + name, hash)));
+        this.counts.mirrorPuts += batch.length;
+      }
+    } finally {
+      this.mirroring = false;
+    }
+  }
+
+  async land(repo: string, target: string, seeds: Seed[], samples: [string, number][]): Promise<Landed> {
+    this.counts.rpc++;
+    const combiner = this.open(repo);
+    combiner.sample(samples);
+    const answer = await combiner.submit({ method: "POST", target, body: new Uint8Array(0) }, seeds);
+    const objects: Seed[] = [];
+    if (answer.status === 200 && answer.body.length >= LANDED_CHANGESET_OFFSET + HASH_BYTES) {
+      const id = "changeset/" + toHex(answer.body.subarray(LANDED_CHANGESET_OFFSET, LANDED_CHANGESET_OFFSET + HASH_BYTES));
+      const bytes = combiner.object(id);
+      if (bytes !== undefined) objects.push({ id, bytes });
+    }
+    return { answer, dictionary: combiner.dictionary(), objects };
+  }
+
+  async call(repo: string, method: string, target: string, body: Uint8Array): Promise<Answer> {
+    this.counts.rpc++;
+    const combiner = this.open(repo);
+    const call = { method, target, body };
+    return method === "GET" ? combiner.read(call) : combiner.submit(call);
+  }
+
+  private async readIndexed(ids: string[]): Promise<[string, Uint8Array][]> {
+    const sql = this.ctx.storage.sql;
+    const packs = new Map<number, { id: string; offset: number; length: number }[]>();
+    for (const id of ids) {
+      const row = sql.exec<{ pack: number; offset: number; length: number }>("SELECT pack, offset, length FROM objects WHERE id = ?", id).toArray()[0];
+      if (row === undefined) continue;
+      this.counts.indexHits++;
+      const entries = packs.get(row.pack) ?? [];
+      entries.push({ id, offset: row.offset, length: row.length });
+      packs.set(row.pack, entries);
+    }
+    const found: [string, Uint8Array][] = [];
+    const started = Date.now();
+    await Promise.all(
+      [...packs].map(async ([pack, entries]) => {
+        const key = sql.exec<{ key: string }>("SELECT key FROM packs WHERE seq = ?", pack).one().key;
+        const low = Math.min(...entries.map((entry) => entry.offset));
+        const high = Math.max(...entries.map((entry) => entry.offset + entry.length));
+        const object = await this.env.OBJECTS.get(key, { range: { offset: low, length: high - low } });
+        this.counts.packReads++;
+        if (object === null) throw new Error("indexed pack " + key + " is missing");
+        const bytes = new Uint8Array(await object.arrayBuffer());
+        for (const entry of entries) found.push([entry.id, bytes.slice(entry.offset - low, entry.offset - low + entry.length)]);
+      }),
     );
-    if (routed.path === "/v1/stats") return new Response(this.combiner.stats(), { headers: { "content-type": "text/plain" } });
-    const call = { method: request.method, target: routed.path + url.search, body: new Uint8Array(await request.arrayBuffer()) };
-    const answer = request.method === "GET" ? await this.combiner.read(call) : await this.combiner.submit(call);
-    return toResponse(answer);
+    this.counts.packReadMs += Date.now() - started;
+    return found;
+  }
+
+  async objects(repo: string, ids: string[]): Promise<[string, Uint8Array][]> {
+    this.counts.rpc++;
+    this.counts.lookasides++;
+    const combiner = this.open(repo);
+    const found: [string, Uint8Array][] = [];
+    const rest: string[] = [];
+    for (const id of ids) {
+      const bytes = combiner.object(id);
+      if (bytes !== undefined) found.push([id, bytes]);
+      else rest.push(id);
+    }
+    if (rest.length > 0) found.push(...(await this.readIndexed(rest)));
+    return found;
+  }
+
+  async dictionary(repo: string): Promise<Uint8Array | null> {
+    this.counts.rpc++;
+    return this.open(repo).dictionary();
+  }
+
+  async stats(repo: string): Promise<string> {
+    const combiner = this.open(repo);
+    const lines = Object.entries(this.counts).map(([key, value]) => "repo_" + key + " " + value);
+    return combiner.stats() + lines.join("\n") + "\n";
   }
 }

@@ -1,6 +1,7 @@
 import { decodeOutcome, decodeText, encodeCall, encodeRefs, namespaceName, sameBytes, toHex, type Answer, type Outcome } from "./codec";
 import { type Counters, type ObjectCache, type Pending } from "./objects";
-import { type RefOverlay } from "./refs";
+import { type HostRefs } from "./refs";
+import { type Held, type Lookaside } from "./steps";
 
 const HOST_UNKNOWN = -1n;
 const HOST_ABSENT = -2n;
@@ -13,7 +14,11 @@ export interface Context {
   fetched: Map<string, Uint8Array>;
   absent: Set<string>;
   pending: Map<string, Pending>;
-  refs: RefOverlay | null;
+  inflight: Held | null;
+  index: Lookaside | null;
+  lookaside: Lookaside | null;
+  fresh: Set<string>;
+  refs: HostRefs;
   counters: Counters;
 }
 
@@ -23,6 +28,7 @@ interface Exports {
   nv_free(pointer: number, bytes: number): void;
   nv_step(pointer: number, bytes: number): number;
   nv_unavailable(pointer: number, bytes: number): number;
+  nv_reset(): void;
   nv_authorize(pointer: number, bytes: number): number;
 }
 
@@ -41,11 +47,18 @@ export class Engine {
     this.context = context;
     try {
       context.counters.steps++;
-      return decodeOutcome(this.call("nv_step", encodeCall(round, method, target, body)));
+      const started = performance.now();
+      const outcome = decodeOutcome(this.call("nv_step", encodeCall(round, method, target, body)));
+      context.counters.stepMs += performance.now() - started;
+      return outcome;
     } finally {
       this.context = null;
       this.staged = null;
     }
+  }
+
+  reset(): void {
+    this.exports.nv_reset();
   }
 
   unavailable(message: string): Outcome {
@@ -89,7 +102,7 @@ export class Engine {
   }
 
   private lookup(context: Context, id: string): Uint8Array | undefined {
-    return context.pending.get(id)?.bytes ?? context.fetched.get(id) ?? context.cache.get(id);
+    return context.pending.get(id)?.bytes ?? context.fetched.get(id) ?? context.inflight?.get(id) ?? context.cache.get(id);
   }
 
   private imports(): WebAssembly.ModuleImports {
@@ -119,26 +132,29 @@ export class Engine {
         context.absent.delete(id);
         return 0;
       },
-      object_fresh: (namespace: number, key: number): number => (this.current().pending.has(this.id(namespace, key)) ? 1 : 0),
+      object_fresh: (namespace: number, key: number): number => {
+        const context = this.current();
+        const id = this.id(namespace, key);
+        return context.pending.has(id) || context.fresh.has(id) ? 1 : 0;
+      },
       ref_get: (name: number, length: number, out: number): number => {
-        const refs = this.current().refs;
-        if (refs === null) return HOST_NO_REFS;
-        const found = refs.get(this.text(name, length));
+        const found = this.current().refs.get(this.text(name, length));
+        if (found === null) return HOST_NO_REFS;
         if (found === undefined) return 0;
         this.memory().set(found, out);
         return 1;
       },
       ref_cas: (name: number, length: number, expected: number, next: number): number => {
-        const refs = this.current().refs;
-        if (refs === null) return HOST_NO_REFS;
         const memory = this.memory();
         const expectedHash = expected === 0 ? null : memory.slice(expected, expected + HASH_BYTES);
-        return refs.cas(this.text(name, length), expectedHash, memory.slice(next, next + HASH_BYTES)) ? 1 : 0;
+        const swapped = this.current().refs.cas(this.text(name, length), expectedHash, memory.slice(next, next + HASH_BYTES));
+        if (swapped === null) return HOST_NO_REFS;
+        return swapped ? 1 : 0;
       },
       ref_list: (prefix: number, length: number): bigint => {
-        const refs = this.current().refs;
-        if (refs === null) return BigInt(HOST_NO_REFS);
-        this.staged = encodeRefs(refs.list(this.text(prefix, length)));
+        const listed = this.current().refs.list(this.text(prefix, length));
+        if (listed === null) return BigInt(HOST_NO_REFS);
+        this.staged = encodeRefs(listed);
         return BigInt(this.staged.length);
       },
       ref_take: (out: number): void => {

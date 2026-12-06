@@ -1,8 +1,19 @@
 import { readFileSync } from "node:fs";
+import { decodeCommitted } from "../src/codec";
 import { Combiner } from "../src/combiner";
 import { Engine } from "../src/engine";
-import { ObjectCache } from "../src/objects";
-import { type Bucket } from "../src/steps";
+import { ObjectCache, type Pending } from "../src/objects";
+import { encodePack } from "../src/pack";
+import { DictionaryRef } from "../src/refs";
+import { type Bucket, flush, newContext, run } from "../src/steps";
+
+const COMMIT_PATH = "/v1/edge/commit";
+const LATENCY_MS = Number(process.env.LATENCY_MS ?? 0);
+const HAND_OFF = process.env.HAND_OFF !== "0";
+
+function delay(): Promise<void> {
+  return LATENCY_MS > 0 ? new Promise((resolve) => setTimeout(resolve, LATENCY_MS)) : Promise.resolve();
+}
 
 const SEED_FILES = 1000;
 const AGENT_FILES = 8;
@@ -18,6 +29,7 @@ class MemoryBucket implements Bucket {
     const found = this.objects.get(key);
     const kind = key.split("/")[1] + (found === undefined ? "-absent" : "");
     this.reads.set(kind, (this.reads.get(kind) ?? 0) + 1);
+    await delay();
     if (found === undefined) return null;
     return { arrayBuffer: async () => found.slice().buffer };
   }
@@ -27,6 +39,7 @@ class MemoryBucket implements Bucket {
     const kind = key.split("/")[1];
     const [count, total] = this.kinds.get(kind) ?? [0, 0];
     this.kinds.set(kind, [count + 1, total + bytes.length]);
+    await delay();
     this.objects.set(key, bytes);
     return null;
   }
@@ -98,19 +111,73 @@ async function main(): Promise<void> {
   const agents = Number(process.argv[2] ?? 128);
   const landsPerAgent = Number(process.argv[3] ?? 20);
   const module = new WebAssembly.Module(readFileSync(new URL("../build/nanoversion.wasm", import.meta.url)));
-  const engine = new Engine(module);
+  const durable = new Engine(module);
+  const isolate = new Engine(module);
   const bucket = new MemoryBucket();
   const refs = new Map<string, Uint8Array>();
-  const storage = { put: async (): Promise<void> => {} };
-  const combiner = new Combiner(() => engine, bucket, storage, refs, new ObjectCache(CACHE_BYTES_MAX), "bench");
+  let packSequence = 0;
+  const index = new Map<string, Uint8Array>();
+  const storage = {
+    writePack: async (objects: Pending[]): Promise<void> => {
+      const { bytes, offsets } = encodePack(objects);
+      await bucket.put("bench/packs/" + packSequence++, bytes);
+      objects.forEach((object, position) => index.set(object.id, bytes.subarray(offsets[position], offsets[position] + object.bytes.length)));
+    },
+    readIndexed: async (ids: string[]): Promise<[string, Uint8Array][]> => {
+      const found = ids.flatMap((id): [string, Uint8Array][] => (index.has(id) ? [[id, index.get(id)!]] : []));
+      if (found.length > 0) await delay();
+      return found;
+    },
+    publish: (): void => {},
+    warm: (): void => {},
+    mirror: (): void => {},
+  };
+  const combiner = new Combiner(() => durable, bucket, storage, refs, new ObjectCache(CACHE_BYTES_MAX), "bench");
+  const isolateCache = new ObjectCache(CACHE_BYTES_MAX);
+  let isolateMs = 0;
+  let landedSeeds = 0;
+  const phases = { commitMs: 0, flushMs: 0, landMs: 0 };
+  const writeAndLand = async (body: Uint8Array) => {
+    const context = newContext("bench", isolateCache, new DictionaryRef(combiner.dictionary() ?? undefined));
+    let mark = performance.now();
+    const committed = await run(() => isolate, bucket, context, { method: "POST", target: COMMIT_PATH, body });
+    phases.commitMs += performance.now() - mark;
+    isolateMs += context.counters.stepMs;
+    if (committed.status !== 200) return committed;
+    const { hex, ref } = decodeCommitted(committed.body);
+    const id = "changeset/" + hex;
+    const seed = context.pending.get(id)!.bytes;
+    mark = performance.now();
+    const written = HAND_OFF ? [...context.pending.values()] : await flush(bucket, context);
+    phases.flushMs += performance.now() - mark;
+    mark = performance.now();
+    if (combiner.dictionary() === null) combiner.sample(written.filter((object) => object.id.startsWith("blob/")).map((object) => [object.id, object.bytes.length]));
+    const seeds = HAND_OFF ? written : [{ id, bytes: seed }];
+    const landed = await combiner.submit({ method: "POST", target: "/v1/land/" + encodeURIComponent(ref) + "/" + hex, body: new Uint8Array(0) }, seeds);
+    phases.landMs += performance.now() - mark;
+    if (landed.status !== 200) return landed;
+    const landedId = "changeset/" + Buffer.from(landed.body.subarray(1, 1 + HASH_BYTES)).toString("hex");
+    const landedBytes = combiner.object(landedId);
+    if (landedBytes !== undefined) {
+      isolateCache.set(landedId, landedBytes);
+      landedSeeds++;
+    }
+    const body2 = new Uint8Array(HASH_BYTES + 1 + landed.body.length);
+    body2.set(Buffer.from(hex, "hex"), 0);
+    body2[HASH_BYTES] = 1;
+    body2.set(landed.body, HASH_BYTES + 1);
+    return { status: 200, headers: [], body: body2 };
+  };
   const seed: [string, string][] = Array.from({ length: SEED_FILES }, (_, file) => {
     const path = "src/d" + (file % 50) + "/f" + file + ".txt";
     return [path, lines(path, 20)];
   });
-  const seeded = await combiner.submit({ method: "POST", target: "/v1/write", body: write(undefined, "seed", seed) });
+  const seeded = await writeAndLand(write(undefined, "seed", seed));
   if (seeded.status !== 200) throw new Error("seed failed " + seeded.status);
+  await combiner.settled();
   const putsBefore = bucket.puts;
   const totalsBefore = { ...combiner.totals };
+  isolateMs = 0;
   let rebased = 0;
   let refused = 0;
   const started = performance.now();
@@ -123,7 +190,7 @@ async function main(): Promise<void> {
           [file, lines(file, 20).replace(" line 3\n", " line 3 by agent " + agent + " land " + land + "\n")],
           ["agents/a" + agent + "/l" + (land % AGENT_FILES) + ".txt", "agent " + agent + " land " + land + "\n"],
         ];
-        const answer = await combiner.submit({ method: "POST", target: "/v1/write", body: write(base, "a" + agent + " l" + land, edits) });
+        const answer = await writeAndLand(write(base, "a" + agent + " l" + land, edits));
         if (answer.status !== 200) {
           refused++;
           continue;
@@ -134,8 +201,11 @@ async function main(): Promise<void> {
     }),
   );
   const elapsed = performance.now() - started;
+  await combiner.settled();
+
   const lands = agents * landsPerAgent;
   const batches = combiner.totals.batches - totalsBefore.batches;
+  const computeMs = combiner.totals.stepMs - totalsBefore.stepMs;
   const report = {
     agents,
     lands,
@@ -143,13 +213,21 @@ async function main(): Promise<void> {
     rebased,
     elapsedMs: Math.round(elapsed),
     landsPerSecond: Math.round((lands * 1000) / elapsed),
-    microsecondsPerLand: Math.round((elapsed * 1000) / lands),
+    durableLandsPerSecond: Math.round((lands * 1000) / computeMs),
+    durableMicrosecondsPerLand: Math.round((computeMs * 1000) / lands),
+    isolateMicrosecondsPerLand: Math.round((isolateMs * 1000) / lands),
     batches,
     callsPerBatch: Number((lands / batches).toFixed(1)),
     batchMax: combiner.totals.batchMax,
+    pipelinedMax: combiner.totals.pipelinedMax,
     storeRounds: combiner.totals.rounds - totalsBefore.rounds,
-    objectsPutPerLand: Number(((bucket.puts - putsBefore) / lands).toFixed(1)),
+    storePutsPerLand: Number(((bucket.puts - putsBefore) / lands).toFixed(2)),
+    packObjectsPerLand: Number(((combiner.totals.packObjects - totalsBefore.packObjects) / lands).toFixed(1)),
+    packBytesPerLand: Math.round((combiner.totals.putBytes - totalsBefore.putBytes) / lands),
+    dictionary: combiner.dictionary() !== null,
     failedBatches: combiner.totals.failedBatches,
+    batchMilliseconds: { commitWait: Math.round((combiner.totals.commitWaitMs - totalsBefore.commitWaitMs) / batches), put: Math.round((combiner.totals.putMs - totalsBefore.putMs) / batches) },
+    agentMillisecondsPerLand: { commit: Math.round(phases.commitMs / lands), flush: Math.round(phases.flushMs / lands), land: Math.round(phases.landMs / lands) },
   };
   console.log(JSON.stringify(report));
   if (process.env.KINDS) console.log(JSON.stringify([...bucket.reads]));

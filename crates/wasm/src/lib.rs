@@ -5,11 +5,15 @@ mod codec;
 mod host;
 mod overlay;
 mod round;
+mod shared;
 mod step;
+mod write;
 
 pub use auth::{AUTH_KEYS_BYTES_MAX, AUTHORIZATION_BYTES_MAX, EdgeAuth, authorize_call, decode_edge_auth};
 pub use codec::{decode_call, decode_outcome, encode_call, encode_outcome, namespace_code, namespace_of};
 pub use host::{Host, Lookup};
 pub use overlay::{DERIVED_KEYED_BY_CHANGESET, NOT_PREFETCHED, Overlay};
 pub use round::{ROUND_CALLS_MAX, ROUND_PATH, decode_calls, decode_responses, encode_calls, encode_responses};
-pub use step::{Call, Outcome, StepConfig, step};
+pub use shared::Shared;
+pub use step::{COMMITTED_HEADER, Call, EDGE_DECODED_CACHE_BYTES_MAX, Edge, Outcome, StepConfig, TRAIN_PATH, step};
+pub use write::{COMMIT_PATH, commit_for_land, encode_committed};

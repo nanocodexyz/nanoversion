@@ -1,11 +1,12 @@
 use crate::auth::{authorize_call, decode_edge_auth};
 use crate::codec::{decode_call, encode_outcome, namespace_code};
 use crate::host::{Host, Lookup};
-use crate::step::{Outcome, StepConfig, step};
+use crate::step::{Edge, Outcome, StepConfig};
 use nanoversion_core::codec::Reader;
 use nanoversion_core::{Canary, Hash, Namespace, Refusal, StoreError};
 use nanoversion_protocol::refusal_response;
 use nanoversion_protocol::wire::decode_refs;
+use std::sync::OnceLock;
 
 #[link(wasm_import_module = "nv")]
 unsafe extern "C" {
@@ -23,6 +24,12 @@ const HOST_UNKNOWN: i64 = -1;
 const HOST_ABSENT: i64 = -2;
 
 struct Imports;
+
+static EDGE: OnceLock<Edge<Imports>> = OnceLock::new();
+
+fn edge() -> &'static Edge<Imports> {
+    EDGE.get_or_init(|| Edge::new(Imports, StepConfig::standard()))
+}
 
 fn no_refs() -> StoreError {
     StoreError::Unavailable {
@@ -106,14 +113,19 @@ pub unsafe extern "C" fn nv_free(pointer: *mut u8, bytes: u32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_step(pointer: *const u8, bytes: u32) -> *mut u8 {
     let input = unsafe { std::slice::from_raw_parts(pointer, bytes as usize) };
-    let config = StepConfig::standard();
-    let outcome = match decode_call(input, &config.limits) {
-        Ok(call) => step(Imports, &config, call),
+    let edge = edge();
+    let outcome = match decode_call(input, &edge.config.limits) {
+        Ok(call) => edge.step(call),
         Err(error) => Outcome::Response(refusal_response(&Refusal::Invalid {
             what: format!("call: {error:?}"),
         })),
     };
     framed(encode_outcome(&outcome))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_reset() {
+    edge().reset();
 }
 
 #[unsafe(no_mangle)]

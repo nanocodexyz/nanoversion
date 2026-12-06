@@ -1,10 +1,11 @@
 use crate::host::Host;
-use crate::overlay::Overlay;
+use crate::shared::{EdgeService, EdgeStore, Shared};
+use crate::write::commit_for_land;
 use nanoversion_core::codec::{DecodeError, Reader, Writer};
 use nanoversion_core::{Hash, LandLog, LandOutcome, Prepare, Prepared, Refusal, Repo};
 use nanoversion_http::{Handler, Request, Response};
 use nanoversion_protocol::wire::{Limits, WriteRequest, WriteResponse, encode_land};
-use nanoversion_protocol::{BINARY_TYPE, RepoService, percent_decode, ref_name_check, refusal_response};
+use nanoversion_protocol::{BINARY_TYPE, percent_decode, ref_name_check, refusal_response};
 use std::collections::BTreeMap;
 
 pub const ROUND_PATH: &str = "/v1/edge/round";
@@ -83,7 +84,7 @@ pub fn decode_responses(bytes: &[u8], limits: &Limits) -> Result<Vec<Response>, 
     Ok(responses)
 }
 
-pub fn round<H: Host>(service: &RepoService<Overlay<H>>, calls: Vec<Request>) -> Vec<Response> {
+pub fn round<H: Host>(service: &EdgeService<H>, calls: Vec<Request>) -> Vec<Response> {
     let mut responses: Vec<Option<Response>> = vec![None; calls.len()];
     let mut lands: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
     for (index, call) in calls.into_iter().enumerate() {
@@ -93,7 +94,7 @@ pub fn round<H: Host>(service: &RepoService<Overlay<H>>, calls: Vec<Request>) ->
         }
     }
     for (name, candidates) in lands {
-        if service.repo.store.needs_count() > 0 {
+        if service.repo.store.0.inner.needs_count() > 0 {
             break;
         }
         for ((index, id, write), result) in land_all(&service.repo, &name, candidates) {
@@ -108,7 +109,7 @@ pub fn round<H: Host>(service: &RepoService<Overlay<H>>, calls: Vec<Request>) ->
     responses.into_iter().map(|response| response.unwrap_or_else(unanswered)).collect()
 }
 
-fn classify<H: Host>(service: &RepoService<Overlay<H>>, call: Request) -> Classified {
+fn classify<H: Host>(service: &EdgeService<H>, call: Request) -> Classified {
     if call.method != "POST" {
         return Classified::Answered(service.handle(call));
     }
@@ -121,28 +122,14 @@ fn classify<H: Host>(service: &RepoService<Overlay<H>>, call: Request) -> Classi
     }
 }
 
-fn classify_write<H: Host>(service: &RepoService<Overlay<H>>, call: Request) -> Classified {
-    let Ok(mut write) = WriteRequest::decode(&call.body, &service.limits) else {
+fn classify_write<H: Host>(service: &EdgeService<H>, call: Request) -> Classified {
+    if WriteRequest::decode(&call.body, &service.limits).is_ok_and(|write| write.land.is_none()) {
         return Classified::Answered(service.handle(call));
-    };
-    let Some(name) = write.land.take() else {
-        return Classified::Answered(service.handle(call));
-    };
-    if let Err(refusal) = ref_name_check(&name) {
-        return Classified::Answered(refusal_response(&refusal));
     }
-    let committed = service.handle(Request {
-        method: call.method,
-        target: call.target,
-        headers: Vec::new(),
-        body: write.encode(),
-    });
-    if committed.status != 200 {
-        return Classified::Answered(committed);
+    match commit_for_land(service, &call.body) {
+        Ok((id, name)) => Classified::Land(name, id, true),
+        Err(refusal) => Classified::Answered(refusal_response(&refusal)),
     }
-    let written = WriteResponse::decode(&committed.body).expect("the service decodes its own write response");
-    assert!(written.landed.is_none(), "a write without a ref does not land");
-    Classified::Land(name, written.changeset, true)
 }
 
 fn land_target(path: &str) -> Option<(String, Hash)> {
@@ -152,7 +139,7 @@ fn land_target(path: &str) -> Option<(String, Hash)> {
     Some((name, Hash::from_hex(hex).ok()?))
 }
 
-fn land_all<H: Host>(repo: &Repo<Overlay<H>>, name: &str, candidates: Vec<Candidate>) -> Vec<Landed> {
+fn land_all<H: Host>(repo: &Repo<Shared<EdgeStore<H>>>, name: &str, candidates: Vec<Candidate>) -> Vec<Landed> {
     let mut done: Vec<Landed> = Vec::new();
     let mut ready: Vec<(Candidate, Prepared)> = Vec::new();
     for candidate in candidates {
@@ -164,7 +151,7 @@ fn land_all<H: Host>(repo: &Repo<Overlay<H>>, name: &str, candidates: Vec<Candid
     let mut log = LandLog::new();
     let rounds_max = ready.len() * (repo.config.land_attempts_max as usize + 1);
     for _ in 0..rounds_max {
-        if ready.is_empty() || repo.store.needs_count() > 0 {
+        if ready.is_empty() || repo.store.0.inner.needs_count() > 0 {
             break;
         }
         let rest = ready.split_off(ready.len().min(repo.config.land_batch_max as usize));

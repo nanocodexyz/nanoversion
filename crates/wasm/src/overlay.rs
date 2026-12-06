@@ -2,7 +2,7 @@ use crate::host::{Host, Lookup};
 use nanoversion_core::derived::{DERIVED_ANCESTRY, DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
 use nanoversion_core::{Hash, Namespace, ObjectStore, RefStore, StoreError};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const NOT_PREFETCHED: &str = "object not prefetched";
 pub const DERIVED_KEYED_BY_CHANGESET: [u8; 3] = [DERIVED_ROOT_TREE, DERIVED_HISTORY_TREE, DERIVED_ANCESTRY];
@@ -13,19 +13,30 @@ struct Staged {
     new: Hash,
 }
 
+pub type Needs = Arc<Mutex<BTreeSet<(Namespace, Hash)>>>;
+
 pub struct Overlay<H> {
     pub host: H,
-    needs: Mutex<BTreeSet<(Namespace, Hash)>>,
+    needs: Needs,
     staged: Mutex<BTreeMap<String, Staged>>,
 }
 
 impl<H: Host> Overlay<H> {
     pub fn new(host: H) -> Overlay<H> {
+        Overlay::with_needs(host, Arc::new(Mutex::new(BTreeSet::new())))
+    }
+
+    pub fn with_needs(host: H, needs: Needs) -> Overlay<H> {
         Overlay {
             host,
-            needs: Mutex::new(BTreeSet::new()),
+            needs,
             staged: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub fn begin(&self) {
+        self.needs.lock().expect("needs lock").clear();
+        self.staged.lock().expect("staged lock").clear();
     }
 
     pub fn lookup(&self, namespace: Namespace, key: &Hash) -> Lookup {

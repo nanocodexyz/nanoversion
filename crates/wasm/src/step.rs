@@ -1,16 +1,33 @@
-use crate::host::{Host, Lookup};
-use crate::overlay::Overlay;
+use crate::host::Host;
+use crate::overlay::{NOT_PREFETCHED, Needs, Overlay};
 use crate::round::{ROUND_PATH, decode_calls, encode_responses, round};
+use crate::shared::Shared;
+use crate::write::{COMMIT_PATH, commit_for_land, encode_committed};
 use nanoversion_core::codec::DecodeError;
-use nanoversion_core::{Canary, Change, Changeset, Config, Hash, Namespace, Refusal, Repo};
+use nanoversion_core::dictionary::{DICTIONARY_CONTENT_BYTES_MAX, Dictionary, train};
+use nanoversion_core::frame::{decode, parse};
+use nanoversion_core::framed::{DERIVED_DICTIONARY, DICTIONARY_REF};
+use nanoversion_core::{
+    Canary, Change, Changeset, Config, FramedConfig, FramedStore, Hash, Namespace, ObjectStore, RefStore, Refusal, Repo, StoreError,
+};
 use nanoversion_http::{Handler, Request, Response};
 use nanoversion_protocol::wire::{Limits, WriteRequest, decode_wants, encode_objects};
-use nanoversion_protocol::{RepoService, refusal_response};
+use nanoversion_protocol::{BINARY_TYPE, RepoService, refusal_response};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+pub const TRAIN_PATH: &str = "/v1/edge/train";
+pub const COMMITTED_HEADER: &str = "x-nv-committed";
+pub const EDGE_DECODED_CACHE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+pub const TRAIN_SAMPLES_MAX: u64 = 4096;
+
+type Store<H> = FramedStore<Overlay<Arc<H>>>;
 
 #[derive(Debug, Clone)]
 pub struct StepConfig {
     pub repo: Config,
     pub limits: Limits,
+    pub framed: FramedConfig,
     pub needs_max: u64,
     pub rounds_max: u32,
     pub round_rounds_max: u32,
@@ -23,6 +40,11 @@ impl StepConfig {
             limits: Limits {
                 objects_response_bytes_max: 32 * 1024 * 1024,
                 ..Limits::standard()
+            },
+            framed: FramedConfig {
+                decoded_cache_bytes_max: EDGE_DECODED_CACHE_BYTES_MAX,
+                train_sample_bytes: 0,
+                ..FramedConfig::standard()
             },
             needs_max: 1024,
             rounds_max: 64,
@@ -45,63 +67,177 @@ pub enum Outcome {
     Need(Vec<(Namespace, Hash)>),
 }
 
+pub struct Edge<H: Host> {
+    pub config: StepConfig,
+    host: Arc<H>,
+    needs: Needs,
+    store: Mutex<Option<Arc<Store<H>>>>,
+}
+
 pub fn step<H: Host>(host: H, config: &StepConfig, call: Call) -> Outcome {
-    assert!(config.needs_max > 0 && config.rounds_max > 0 && config.round_rounds_max > 0);
-    let (bound, rounds_max) = if call.target == ROUND_PATH {
-        ("round_rounds_max", config.round_rounds_max)
-    } else {
-        ("rounds_max", config.rounds_max)
-    };
-    if call.round >= rounds_max {
-        return Outcome::Response(refusal_response(&Refusal::Full {
-            bound,
-            value: u64::from(rounds_max),
-        }));
+    Edge::new(host, config.clone()).step(call)
+}
+
+impl<H: Host> Edge<H> {
+    pub fn new(host: H, config: StepConfig) -> Edge<H> {
+        assert!(config.needs_max > 0 && config.rounds_max > 0 && config.round_rounds_max > 0);
+        assert_eq!(config.framed.train_sample_bytes, 0, "an edge step trains only when asked");
+        Edge {
+            config,
+            host: Arc::new(host),
+            needs: Arc::new(Mutex::new(BTreeSet::new())),
+            store: Mutex::new(None),
+        }
     }
-    let request = Request {
-        method: call.method,
-        target: call.target,
-        headers: Vec::new(),
-        body: call.body,
-    };
-    let service = RepoService::new(Repo::new(Overlay::new(host), config.repo.clone()), config.limits);
-    let batch = match request.path() {
-        "/v1/objects" => Some(false),
-        "/v1/frames" => Some(true),
-        _ => None,
-    };
-    let response = if request.method == "POST"
-        && let Some(framed) = batch
-    {
-        objects(&service.repo.store, &request.body, config, call.round, framed)
-    } else if request.method == "POST" && request.path() == ROUND_PATH {
-        match decode_calls(&request.body, &config.limits) {
-            Ok(calls) => {
-                prefetch(&service.repo.store, calls.iter().flat_map(|call| hints(call, config)), config);
-                if service.repo.store.needs_count() > 0 {
-                    return Outcome::Need(service.repo.store.needs());
-                }
-                Response::new(200, encode_responses(&round(&service, calls))).with_header("content-type", nanoversion_protocol::BINARY_TYPE)
+
+    pub fn reset(&self) {
+        *self.store.lock().expect("edge store lock") = None;
+    }
+
+    fn open(&self) -> Result<Arc<Store<H>>, StoreError> {
+        let mut held = self.store.lock().expect("edge store lock");
+        if let Some(store) = held.as_ref() {
+            store.inner.begin();
+            if store.current_dictionary().is_none() {
+                adopt_dictionary(store)?;
             }
-            Err(error) => refusal_response(&Refusal::Invalid {
-                what: format!("round calls: {error:?}"),
-            }),
+            return Ok(Arc::clone(store));
         }
-    } else {
-        prefetch(&service.repo.store, hints(&request, config), config);
-        if service.repo.store.needs_count() > 0 {
-            return Outcome::Need(service.repo.store.needs());
-        }
-        service.handle(request)
-    };
-    let store = &service.repo.store;
-    let needs = store.needs();
-    if !needs.is_empty() && config.repo.canary != Canary::StepAnswersOnMiss {
-        return Outcome::Need(needs.into_iter().take(config.needs_max as usize).collect());
+        self.needs.lock().expect("needs lock").clear();
+        let overlay = Overlay::with_needs(Arc::clone(&self.host), Arc::clone(&self.needs));
+        let store = Arc::new(FramedStore::open(overlay, self.config.framed.clone())?);
+        *held = Some(Arc::clone(&store));
+        Ok(store)
     }
-    match store.publish() {
-        Ok(_) => Outcome::Response(response),
-        Err(error) => Outcome::Response(refusal_response(&Refusal::Store(error))),
+
+    pub fn step(&self, call: Call) -> Outcome {
+        let config = &self.config;
+        let (bound, rounds_max) = if call.target == ROUND_PATH {
+            ("round_rounds_max", config.round_rounds_max)
+        } else {
+            ("rounds_max", config.rounds_max)
+        };
+        if call.round >= rounds_max {
+            return Outcome::Response(refusal_response(&Refusal::Full {
+                bound,
+                value: u64::from(rounds_max),
+            }));
+        }
+        let store = match self.open() {
+            Ok(store) => store,
+            Err(error) => {
+                let needs: Vec<(Namespace, Hash)> = self.needs.lock().expect("needs lock").iter().copied().collect();
+                return match needs.is_empty() {
+                    true => Outcome::Response(refusal_response(&Refusal::Store(error))),
+                    false => Outcome::Need(needs),
+                };
+            }
+        };
+        let request = Request {
+            method: call.method,
+            target: call.target,
+            headers: Vec::new(),
+            body: call.body,
+        };
+        let service = RepoService::new(Repo::new(Shared(Arc::clone(&store)), config.repo.clone()), config.limits);
+        let overlay = &store.inner;
+        let batch = match request.path() {
+            "/v1/objects" => Some(false),
+            "/v1/frames" => Some(true),
+            _ => None,
+        };
+        let response = if request.method == "POST"
+            && let Some(framed) = batch
+        {
+            objects(&store, &request.body, config, call.round, framed)
+        } else if request.method == "POST" && request.path() == ROUND_PATH {
+            match decode_calls(&request.body, &config.limits) {
+                Ok(calls) => {
+                    prefetch(overlay, calls.iter().flat_map(|call| hints(call, config)), config);
+                    if overlay.needs_count() > 0 {
+                        return Outcome::Need(overlay.needs());
+                    }
+                    Response::new(200, encode_responses(&round(&service, calls))).with_header("content-type", BINARY_TYPE)
+                }
+                Err(error) => refusal_response(&Refusal::Invalid {
+                    what: format!("round calls: {error:?}"),
+                }),
+            }
+        } else if request.method == "POST" && request.path() == TRAIN_PATH {
+            train_dictionary(&store, &request.body, config)
+        } else {
+            prefetch(overlay, hints(&request, config), config);
+            if overlay.needs_count() > 0 {
+                return Outcome::Need(overlay.needs());
+            }
+            let landing = WriteRequest::decode(&request.body, &config.limits).is_ok_and(|write| write.land.is_some());
+            match (request.method == "POST" && request.path() == COMMIT_PATH, landing) {
+                (true, true) => match commit_for_land(&service, &request.body) {
+                    Ok((id, name)) => Response::new(200, encode_committed(&id, &name))
+                        .with_header("content-type", BINARY_TYPE)
+                        .with_header(COMMITTED_HEADER, "1"),
+                    Err(refusal) => refusal_response(&refusal),
+                },
+                (true, false) => service.handle(Request {
+                    method: request.method,
+                    target: "/v1/write".to_string(),
+                    headers: Vec::new(),
+                    body: request.body,
+                }),
+                (false, _) => service.handle(request),
+            }
+        };
+        let needs = overlay.needs();
+        if !needs.is_empty() && config.repo.canary != Canary::StepAnswersOnMiss {
+            return Outcome::Need(needs.into_iter().take(config.needs_max as usize).collect());
+        }
+        match overlay.publish() {
+            Ok(_) => Outcome::Response(response),
+            Err(error) => Outcome::Response(refusal_response(&Refusal::Store(error))),
+        }
+    }
+}
+
+fn adopt_dictionary<H: Host>(store: &Store<H>) -> Result<(), StoreError> {
+    let Some(hash) = store.inner.get_ref(DICTIONARY_REF)? else {
+        return Ok(());
+    };
+    let namespace = Namespace::Derived(DERIVED_DICTIONARY);
+    let key = Dictionary::key(&Dictionary::id_of(&hash));
+    let corrupt = |_| StoreError::Corrupt { namespace, key };
+    let frame = store.inner.get(namespace, &key)?.ok_or(StoreError::Corrupt { namespace, key })?;
+    let header = parse(&frame).map_err(corrupt)?;
+    let bytes = decode(&frame, &header, None, None, store.config.object_bytes_max, store.config.canary).map_err(corrupt)?;
+    store.put_dictionary(&bytes)?;
+    Ok(())
+}
+
+fn train_dictionary<H: Host>(store: &Store<H>, body: &[u8], config: &StepConfig) -> Response {
+    if let Some(current) = store.current_dictionary() {
+        return Response::new(200, current.hash.0.to_vec()).with_header("content-type", BINARY_TYPE);
+    }
+    let wants = match decode_wants(body, TRAIN_SAMPLES_MAX) {
+        Ok(wants) => wants,
+        Err(error) => {
+            return refusal_response(&Refusal::Invalid {
+                what: format!("train samples {error:?}"),
+            });
+        }
+    };
+    let mut samples: Vec<(usize, Vec<u8>)> = Vec::with_capacity(wants.len());
+    for (namespace, key) in &wants {
+        if let Ok(Some(bytes)) = store.get(*namespace, key) {
+            samples.push((usize::from(*namespace != Namespace::Blob), bytes));
+        }
+    }
+    if store.inner.needs_count() > 0 {
+        return Response::new(200, Vec::new());
+    }
+    let views: Vec<(usize, &[u8])> = samples.iter().map(|(set, bytes)| (*set, bytes.as_slice())).collect();
+    let content_bytes_max = config.framed.dictionary_content_bytes_max.min(DICTIONARY_CONTENT_BYTES_MAX);
+    match store.put_dictionary(&train(&views, content_bytes_max)) {
+        Ok(dictionary) => Response::new(200, dictionary.hash.0.to_vec()).with_header("content-type", BINARY_TYPE),
+        Err(error) => refusal_response(&Refusal::Store(error)),
     }
 }
 
@@ -131,7 +267,7 @@ fn hints_of(request: &Request, config: &StepConfig) -> Vec<(Namespace, Hash)> {
             Ok(changeset) => changeset_hints(&changeset),
             Err(_) => Vec::new(),
         },
-        ("POST", "write") => match WriteRequest::decode(&request.body, &config.limits) {
+        ("POST", "write" | "edge") => match WriteRequest::decode(&request.body, &config.limits) {
             Ok(write) => write.parent.map(|parent| (Namespace::Changeset, parent)).into_iter().collect(),
             Err(_) => Vec::new(),
         },
@@ -151,7 +287,7 @@ fn changeset_hints(changeset: &Changeset) -> Vec<(Namespace, Hash)> {
     parents.chain(blobs).collect()
 }
 
-fn objects<H: Host>(store: &Overlay<H>, body: &[u8], config: &StepConfig, round: u32, framed: bool) -> Response {
+fn objects<H: Host>(store: &Store<H>, body: &[u8], config: &StepConfig, round: u32, framed: bool) -> Response {
     let wants = match decode_wants(body, config.limits.objects_wants_max) {
         Ok(wants) => wants,
         Err(DecodeError::Length { length_max, .. }) => {
@@ -174,14 +310,17 @@ fn objects<H: Host>(store: &Overlay<H>, body: &[u8], config: &StepConfig, round:
         if first_unknown.is_some() && index >= window {
             break;
         }
-        let object = match store.lookup(*namespace, key) {
-            Lookup::Found(bytes) if framed => Some(nanoversion_core::frame::raw(&bytes)),
-            Lookup::Found(bytes) => Some(bytes),
-            Lookup::Absent => None,
-            Lookup::Unknown => {
+        let found = match framed {
+            true => store.get_frame(*namespace, key),
+            false => store.get(*namespace, key),
+        };
+        let object = match found {
+            Ok(object) => object,
+            Err(StoreError::Unavailable { what }) if what == NOT_PREFETCHED => {
                 first_unknown.get_or_insert(index);
                 continue;
             }
+            Err(error) => return refusal_response(&Refusal::Store(error)),
         };
         if first_unknown.is_some() {
             continue;
@@ -195,7 +334,7 @@ fn objects<H: Host>(store: &Overlay<H>, body: &[u8], config: &StepConfig, round:
     }
     let complete = first_unknown.is_none_or(|index| index >= window) || (round > 0 && !answered.is_empty());
     if complete {
-        store.forget_needs();
+        store.inner.forget_needs();
     }
-    Response::new(200, encode_objects(&answered)).with_header("content-type", nanoversion_protocol::BINARY_TYPE)
+    Response::new(200, encode_objects(&answered)).with_header("content-type", BINARY_TYPE)
 }

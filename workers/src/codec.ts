@@ -184,17 +184,97 @@ export function decodeAnswers(bytes: Uint8Array): Answer[] {
 }
 
 export const FRAME_MAGIC = 0xf7;
+const FRAME_FLAG_BASE = 4;
 
-export function rawFrame(bytes: Uint8Array): Uint8Array {
-  const header = [FRAME_MAGIC, 0];
-  let length = bytes.length;
-  while (length >= 0x80) {
-    header.push((length & 0x7f) | 0x80);
-    length = Math.floor(length / 0x80);
+export function frameIsSelfContained(frame: Uint8Array): boolean {
+  return frame.length >= 2 && frame[0] === FRAME_MAGIC && (frame[1] & FRAME_FLAG_BASE) === 0;
+}
+
+const WIRE_NAMESPACE_DERIVED = 4;
+
+export function decodeWants(bytes: Uint8Array, wantsMax: number): string[] | null {
+  if (bytes.length < 4) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = view.getUint32(0, true);
+  if (count > wantsMax) return null;
+  const ids: string[] = [];
+  let offset = 4;
+  for (let index = 0; index < count; index++) {
+    if (offset >= bytes.length) return null;
+    const tag = bytes[offset++];
+    let namespace: string;
+    if (tag === WIRE_NAMESPACE_DERIVED) {
+      if (offset >= bytes.length) return null;
+      namespace = "derived-" + bytes[offset++];
+    } else if (tag >= 1 && tag <= 3) {
+      namespace = namespaceName(tag);
+    } else {
+      return null;
+    }
+    if (offset + HASH_BYTES > bytes.length) return null;
+    ids.push(namespace + "/" + toHex(bytes.subarray(offset, offset + HASH_BYTES)));
+    offset += HASH_BYTES;
   }
-  header.push(length);
-  const out = new Uint8Array(header.length + bytes.length);
-  out.set(header, 0);
-  out.set(bytes, header.length);
+  return offset === bytes.length ? ids : null;
+}
+
+export function encodeWants(ids: string[]): Uint8Array {
+  const writer = new Writer();
+  writer.u32(ids.length);
+  for (const id of ids) {
+    const [namespace, hex] = id.split("/");
+    const derived = /^derived-(\d+)$/.exec(namespace);
+    if (derived !== null) {
+      writer.u8(WIRE_NAMESPACE_DERIVED);
+      writer.u8(Number(derived[1]));
+    } else {
+      writer.u8(["blob", "changeset", "tree"].indexOf(namespace) + 1);
+    }
+    writer.push(fromHex(hex));
+  }
+  return writer.finish();
+}
+
+export function encodeObjects(found: (Uint8Array | null)[]): Uint8Array {
+  let length = 4;
+  for (const object of found) length += object === null ? 1 : 5 + object.length;
+  const out = new Uint8Array(length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, found.length, true);
+  let offset = 4;
+  for (const object of found) {
+    if (object === null) {
+      out[offset++] = 0;
+      continue;
+    }
+    out[offset++] = 1;
+    view.setUint32(offset, object.length, true);
+    out.set(object, offset + 4);
+    offset += 4 + object.length;
+  }
+  return out;
+}
+
+export function fromHex(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let index = 0; index < out.length; index++) out[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+  return out;
+}
+
+export function decodeCommitted(bytes: Uint8Array): { hex: string; ref: string } {
+  const reader = new Reader(bytes);
+  const hex = toHex(reader.take(HASH_BYTES));
+  const ref = reader.str();
+  reader.finish();
+  return { hex, ref };
+}
+
+export function concat(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
   return out;
 }
