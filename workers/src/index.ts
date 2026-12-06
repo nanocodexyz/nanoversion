@@ -6,6 +6,7 @@ import { type Env, dropEngine, engines, route, toResponse } from "./serve";
 import { type Call, type Lookaside, flush, newContext, objectKey, run, unavailable } from "./steps";
 
 import { authorize } from "./auth";
+import { type CheckoutDeps, checkoutImmutable, checkoutObject, checkoutStats } from "./checkout";
 import { laneCount, laneName, laneOf, mergeRefLists, refOfTarget, scopeOf, sumStats } from "./lanes";
 import { handleUi } from "./ui/api";
 import { writeLandRef } from "./ui/wire";
@@ -14,7 +15,6 @@ import { LANE_HEADER, SERVER_TIMING_HEADER, serverTiming } from "./timing";
 export { RepoObject } from "./repo";
 export { HubObject } from "./ui/hub";
 
-const IMMUTABLE = "public, max-age=31536000, immutable";
 const COMMIT_PATH = "/v1/edge/commit";
 const COMMITTED_HEADER = "x-nv-committed";
 const DICTIONARY_RECHECK_MS = 5_000;
@@ -167,6 +167,13 @@ const worker = {
     if (refused !== null) return refused;
     const spent = cost(context);
     const target = routed.path + url.search;
+    if (request.method === "GET") {
+      if (endpoint === "object" || endpoint === "frame") {
+        const [, , , namespace, hex] = routed.path.split("/");
+        if (isObjectPath(namespace, hex)) return checkoutObject(request, context, routed.repo, endpoint, namespace + "/" + hex, checkoutDeps(env, spent));
+      }
+      if (endpoint === "pack" || endpoint === "root-tree") return checkoutImmutable(request, context, routed.repo, target, checkoutDeps(env, spent));
+    }
     const lanes = await lanesOf(env, routed.repo, spent);
     if (endpoint === "stats") {
       const repoStats = await Promise.all(Array.from({ length: lanes }, (_, lane) => laneStub(env, routed.repo, lane).stats(scopeOf(routed.repo, lanes, lane))));
@@ -182,11 +189,6 @@ const worker = {
       const answer = await laneStub(env, routed.repo, lane).call(scopeOf(routed.repo, lanes, lane), request.method, target, body);
       return toResponse(answer, costHeaders(spent));
     }
-    if (request.method === "GET" && (endpoint === "object" || endpoint === "frame")) {
-      const [, , , namespace, hex] = routed.path.split("/");
-      if (isObjectPath(namespace, hex)) return objectGet(request, env, context, routed.repo, endpoint, namespace + "/" + hex, spent);
-    }
-    if (request.method === "GET" && (endpoint === "pack" || endpoint === "root-tree")) return immutableGet(request, env, context, routed.repo, target, spent);
     const call: Call = { method: request.method, target, body: new Uint8Array(await request.arrayBuffer()) };
     if (request.method === "POST" && routed.path === "/v1/frames") return framesPost(env, routed.repo, call, spent);
     if (request.method === "POST" && routed.path === "/v1/write") return write(env, routed.repo, call, spent);
@@ -386,44 +388,19 @@ async function storedFrame(env: Env, repo: string, id: string, spent: Cost): Pro
   return peeked(first.value, reader);
 }
 
-async function objectGet(request: Request, env: Env, context: ExecutionContext, repo: string, endpoint: string, id: string, spent: Cost): Promise<Response> {
-  const edge = caches.default;
-  const key = new Request(new URL("/" + repo + "/v1/" + endpoint + "/" + id, request.url).toString());
-  const hit = await edge.match(key);
-  if (hit !== undefined) {
-    totals.edgeHits++;
-    const headers = new Headers(hit.headers);
-    headers.set("x-nv-cache", "edge");
-    return new Response(hit.body, { status: hit.status, headers });
-  }
-  const headers = { "content-type": BINARY_TYPE, "cache-control": IMMUTABLE, etag: '"' + id.split("/")[1] + '"' };
-  let body: BodyInit | null = endpoint === "frame" ? await storedFrame(env, repo, id, spent) : null;
-  if (body === null) {
-    const { answer } = await step(env, repo, { method: "GET", target: "/v1/" + endpoint + "/" + id, body: new Uint8Array(0) }, spent);
-    if (answer.status !== 200) return toResponse(answer, costHeaders(spent));
-    body = answer.body;
-  }
-  const response = new Response(body, { headers: { ...headers, ...costHeaders(spent) } });
-  context.waitUntil(edge.put(key, response.clone()));
-  return response;
-}
-
-async function immutableGet(request: Request, env: Env, context: ExecutionContext, repo: string, target: string, spent: Cost): Promise<Response> {
-  const edge = caches.default;
-  const key = new Request(new URL("/" + repo + target, request.url).toString());
-  const hit = await edge.match(key);
-  if (hit !== undefined) {
-    totals.edgeHits++;
-    const headers = new Headers(hit.headers);
-    headers.set("x-nv-cache", "edge");
-    return new Response(hit.body, { status: hit.status, headers });
-  }
-  spent.cache = "store";
-  const { answer } = await step(env, repo, { method: "GET", target, body: new Uint8Array(0) }, spent);
-  if (answer.status !== 200) return toResponse(answer, costHeaders(spent));
-  const response = toResponse(answer, { ...costHeaders(spent), "cache-control": IMMUTABLE });
-  context.waitUntil(edge.put(key, response.clone()));
-  return response;
+function checkoutDeps(env: Env, spent: Cost): CheckoutDeps {
+  return {
+    step: async (repo, target) => (await step(env, repo, { method: "GET", target, body: new Uint8Array(0) }, spent)).answer,
+    storedFrame: (repo, id) => storedFrame(env, repo, id, spent),
+    costHeaders: () => costHeaders(spent),
+    cacheTier: () => spent.cache,
+    setCacheTier: (tier) => {
+      spent.cache = tier;
+    },
+    recordEdgeHit: () => {
+      totals.edgeHits++;
+    },
+  };
 }
 
 function laneStats(texts: string[]): string {
@@ -437,6 +414,6 @@ function laneStats(texts: string[]): string {
 function edgeStats(env: Env): string {
   const held = isolateCache(env);
   const lines = Object.entries(totals).map(([key, value]) => "edge_" + key + " " + value);
-  lines.push("edge_cache_objects " + held.size, "edge_cache_bytes " + held.bytesHeld);
+  lines.push("edge_cache_objects " + held.size, "edge_cache_bytes " + held.bytesHeld, ...checkoutStats());
   return lines.join("\n") + "\n";
 }

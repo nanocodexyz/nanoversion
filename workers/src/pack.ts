@@ -1,4 +1,4 @@
-import { fromHex, toHex } from "./codec";
+import { toHex } from "./codec";
 import { type Pending } from "./objects";
 
 export const RECORD_MAGIC = 0x6e767331;
@@ -9,47 +9,102 @@ const NAMESPACE_TAGS: Record<string, number> = { blob: 1, changeset: 2, tree: 3 
 const NAMESPACE_NAMES = ["", "blob", "changeset", "tree"];
 const NAMESPACE_DERIVED_TAG = 4;
 
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let index = 0; index < 256; index++) {
-    let value = index;
-    for (let bit = 0; bit < 8; bit++) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
-    table[index] = value >>> 0;
+const HEX_VALUE = (() => {
+  const table = new Int8Array(128).fill(-1);
+  for (let index = 0; index < 10; index++) table[48 + index] = index;
+  for (let index = 0; index < 6; index++) {
+    table[97 + index] = 10 + index;
+    table[65 + index] = 10 + index;
   }
   return table;
 })();
 
-export function crc32(bytes: Uint8Array): number {
+const [CRC_T0, CRC_T1, CRC_T2, CRC_T3] = (() => {
+  const t0 = new Uint32Array(256);
+  const t1 = new Uint32Array(256);
+  const t2 = new Uint32Array(256);
+  const t3 = new Uint32Array(256);
+  for (let index = 0; index < 256; index++) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit++) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+    t0[index] = value >>> 0;
+  }
+  for (let index = 0; index < 256; index++) {
+    const v1 = (t0[index] >>> 8) ^ t0[t0[index] & 0xff];
+    const v2 = (v1 >>> 8) ^ t0[v1 & 0xff];
+    const v3 = (v2 >>> 8) ^ t0[v2 & 0xff];
+    t1[index] = v1 >>> 0;
+    t2[index] = v2 >>> 0;
+    t3[index] = v3 >>> 0;
+  }
+  return [t0, t1, t2, t3];
+})();
+
+function crc32Range(bytes: Uint8Array, start: number, end: number): number {
   let crc = 0xffffffff;
-  for (let index = 0; index < bytes.length; index++) crc = CRC_TABLE[(crc ^ bytes[index]) & 0xff] ^ (crc >>> 8);
+  let index = start;
+  const limit = end - 3;
+  while (index < limit) {
+    crc ^= bytes[index] | (bytes[index + 1] << 8) | (bytes[index + 2] << 16) | (bytes[index + 3] << 24);
+    crc = CRC_T3[crc & 0xff] ^ CRC_T2[(crc >>> 8) & 0xff] ^ CRC_T1[(crc >>> 16) & 0xff] ^ CRC_T0[crc >>> 24];
+    index += 4;
+  }
+  while (index < end) crc = CRC_T0[(crc ^ bytes[index++]) & 0xff] ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function tag(id: string): [number, number] {
-  const [namespace] = id.split("/");
+export function crc32(bytes: Uint8Array): number {
+  return crc32Range(bytes, 0, bytes.length);
+}
+
+function writeHexInto(id: string, hexStart: number, out: Uint8Array, offset: number): void {
+  for (let index = 0; index < HASH_BYTES; index++) {
+    const high = HEX_VALUE[id.charCodeAt(hexStart + index * 2)];
+    const low = HEX_VALUE[id.charCodeAt(hexStart + index * 2 + 1)];
+    out[offset + index] = (high << 4) | low;
+  }
+}
+
+function writeU32LE(out: Uint8Array, offset: number, value: number): void {
+  out[offset] = value & 0xff;
+  out[offset + 1] = (value >>> 8) & 0xff;
+  out[offset + 2] = (value >>> 16) & 0xff;
+  out[offset + 3] = (value >>> 24) & 0xff;
+}
+
+function readU32LE(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
+}
+
+function tag(id: string, slash: number): [number, number] {
+  const namespace = id.slice(0, slash);
   const known = NAMESPACE_TAGS[namespace];
   if (known !== undefined) return [known, 0];
   return [NAMESPACE_DERIVED_TAG, Number(namespace.slice("derived-".length))];
 }
 
 export function encodePack(objects: Pending[]): { bytes: Uint8Array; offsets: number[] } {
-  const offsets: number[] = [];
-  const length = objects.reduce((total, object) => total + RECORD_HEADER_BYTES + object.bytes.length + RECORD_TRAILER_BYTES, 0);
+  const offsets = new Array<number>(objects.length);
+  let length = 0;
+  for (let index = 0; index < objects.length; index++) {
+    length += RECORD_HEADER_BYTES + objects[index].bytes.length + RECORD_TRAILER_BYTES;
+  }
   const out = new Uint8Array(length);
-  const view = new DataView(out.buffer);
   let offset = 0;
-  for (const object of objects) {
+  for (let index = 0; index < objects.length; index++) {
+    const object = objects[index];
     const start = offset;
-    const [first, second] = tag(object.id);
-    view.setUint32(offset, RECORD_MAGIC, true);
-    view.setUint32(offset + 4, object.bytes.length, true);
+    const slash = object.id.indexOf("/");
+    const [first, second] = tag(object.id, slash);
+    writeU32LE(out, offset, RECORD_MAGIC);
+    writeU32LE(out, offset + 4, object.bytes.length);
     out[offset + 8] = first;
     out[offset + 9] = second;
-    out.set(fromHex(object.id.slice(object.id.indexOf("/") + 1)), offset + 10);
+    writeHexInto(object.id, slash + 1, out, offset + 10);
     out.set(object.bytes, offset + RECORD_HEADER_BYTES);
-    offsets.push(offset + RECORD_HEADER_BYTES);
+    offsets[index] = offset + RECORD_HEADER_BYTES;
     offset += RECORD_HEADER_BYTES + object.bytes.length;
-    view.setUint32(offset, crc32(out.subarray(start, offset)), true);
+    writeU32LE(out, offset, crc32Range(out, start, offset));
     offset += RECORD_TRAILER_BYTES;
   }
   return { bytes: out, offsets };
@@ -66,15 +121,14 @@ export function decodePack(bytes: Uint8Array): Pending[] {
 }
 
 export function indexPack(bytes: Uint8Array): PackEntry[] {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const objects: PackEntry[] = [];
   let offset = 0;
   while (offset + RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES <= bytes.length) {
-    if (view.getUint32(offset, true) !== RECORD_MAGIC) throw new Error("pack record magic at " + offset);
-    const length = view.getUint32(offset + 4, true);
+    if (readU32LE(bytes, offset) !== RECORD_MAGIC) throw new Error("pack record magic at " + offset);
+    const length = readU32LE(bytes, offset + 4);
     const end = offset + RECORD_HEADER_BYTES + length;
     if (end + RECORD_TRAILER_BYTES > bytes.length) throw new Error("pack record truncated at " + offset);
-    if (crc32(bytes.subarray(offset, end)) !== view.getUint32(end, true)) throw new Error("pack record checksum at " + offset);
+    if (crc32Range(bytes, offset, end) !== readU32LE(bytes, end)) throw new Error("pack record checksum at " + offset);
     const first = bytes[offset + 8];
     const namespace = first === NAMESPACE_DERIVED_TAG ? "derived-" + bytes[offset + 9] : NAMESPACE_NAMES[first];
     if (namespace === undefined || namespace === "") throw new Error("pack record namespace at " + offset);
