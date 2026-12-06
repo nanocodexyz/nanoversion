@@ -2,6 +2,7 @@ use crate::address::PostgresAddress;
 use crate::wire::{Connection, Outcome, Param, PostgresError};
 use crate::{Config, check_ref_name};
 use nanoversion_core::{Hash, Namespace, ObjectStore, RefStore, StoreError};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,16 +11,74 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS nv_object (namespace text NOT N
 const SCHEMA_ATTEMPTS_MAX: u32 = 3;
 const CODE_UNIQUE_VIOLATION: &str = "23505";
 const CODE_DUPLICATE_TABLE: &str = "42P07";
+
+const STMT_PUT: &str = "nv_put";
+const STMT_PUT_MANY: &str = "nv_put_many";
+const STMT_GET: &str = "nv_get";
+const STMT_GET_MANY: &str = "nv_get_many";
+const STMT_REF: &str = "nv_ref";
+const STMT_REF_CREATE: &str = "nv_ref_create";
+const STMT_REF_UPDATE: &str = "nv_ref_update";
+const STMT_REF_LIST: &str = "nv_ref_list";
+
 const PUT_SQL: &str = "INSERT INTO nv_object (namespace, key, bytes) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
+const PUT_MANY_SQL: &str =
+    "INSERT INTO nv_object (namespace, key, bytes) SELECT * FROM UNNEST($1::text[], $2::bytea[], $3::bytea[]) ON CONFLICT DO NOTHING";
 const GET_SQL: &str = "SELECT bytes FROM nv_object WHERE namespace = $1 AND key = $2";
+const GET_MANY_SQL: &str = "SELECT o.namespace, o.key, o.bytes FROM nv_object o JOIN UNNEST($1::text[], $2::bytea[]) AS t(n, k) ON o.namespace = t.n AND o.key = t.k";
 const REF_SQL: &str = "SELECT hash FROM nv_ref WHERE name = $1";
 const CREATE_SQL: &str = "INSERT INTO nv_ref (name, hash) VALUES ($1, $2) ON CONFLICT DO NOTHING";
 const UPDATE_SQL: &str = "UPDATE nv_ref SET hash = $3 WHERE name = $1 AND hash = $2";
 const LIST_SQL: &str = "SELECT name, hash FROM nv_ref WHERE starts_with(name, $1) ORDER BY name COLLATE \"C\" LIMIT $2";
 
-pub const PUT_BATCH_ROWS_MAX: usize = 256;
-pub const PUT_BATCH_BYTES_MAX: usize = 8 << 20;
-pub const PUT_LEADERS_MAX: u32 = 4;
+pub const PUT_BATCH_ROWS_MAX: usize = 1024;
+pub const PUT_BATCH_BYTES_MAX: usize = 16 << 20;
+pub const PUT_LEADERS_MAX: u32 = 8;
+pub const PUT_LEADER_BACKLOG_MIN: usize = 128;
+
+#[derive(Clone, Copy)]
+struct NamespacePrefix {
+    bytes: [u8; 12],
+    len: u8,
+}
+
+impl NamespacePrefix {
+    fn of(namespace: Namespace) -> NamespacePrefix {
+        let mut bytes = [0u8; 12];
+        let static_str = match namespace {
+            Namespace::Blob => Some("blob"),
+            Namespace::Changeset => Some("changeset"),
+            Namespace::Tree => Some("tree"),
+            Namespace::Derived(_) => None,
+        };
+        if let Some(text) = static_str {
+            let src = text.as_bytes();
+            bytes[..src.len()].copy_from_slice(src);
+            return NamespacePrefix {
+                bytes,
+                len: src.len() as u8,
+            };
+        }
+        let Namespace::Derived(kind) = namespace else { unreachable!() };
+        bytes[..8].copy_from_slice(b"derived-");
+        let mut len = 8usize;
+        if kind >= 100 {
+            bytes[len] = b'0' + kind / 100;
+            len += 1;
+        }
+        if kind >= 10 {
+            bytes[len] = b'0' + (kind / 10) % 10;
+            len += 1;
+        }
+        bytes[len] = b'0' + kind % 10;
+        len += 1;
+        NamespacePrefix { bytes, len: len as u8 }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("ascii namespace prefix")
+    }
+}
 
 pub struct PostgresStore {
     address: PostgresAddress,
@@ -72,9 +131,9 @@ impl Drop for Lease<'_> {
 }
 
 impl Lease<'_> {
-    fn query(&mut self, sql: &str, params: &[Param], rows_max: u64) -> Result<Outcome, StoreError> {
+    fn query_prepared(&mut self, name: &'static str, sql: &str, params: &[Param], rows_max: u64) -> Result<Outcome, StoreError> {
         let connection = self.connection.as_mut().expect("lease holds a connection until drop");
-        connection.query(sql, params, rows_max).map_err(store_error)
+        connection.query_prepared(name, sql, params, rows_max).map_err(store_error)
     }
 }
 
@@ -112,7 +171,7 @@ impl PostgresStore {
                 bytes: bytes.to_vec(),
                 slot: Arc::clone(&slot),
             });
-            let lead = group.leaders < PUT_LEADERS_MAX;
+            let lead = group.leaders == 0 || (group.leaders < PUT_LEADERS_MAX && group.queue.len() >= PUT_LEADER_BACKLOG_MIN);
             if lead {
                 group.leaders += 1;
             }
@@ -162,51 +221,80 @@ impl PostgresStore {
             Ok(lease) => lease,
             Err(error) => return failed(error),
         };
-        let prefixes: Vec<String> = batch.iter().map(|queued| queued.namespace.prefix()).collect();
-        let mut sql = String::from("INSERT INTO nv_object (namespace, key, bytes) VALUES ");
-        let mut params: Vec<Param> = Vec::with_capacity(batch.len() * 3);
-        let mut order: Vec<usize> = (0..batch.len()).collect();
-        order.sort_by(|&left, &right| (&prefixes[left], &batch[left].key.0[..]).cmp(&(&prefixes[right], &batch[right].key.0[..])));
-        order.dedup_by(|right, left| prefixes[*left] == prefixes[*right] && batch[*left].key.0 == batch[*right].key.0);
-        for (position, &index) in order.iter().enumerate() {
-            if position > 0 {
-                sql.push(',');
+        let objects: Vec<(Namespace, Hash, &[u8])> = batch
+            .iter()
+            .map(|queued| (queued.namespace, queued.key, queued.bytes.as_slice()))
+            .collect();
+        self.insert_chunk(&mut lease, &objects)
+    }
+
+    fn insert_chunk(&self, lease: &mut Lease, objects: &[(Namespace, Hash, &[u8])]) -> Vec<Result<(), StoreError>> {
+        assert!(!objects.is_empty() && objects.len() <= PUT_BATCH_ROWS_MAX);
+        let failed = |error: StoreError| objects.iter().map(|_| Err(error.clone())).collect();
+        let prefixes: Vec<NamespacePrefix> = objects.iter().map(|(namespace, _, _)| NamespacePrefix::of(*namespace)).collect();
+        let mut order: Vec<usize> = (0..objects.len()).collect();
+        order.sort_by(|&left, &right| {
+            (prefixes[left].as_str(), &objects[left].1.0[..]).cmp(&(prefixes[right].as_str(), &objects[right].1.0[..]))
+        });
+        let mut unique: Vec<usize> = Vec::with_capacity(order.len());
+        let mut duplicate_conflict = false;
+        for index in order {
+            if let Some(&prev) = unique.last()
+                && prefixes[prev].as_str() == prefixes[index].as_str()
+                && objects[prev].1 == objects[index].1
+            {
+                if objects[prev].2 != objects[index].2 {
+                    duplicate_conflict = true;
+                }
+                continue;
             }
-            sql.push_str(&format!("(${}, ${}, ${})", position * 3 + 1, position * 3 + 2, position * 3 + 3));
-            params.push(Param::Text(&prefixes[index]));
-            params.push(Param::Bytes(&batch[index].key.0));
-            params.push(Param::Bytes(&batch[index].bytes));
+            unique.push(index);
         }
-        sql.push_str(" ON CONFLICT DO NOTHING RETURNING namespace, key");
-        let outcome = match lease.query(&sql, &params, order.len() as u64) {
+        let ns_arr: Vec<&str> = unique.iter().map(|&index| prefixes[index].as_str()).collect();
+        let key_arr: Vec<&[u8]> = unique.iter().map(|&index| &objects[index].1.0[..]).collect();
+        let val_arr: Vec<&[u8]> = unique.iter().map(|&index| objects[index].2).collect();
+        let outcome = match lease.query_prepared(
+            STMT_PUT_MANY,
+            PUT_MANY_SQL,
+            &[Param::TextArray(&ns_arr), Param::BytesArray(&key_arr), Param::BytesArray(&val_arr)],
+            0,
+        ) {
             Ok(outcome) => outcome,
             Err(error) => return failed(error),
         };
-        let mut inserted: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(outcome.rows.len());
-        for row in outcome.rows {
+        if outcome.affected == unique.len() as u64 && !duplicate_conflict {
+            return objects.iter().map(|_| Ok(())).collect();
+        }
+        let existing_outcome = match lease.query_prepared(
+            STMT_GET_MANY,
+            GET_MANY_SQL,
+            &[Param::TextArray(&ns_arr), Param::BytesArray(&key_arr)],
+            unique.len() as u64,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => return failed(error),
+        };
+        let mut existing: BTreeMap<(Vec<u8>, [u8; 32]), Vec<u8>> = BTreeMap::new();
+        for row in existing_outcome.rows {
             let mut columns = row.into_iter();
-            if let (Some(Some(namespace)), Some(Some(key))) = (columns.next(), columns.next()) {
-                inserted.push((namespace, key));
+            if let (Some(Some(namespace)), Some(Some(key)), Some(Some(bytes))) = (columns.next(), columns.next(), columns.next())
+                && let Ok(key) = <[u8; 32]>::try_from(key)
+            {
+                existing.insert((namespace, key), bytes);
             }
         }
-        batch
+        objects
             .iter()
             .zip(&prefixes)
-            .map(|(queued, prefix)| {
-                if inserted
-                    .iter()
-                    .any(|(namespace, key)| namespace == prefix.as_bytes() && key[..] == queued.key.0[..])
-                {
-                    return Ok(());
-                }
-                match self.read_object(&mut lease, queued.namespace, &queued.key)? {
-                    Some(existing) if existing == queued.bytes => Ok(()),
+            .map(
+                |((namespace, key, bytes), prefix)| match existing.get(&(prefix.as_str().as_bytes().to_vec(), key.0)) {
+                    Some(found) if found.as_slice() == *bytes => Ok(()),
                     _ => Err(StoreError::Corrupt {
-                        namespace: queued.namespace,
-                        key: queued.key,
+                        namespace: *namespace,
+                        key: *key,
                     }),
-                }
-            })
+                },
+            )
             .collect()
     }
 
@@ -249,8 +337,8 @@ impl PostgresStore {
     }
 
     fn read_object(&self, lease: &mut Lease, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        let prefix = namespace.prefix();
-        let outcome = lease.query(GET_SQL, &[Param::Text(&prefix), Param::Bytes(&key.0)], 1)?;
+        let prefix = NamespacePrefix::of(namespace);
+        let outcome = lease.query_prepared(STMT_GET, GET_SQL, &[Param::Text(prefix.as_str()), Param::Bytes(&key.0)], 1)?;
         let Some(row) = outcome.rows.into_iter().next() else {
             return Ok(None);
         };
@@ -274,8 +362,13 @@ impl ObjectStore for PostgresStore {
             return self.put_grouped(namespace, key, bytes);
         }
         let mut lease = self.acquire()?;
-        let prefix = namespace.prefix();
-        let outcome = lease.query(PUT_SQL, &[Param::Text(&prefix), Param::Bytes(&key.0), Param::Bytes(bytes)], 0)?;
+        let prefix = NamespacePrefix::of(namespace);
+        let outcome = lease.query_prepared(
+            STMT_PUT,
+            PUT_SQL,
+            &[Param::Text(prefix.as_str()), Param::Bytes(&key.0), Param::Bytes(bytes)],
+            0,
+        )?;
         if outcome.affected == 1 {
             return Ok(());
         }
@@ -284,6 +377,36 @@ impl ObjectStore for PostgresStore {
             _ => Err(StoreError::Corrupt { namespace, key: *key }),
         }
     }
+
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        if objects.is_empty() {
+            return Ok(());
+        }
+        if objects.len() == 1 {
+            let (namespace, key, bytes) = objects[0];
+            return self.put(namespace, &key, bytes);
+        }
+        let mut lease = self.acquire()?;
+        let mut start = 0usize;
+        while start < objects.len() {
+            let mut end = start;
+            let mut bytes_total = 0usize;
+            while end < objects.len() && end - start < PUT_BATCH_ROWS_MAX {
+                let len = objects[end].2.len();
+                if end > start && bytes_total + len > PUT_BATCH_BYTES_MAX {
+                    break;
+                }
+                bytes_total += len;
+                end += 1;
+            }
+            for result in self.insert_chunk(&mut lease, &objects[start..end]) {
+                result?;
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         let mut lease = self.acquire()?;
         self.read_object(&mut lease, namespace, key)
@@ -294,7 +417,7 @@ impl RefStore for PostgresStore {
     fn get_ref(&self, name: &str) -> Result<Option<Hash>, StoreError> {
         check_ref_name(name, &self.config)?;
         let mut lease = self.acquire()?;
-        let outcome = lease.query(REF_SQL, &[Param::Text(name)], 1)?;
+        let outcome = lease.query_prepared(STMT_REF, REF_SQL, &[Param::Text(name)], 1)?;
         match outcome.rows.into_iter().next() {
             None => Ok(None),
             Some(row) => Ok(Some(hash_column(row, 0)?)),
@@ -304,8 +427,13 @@ impl RefStore for PostgresStore {
         check_ref_name(name, &self.config)?;
         let mut lease = self.acquire()?;
         let outcome = match expected {
-            None => lease.query(CREATE_SQL, &[Param::Text(name), Param::Bytes(&new.0)], 0)?,
-            Some(expected) => lease.query(UPDATE_SQL, &[Param::Text(name), Param::Bytes(&expected.0), Param::Bytes(&new.0)], 0)?,
+            None => lease.query_prepared(STMT_REF_CREATE, CREATE_SQL, &[Param::Text(name), Param::Bytes(&new.0)], 0)?,
+            Some(expected) => lease.query_prepared(
+                STMT_REF_UPDATE,
+                UPDATE_SQL,
+                &[Param::Text(name), Param::Bytes(&expected.0), Param::Bytes(&new.0)],
+                0,
+            )?,
         };
         assert!(outcome.affected <= 1, "a ref name is a primary key");
         Ok(outcome.affected == 1)
@@ -313,7 +441,8 @@ impl RefStore for PostgresStore {
     fn list_refs(&self, prefix: &str) -> Result<Vec<(String, Hash)>, StoreError> {
         let mut lease = self.acquire()?;
         let limit = i64::try_from(self.config.refs_listed_max + 1).expect("refs_listed_max fits i64");
-        let outcome = lease.query(
+        let outcome = lease.query_prepared(
+            STMT_REF_LIST,
             LIST_SQL,
             &[Param::Text(prefix), Param::Int8(limit)],
             self.config.refs_listed_max + 1,

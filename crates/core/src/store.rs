@@ -35,6 +35,12 @@ pub enum StoreError {
 
 pub trait ObjectStore: Send + Sync {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError>;
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        for (namespace, key, bytes) in objects {
+            self.put(*namespace, key, bytes)?;
+        }
+        Ok(())
+    }
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError>;
     fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
         assert_ne!(key, base, "an object is not its own delta base");

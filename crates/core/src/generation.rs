@@ -171,6 +171,9 @@ impl<S: ObjectStore + RefStore> ObjectStore for Generations<S> {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
         self.inner.young.put(namespace, key, bytes)
     }
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        self.inner.young.put_many(objects)
+    }
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(found) = self.inner.young.get(namespace, key)? {
             return Ok(Some(found));

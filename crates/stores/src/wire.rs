@@ -2,6 +2,7 @@ use crate::Config;
 use crate::address::{Endpoint, PostgresAddress, Tls};
 use crate::crypto;
 use crate::scram::{MECHANISM, ScramClient, ScramError};
+use std::collections::BTreeSet;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
@@ -11,6 +12,8 @@ pub const PROTOCOL_VERSION: i32 = 196_608;
 pub const OID_TEXT: i32 = 25;
 pub const OID_BYTEA: i32 = 17;
 pub const OID_INT8: i32 = 20;
+pub const OID_BYTEA_ARRAY: i32 = 1001;
+pub const OID_TEXT_ARRAY: i32 = 1009;
 pub const FORMAT_BINARY: i16 = 1;
 const SCRAM_NONCE_BYTES: usize = 18;
 const HEADER_BYTES: usize = 5;
@@ -28,6 +31,8 @@ pub enum Param<'a> {
     Text(&'a str),
     Bytes(&'a [u8]),
     Int8(i64),
+    TextArray(&'a [&'a str]),
+    BytesArray(&'a [&'a [u8]]),
 }
 
 pub type Row = Vec<Option<Vec<u8>>>;
@@ -73,6 +78,7 @@ impl Write for Stream {
 pub struct Connection {
     stream: BufReader<Stream>,
     message_bytes_max: u64,
+    prepared: BTreeSet<&'static str>,
     pub broken: bool,
 }
 
@@ -151,6 +157,7 @@ impl Connection {
         let mut connection = Connection {
             stream: BufReader::new(stream),
             message_bytes_max: config.message_bytes_max,
+            prepared: BTreeSet::new(),
             broken: false,
         };
         let mut body = PROTOCOL_VERSION.to_be_bytes().to_vec();
@@ -300,16 +307,36 @@ impl Connection {
     }
 
     pub fn query(&mut self, sql: &str, params: &[Param], rows_max: u64) -> Result<Outcome, PostgresError> {
-        let result = self.query_unchecked(sql, params, rows_max);
+        let result = self.query_unchecked("", sql, params, rows_max, true);
         if matches!(&result, Err(error) if !matches!(error, PostgresError::Server { .. })) {
             self.broken = true;
         }
         result
     }
 
-    fn query_unchecked(&mut self, sql: &str, params: &[Param], rows_max: u64) -> Result<Outcome, PostgresError> {
-        let mut request = parse_message(sql, params);
-        request.extend_from_slice(&bind_message(params));
+    pub fn query_prepared(&mut self, name: &'static str, sql: &str, params: &[Param], rows_max: u64) -> Result<Outcome, PostgresError> {
+        assert!(!name.is_empty(), "prepared statement name must not be empty");
+        let needs_parse = !self.prepared.contains(name);
+        let result = self.query_unchecked(name, sql, params, rows_max, needs_parse);
+        if matches!(&result, Err(error) if !matches!(error, PostgresError::Server { .. })) {
+            self.broken = true;
+        }
+        result
+    }
+
+    fn query_unchecked(
+        &mut self,
+        name: &'static str,
+        sql: &str,
+        params: &[Param],
+        rows_max: u64,
+        parse: bool,
+    ) -> Result<Outcome, PostgresError> {
+        let mut request = Vec::new();
+        if parse {
+            push_parse_message(&mut request, name, sql, params);
+        }
+        push_bind_message(&mut request, name, params);
         request.extend_from_slice(&message(b'E', &[0, 0, 0, 0, 0]));
         request.extend_from_slice(&message(b'S', &[]));
         self.send(&request)?;
@@ -318,9 +345,11 @@ impl Connection {
             affected: 0,
         };
         let mut failure = None;
+        let mut parsed = false;
         loop {
             let (tag, body) = self.receive()?;
             match tag {
+                b'1' => parsed = true,
                 b'D' if failure.is_none() => {
                     if outcome.rows.len() as u64 >= rows_max {
                         failure = Some(protocol(format!("rows over rows_max {rows_max}")));
@@ -330,50 +359,119 @@ impl Connection {
                 }
                 b'C' => outcome.affected = parse_affected(&body)?,
                 b'E' => failure = failure.or(Some(server_error(&body))),
-                b'Z' => return failure.map_or(Ok(outcome), Err),
+                b'Z' => {
+                    if parsed && !name.is_empty() && failure.is_none() {
+                        self.prepared.insert(name);
+                    }
+                    return failure.map_or(Ok(outcome), Err);
+                }
                 _ => {}
             }
         }
     }
 }
 
-fn parse_message(sql: &str, params: &[Param]) -> Vec<u8> {
-    let mut body = vec![0u8];
-    body.extend_from_slice(sql.as_bytes());
-    body.push(0);
-    body.extend_from_slice(&i16::try_from(params.len()).expect("params fit i16").to_be_bytes());
-    for param in params {
-        let oid = match param {
-            Param::Text(_) => OID_TEXT,
-            Param::Bytes(_) => OID_BYTEA,
-            Param::Int8(_) => OID_INT8,
-        };
-        body.extend_from_slice(&oid.to_be_bytes());
-    }
-    message(b'P', &body)
+fn push_framed(out: &mut Vec<u8>, tag: u8, write_body: impl FnOnce(&mut Vec<u8>)) {
+    out.push(tag);
+    let length_offset = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    let body_start = out.len();
+    write_body(out);
+    let body_bytes = out.len() - body_start;
+    out[length_offset..length_offset + 4].copy_from_slice(&length_prefix(body_bytes));
 }
 
-fn bind_message(params: &[Param]) -> Vec<u8> {
-    let mut body = vec![0u8, 0u8];
-    body.extend_from_slice(&1i16.to_be_bytes());
-    body.extend_from_slice(&FORMAT_BINARY.to_be_bytes());
-    body.extend_from_slice(&i16::try_from(params.len()).expect("params fit i16").to_be_bytes());
-    for param in params {
-        let int8;
-        let bytes = match param {
-            Param::Text(text) => text.as_bytes(),
-            Param::Bytes(bytes) => bytes,
-            Param::Int8(value) => {
-                int8 = value.to_be_bytes();
-                &int8[..]
-            }
-        };
-        body.extend_from_slice(&i32::try_from(bytes.len()).expect("param fits i32").to_be_bytes());
-        body.extend_from_slice(bytes);
+fn push_parse_message(out: &mut Vec<u8>, name: &str, sql: &str, params: &[Param]) {
+    push_framed(out, b'P', |body| {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(sql.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&i16::try_from(params.len()).expect("params fit i16").to_be_bytes());
+        for param in params {
+            let oid = match param {
+                Param::Text(_) => OID_TEXT,
+                Param::Bytes(_) => OID_BYTEA,
+                Param::Int8(_) => OID_INT8,
+                Param::TextArray(_) => OID_TEXT_ARRAY,
+                Param::BytesArray(_) => OID_BYTEA_ARRAY,
+            };
+            body.extend_from_slice(&oid.to_be_bytes());
+        }
+    });
+}
+
+fn push_array_param(
+    body: &mut Vec<u8>,
+    element_oid: i32,
+    count: usize,
+    total_element_bytes: usize,
+    write_elements: impl FnOnce(&mut Vec<u8>),
+) {
+    if count == 0 {
+        body.extend_from_slice(&12i32.to_be_bytes());
+        body.extend_from_slice(&0i32.to_be_bytes());
+        body.extend_from_slice(&0i32.to_be_bytes());
+        body.extend_from_slice(&element_oid.to_be_bytes());
+        return;
     }
-    body.extend_from_slice(&1i16.to_be_bytes());
-    body.extend_from_slice(&FORMAT_BINARY.to_be_bytes());
-    message(b'B', &body)
+    let payload_bytes = 20 + count * 4 + total_element_bytes;
+    body.extend_from_slice(&i32::try_from(payload_bytes).expect("array param fits i32").to_be_bytes());
+    body.extend_from_slice(&1i32.to_be_bytes());
+    body.extend_from_slice(&0i32.to_be_bytes());
+    body.extend_from_slice(&element_oid.to_be_bytes());
+    body.extend_from_slice(&i32::try_from(count).expect("array count fits i32").to_be_bytes());
+    body.extend_from_slice(&1i32.to_be_bytes());
+    write_elements(body);
+}
+
+fn push_bind_message(out: &mut Vec<u8>, name: &str, params: &[Param]) {
+    push_framed(out, b'B', |body| {
+        body.push(0);
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&1i16.to_be_bytes());
+        body.extend_from_slice(&FORMAT_BINARY.to_be_bytes());
+        body.extend_from_slice(&i16::try_from(params.len()).expect("params fit i16").to_be_bytes());
+        for param in params {
+            match param {
+                Param::Text(text) => {
+                    let bytes = text.as_bytes();
+                    body.extend_from_slice(&i32::try_from(bytes.len()).expect("param fits i32").to_be_bytes());
+                    body.extend_from_slice(bytes);
+                }
+                Param::Bytes(bytes) => {
+                    body.extend_from_slice(&i32::try_from(bytes.len()).expect("param fits i32").to_be_bytes());
+                    body.extend_from_slice(bytes);
+                }
+                Param::Int8(value) => {
+                    body.extend_from_slice(&8i32.to_be_bytes());
+                    body.extend_from_slice(&value.to_be_bytes());
+                }
+                Param::TextArray(items) => {
+                    let total: usize = items.iter().map(|item| item.len()).sum();
+                    push_array_param(body, OID_TEXT, items.len(), total, |body| {
+                        for item in *items {
+                            let bytes = item.as_bytes();
+                            body.extend_from_slice(&i32::try_from(bytes.len()).expect("elem fits i32").to_be_bytes());
+                            body.extend_from_slice(bytes);
+                        }
+                    });
+                }
+                Param::BytesArray(items) => {
+                    let total: usize = items.iter().map(|item| item.len()).sum();
+                    push_array_param(body, OID_BYTEA, items.len(), total, |body| {
+                        for bytes in *items {
+                            body.extend_from_slice(&i32::try_from(bytes.len()).expect("elem fits i32").to_be_bytes());
+                            body.extend_from_slice(bytes);
+                        }
+                    });
+                }
+            }
+        }
+        body.extend_from_slice(&1i16.to_be_bytes());
+        body.extend_from_slice(&FORMAT_BINARY.to_be_bytes());
+    });
 }
 
 fn read_i32(body: &[u8], offset: usize) -> Result<i32, PostgresError> {

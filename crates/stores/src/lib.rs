@@ -83,7 +83,7 @@ impl Default for Config {
             ref_lock_wait_ms: 5_000,
             ref_lock_poll_ms: 1,
             io_timeout_ms: 30_000,
-            pool_connections_max: 16,
+            pool_connections_max: 64,
             pool_wait_ms: 5_000,
             message_bytes_max: 128 * 1024 * 1024,
             scram_iterations_max: 1_000_000,
@@ -212,6 +212,9 @@ impl AnyStore {
 impl ObjectStore for AnyStore {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
         self.objects().put(namespace, key, bytes)
+    }
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        self.objects().put_many(objects)
     }
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         self.objects().get(namespace, key)

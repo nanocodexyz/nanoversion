@@ -81,6 +81,22 @@ impl<S: ObjectStore> ObjectStore for Cached<S> {
         Ok(())
     }
 
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        let missing: Vec<(Namespace, Hash, &[u8])> = objects
+            .iter()
+            .copied()
+            .filter(|(namespace, key, bytes)| !matches!(self.lookup(*namespace, key), Some(found) if found[..] == bytes[..]))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.inner.put_many(&missing)?;
+        for (namespace, key, bytes) in missing {
+            self.remember(namespace, &key, bytes);
+        }
+        Ok(())
+    }
+
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(found) = self.lookup(namespace, key) {
             return Ok(Some(found.to_vec()));
