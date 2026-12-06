@@ -1,4 +1,4 @@
-use crate::sha256::Sha256;
+use crate::blake3;
 use std::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -12,9 +12,10 @@ pub enum HashParseError {
 
 impl Hash {
     pub const ZERO: Hash = Hash([0; 32]);
+    pub const SCHEME: &'static str = "blake3";
 
     pub fn of(bytes: &[u8]) -> Hash {
-        Hash(Sha256::digest(bytes))
+        Hash(blake3::hash(bytes))
     }
 
     pub fn to_hex(&self) -> String {

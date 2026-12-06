@@ -20,13 +20,26 @@ pub struct RepoService<S> {
 
 impl<S: ObjectStore + RefStore + 'static> Handler for RepoService<S> {
     fn handle(&self, request: Request) -> Response {
-        if let Some(response) = serve_objects(&*self.repo, &request, &self.limits) {
+        self.answer(&request).with_header(crate::ID_HEADER, Hash::SCHEME)
+    }
+}
+
+impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
+    fn answer(&self, request: &Request) -> Response {
+        if let Some(scheme) = request.header(crate::ID_HEADER)
+            && scheme != Hash::SCHEME
+        {
+            return refusal_response(&Refusal::Invalid {
+                what: format!("object id scheme {scheme}, this server uses {}", Hash::SCHEME),
+            });
+        }
+        if let Some(response) = serve_objects(&*self.repo, request, &self.limits) {
             return response;
         }
         let result = if request.method == "POST" {
-            self.route_post(&request)
+            self.route_post(request)
         } else if request.method == "GET" {
-            self.route_get(&request)
+            self.route_get(request)
         } else {
             Err(Refusal::Invalid {
                 what: format!("method {}", request.method),

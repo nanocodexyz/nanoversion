@@ -19,5 +19,6 @@ pub use url::{percent_decode, percent_encode, query_param};
 pub use wire::{Edit, Limits, MergeRequest, WriteRequest, WriteResponse};
 
 pub const REFUSAL_HEADER: &str = "x-nv-refusal";
+pub const ID_HEADER: &str = "x-nv-id";
 pub const BINARY_TYPE: &str = "application/octet-stream";
 pub const REF_NAME_BYTES_MAX: usize = 255;

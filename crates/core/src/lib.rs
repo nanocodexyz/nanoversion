@@ -1,5 +1,6 @@
 pub mod ancestry;
 pub mod bits;
+pub mod blake3;
 pub mod blame;
 pub mod cache;
 pub mod codec;
