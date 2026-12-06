@@ -30,6 +30,16 @@ pub const COLUMNS: [&str; 11] = [
     "largest server RSS",
 ];
 
+pub const ROW_GAP_S: u64 = 10;
+pub const WORKLOADS: [&str; 3] = ["hot", "team", "reads"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Build {
+    On,
+    Off,
+    Only,
+}
+
 pub struct FleetPlan<'a> {
     pub seed: u64,
     pub files: u64,
@@ -39,6 +49,92 @@ pub struct FleetPlan<'a> {
     pub seconds: u64,
     pub binary: &'a Path,
     pub work: &'a Path,
+    pub store: Option<&'a str>,
+    pub urls: &'a [String],
+    pub build: Build,
+    pub workloads: &'a [String],
+    pub start_at_ms: Option<u64>,
+    pub json: bool,
+    pub label: &'a str,
+    pub server_args: &'a [String],
+}
+
+pub struct Fleet {
+    pub urls: Vec<String>,
+    local: Vec<Process>,
+}
+
+impl Fleet {
+    fn count(&self) -> u64 {
+        self.urls.len() as u64
+    }
+
+    fn cpu_ms(&self) -> u64 {
+        match self.local.is_empty() {
+            false => self.local.iter().map(Process::cpu_ms).sum(),
+            true => self
+                .urls
+                .iter()
+                .map(|url| {
+                    procs::stats(url)
+                        .ok()
+                        .and_then(|stats| stats.get("process_cpu_ms").copied())
+                        .unwrap_or(0)
+                })
+                .sum(),
+        }
+    }
+
+    fn rss_bytes(&self) -> u64 {
+        let kb = match self.local.is_empty() {
+            false => self.local.iter().map(Process::rss_kb).max().unwrap_or(0),
+            true => self
+                .urls
+                .iter()
+                .map(|url| {
+                    procs::stats(url)
+                        .ok()
+                        .and_then(|stats| stats.get("process_rss_kb").copied())
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0),
+        };
+        kb * 1024
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+fn wait_for_slot(plan: &FleetPlan, slot: u64) {
+    let Some(start) = plan.start_at_ms else {
+        return;
+    };
+    let at = start + slot * (plan.seconds + ROW_GAP_S) * 1000;
+    let now = now_ms();
+    if at > now {
+        std::thread::sleep(Duration::from_millis(at - now));
+    }
+}
+
+fn json_line(plan: &FleetPlan, fields: &[(&str, String)]) {
+    if !plan.json {
+        return;
+    }
+    let mut out = format!("{{\"section\":\"fleet\",\"label\":{}", quoted(plan.label));
+    for (name, value) in fields {
+        out.push_str(&format!(",\"{name}\":{value}"));
+    }
+    out.push('}');
+    println!("{out}");
+}
+
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "'"))
 }
 
 pub struct Routed {
@@ -52,7 +148,11 @@ fn refused<T: std::fmt::Debug>(error: T) -> String {
 }
 
 fn connect(url: &str) -> Fallible<RemoteRepo> {
-    RemoteRepo::connect(url, RemoteConfig::standard()).map_err(refused)
+    let remote = RemoteRepo::connect(url, RemoteConfig::standard()).map_err(refused)?;
+    Ok(match std::env::var("NV_TOKEN") {
+        Ok(token) if !token.is_empty() => remote.with_token(&token),
+        _ => remote,
+    })
 }
 
 pub fn owner(ref_name: &str, servers: u64) -> u64 {
@@ -81,7 +181,13 @@ pub fn build_repository(seed: u64, files: u64, history: u64, url: &str) -> Falli
         sync_writes: false,
         ..nanoversion_stores::Config::default()
     };
-    let store = nanoversion_stores::open(url, &Default::default(), config).map_err(refused)?;
+    let credentials = nanoversion_stores::address::Credentials {
+        access_key: std::env::var("AWS_ACCESS_KEY_ID").ok(),
+        secret_key: std::env::var("AWS_SECRET_ACCESS_KEY").ok(),
+        user: std::env::var("PGUSER").ok(),
+        password: std::env::var("PGPASSWORD").ok(),
+    };
+    let store = nanoversion_stores::open(url, &credentials, config).map_err(refused)?;
     let repo = Repo::new(Layer::new(store, true).map_err(refused)?, Config::standard());
     let synthetic = Plan {
         seed,
@@ -99,31 +205,27 @@ pub fn build_repository(seed: u64, files: u64, history: u64, url: &str) -> Falli
     Ok(head)
 }
 
-fn start(plan: &FleetPlan, url: &str, count: u64) -> Fallible<Vec<Process>> {
+fn start(plan: &FleetPlan, url: &str, count: u64) -> Fallible<Fleet> {
     let workers = 2 * plan.agents.iter().copied().max().unwrap_or(1) + WORKERS_SPARE;
-    (0..count)
+    let local = (0..count)
         .map(|index| {
-            procs::nv_server(
-                plan.binary,
-                &format!("fleet{count}-{index}"),
-                &["serve", "--store", url, "--workers", &workers.to_string()].map(str::to_string),
-                plan.work,
-            )
+            let mut args: Vec<String> = ["serve", "--store", url, "--workers", &workers.to_string()]
+                .map(str::to_string)
+                .to_vec();
+            args.extend(plan.server_args.iter().cloned());
+            procs::nv_server(plan.binary, &format!("fleet{count}-{index}"), &args, plan.work)
         })
-        .collect()
+        .collect::<Fallible<Vec<Process>>>()?;
+    Ok(Fleet {
+        urls: local.iter().map(|process| process.url.clone()).collect(),
+        local,
+    })
 }
 
-fn cpu(servers: &[Process]) -> u64 {
-    servers.iter().map(Process::cpu_ms).sum()
-}
-
-fn rss(servers: &[Process]) -> u64 {
-    servers.iter().map(Process::rss_kb).max().unwrap_or(0) * 1024
-}
-
-fn land_row(plan: &FleetPlan, servers: &[Process], agents: u64, run_index: u64, team: bool) -> Fallible<Vec<String>> {
+fn land_row(plan: &FleetPlan, fleet: &Fleet, agents: u64, run_index: u64, team: bool) -> Fallible<Vec<String>> {
     let next = AtomicU64::new(0);
-    let count = servers.len() as u64;
+    let count = fleet.count();
+    let servers = &fleet.urls;
     let connect_agent = || {
         let index = next.fetch_add(1, Ordering::Relaxed);
         let ref_name = match team {
@@ -131,8 +233,8 @@ fn land_row(plan: &FleetPlan, servers: &[Process], agents: u64, run_index: u64, 
             false => api::REF_MAIN.to_string(),
         };
         Ok(Routed {
-            lander: connect(&servers[owner(&ref_name, count) as usize].url)?,
-            reader: connect(&servers[(index % count) as usize].url)?,
+            lander: connect(&servers[owner(&ref_name, count) as usize])?,
+            reader: connect(&servers[(index % count) as usize])?,
             ref_name,
         })
     };
@@ -145,12 +247,29 @@ fn land_row(plan: &FleetPlan, servers: &[Process], agents: u64, run_index: u64, 
             run: run_index,
             duration: Duration::from_secs(plan.seconds),
         },
-        &|| cpu(servers),
+        &|| fleet.cpu_ms(),
     )?;
     let workload = match team {
         true => format!("land on {TEAM_REFS} refs, each routed to its owner"),
         false => "land on main, routed to its owner".to_string(),
     };
+    json_line(
+        plan,
+        &[
+            ("servers", count.to_string()),
+            ("agents", agents.to_string()),
+            ("workload", quoted(if team { "team" } else { "hot" })),
+            ("operations", run.lands.to_string()),
+            ("seconds", format!("{:.3}", run.seconds)),
+            ("ops_per_s", format!("{:.1}", run.per_second())),
+            ("p50_ms", format!("{:.3}", measure::percentile(&run.latencies_ms, 0.5))),
+            ("p99_ms", format!("{:.3}", measure::percentile(&run.latencies_ms, 0.99))),
+            ("contended", run.contended.to_string()),
+            ("conflicts", run.conflicts.to_string()),
+            ("server_cpu_ms", run.cpu_ms.to_string()),
+            ("largest_rss_bytes", fleet.rss_bytes().to_string()),
+        ],
+    );
     Ok(vec![
         count.to_string(),
         agents.to_string(),
@@ -162,7 +281,7 @@ fn land_row(plan: &FleetPlan, servers: &[Process], agents: u64, run_index: u64, 
         run.contended.to_string(),
         run.conflicts.to_string(),
         measure::ms(run.cpu_ms as f64 * 1000.0 / run.lands.max(1) as f64),
-        measure::bytes(rss(servers)),
+        measure::bytes(fleet.rss_bytes()),
     ])
 }
 
@@ -227,10 +346,11 @@ fn read_loop(remote: &RemoteRepo, targets: &Targets, seed: u64, deadline: Instan
     Ok(latencies)
 }
 
-fn read_row(plan: &FleetPlan, servers: &[Process], agents: u64) -> Fallible<Vec<String>> {
-    let count = servers.len() as u64;
-    let targets = targets(plan, &connect(&servers[0].url)?)?;
-    let cpu_before = cpu(servers);
+fn read_row(plan: &FleetPlan, fleet: &Fleet, agents: u64) -> Fallible<Vec<String>> {
+    let count = fleet.count();
+    let servers = &fleet.urls;
+    let targets = targets(plan, &connect(&servers[0])?)?;
+    let cpu_before = fleet.cpu_ms();
     let start = Instant::now();
     let deadline = start + Duration::from_secs(plan.seconds);
     let results: Vec<Fallible<[Vec<f64>; 3]>> = std::thread::scope(|scope| {
@@ -238,7 +358,7 @@ fn read_row(plan: &FleetPlan, servers: &[Process], agents: u64) -> Fallible<Vec<
             .map(|agent| {
                 let targets = &targets;
                 scope.spawn(move || {
-                    let remote = connect(&servers[(agent % count) as usize].url)?;
+                    let remote = connect(&servers[(agent % count) as usize])?;
                     read_loop(&remote, targets, mix(plan.seed, agent), deadline)
                 })
             })
@@ -259,6 +379,24 @@ fn read_row(plan: &FleetPlan, servers: &[Process], agents: u64) -> Fallible<Vec<
         .map(|(name, kind)| format!("{name} {:.0}/s", kind.len() as f64 / seconds))
         .collect();
     let all = measure::sorted(kinds.concat());
+    let cpu_ms = fleet.cpu_ms() - cpu_before;
+    json_line(
+        plan,
+        &[
+            ("servers", count.to_string()),
+            ("agents", agents.to_string()),
+            ("workload", quoted("reads")),
+            ("operations", operations.to_string()),
+            ("seconds", format!("{seconds:.3}")),
+            ("ops_per_s", format!("{:.1}", operations as f64 / seconds)),
+            ("p50_ms", format!("{:.3}", measure::percentile(&all, 0.5))),
+            ("p99_ms", format!("{:.3}", measure::percentile(&all, 0.99))),
+            ("contended", "0".to_string()),
+            ("conflicts", "0".to_string()),
+            ("server_cpu_ms", cpu_ms.to_string()),
+            ("largest_rss_bytes", fleet.rss_bytes().to_string()),
+        ],
+    );
     Ok(vec![
         count.to_string(),
         agents.to_string(),
@@ -269,32 +407,70 @@ fn read_row(plan: &FleetPlan, servers: &[Process], agents: u64) -> Fallible<Vec<
         measure::ms(measure::percentile(&all, 0.99)),
         "n/a".to_string(),
         "n/a".to_string(),
-        measure::ms((cpu(servers) - cpu_before) as f64 * 1000.0 / operations.max(1) as f64),
-        measure::bytes(rss(servers)),
+        measure::ms(cpu_ms as f64 * 1000.0 / operations.max(1) as f64),
+        measure::bytes(fleet.rss_bytes()),
     ])
 }
 
-pub fn run(plan: &FleetPlan) -> Fallible<Table> {
-    let root = plan.work.join("fleet-repo");
-    let _ = std::fs::remove_dir_all(&root);
-    let url = format!("log:{}", root.display());
-    build_repository(plan.seed, plan.files, plan.history, &url)?;
-    let mut table = Table::new("11. Horizontal: N authoritative servers over one log store", &COLUMNS);
-    let mut run_index: u64 = 100;
-    for &count in plan.servers {
-        let opened = Instant::now();
-        let servers = start(plan, &url, count)?;
-        eprintln!("fleet: {count} servers up in {:.1} s", opened.elapsed().as_secs_f64());
-        for &agents in plan.agents {
-            for team in [false, true] {
-                run_index += 1;
-                table.row(land_row(plan, &servers, agents, run_index, team)?);
-            }
-            table.row(read_row(plan, &servers, agents)?);
+fn rows(plan: &FleetPlan, fleet: &Fleet, table: &mut Table, run_index: &mut u64, slot: &mut u64) -> Fallible<()> {
+    for &agents in plan.agents {
+        for workload in plan.workloads {
+            *run_index += 1;
+            wait_for_slot(plan, *slot);
+            *slot += 1;
+            let row = match workload.as_str() {
+                "hot" => land_row(plan, fleet, agents, *run_index, false)?,
+                "team" => land_row(plan, fleet, agents, *run_index, true)?,
+                "reads" => read_row(plan, fleet, agents)?,
+                other => return Err(format!("fleet workload {other:?} is not one of {WORKLOADS:?}")),
+            };
+            table.row(row);
         }
     }
+    Ok(())
+}
+
+pub fn run(plan: &FleetPlan) -> Fallible<Table> {
+    let url = match plan.store {
+        Some(url) => url.to_string(),
+        None => {
+            let root = plan.work.join("fleet-repo");
+            let _ = std::fs::remove_dir_all(&root);
+            format!("log:{}", root.display())
+        }
+    };
+    let mut table = Table::new("11. Horizontal: N authoritative servers over one store", &COLUMNS);
+    if plan.build != Build::Off {
+        let begin = Instant::now();
+        build_repository(plan.seed, plan.files, plan.history, &url)?;
+        eprintln!("fleet: built the repository in {:.1} s", begin.elapsed().as_secs_f64());
+        json_line(plan, &[("built_seconds", format!("{:.1}", begin.elapsed().as_secs_f64()))]);
+    }
+    if plan.build == Build::Only {
+        return Ok(table);
+    }
+    let mut run_index: u64 = 100;
+    let mut slot: u64 = 0;
+    if !plan.urls.is_empty() {
+        let fleet = Fleet {
+            urls: plan.urls.to_vec(),
+            local: Vec::new(),
+        };
+        rows(plan, &fleet, &mut table, &mut run_index, &mut slot)?;
+    } else {
+        for &count in plan.servers {
+            let opened = Instant::now();
+            let fleet = start(plan, &url, count)?;
+            eprintln!("fleet: {count} servers up in {:.1} s", opened.elapsed().as_secs_f64());
+            rows(plan, &fleet, &mut table, &mut run_index, &mut slot)?;
+        }
+    }
+    let store = match plan.store {
+        Some(_) => "the store given by --fleet-store",
+        None => "one durable log: store on this machine",
+    };
     table.note(format!(
-        "{} files and {} changesets of history on one log: store; every server is a separate nv-server serve process over the same directory, with durable writes. Each agent is a thread in the bench process with its own connections: it lands through the server that owns its ref (hash of the ref name modulo the server count) and reads through server agent mod N. Agents and servers share this machine's cores, so aggregate throughput is bounded by them, not by the servers.",
+        "{} files and {} changesets of history on {store}. Each agent is a thread in the bench process with its own connections: it lands through the server that owns its ref (hash of the ref name modulo the server count) and reads through server agent mod N. Server CPU comes from each server's /v1/stats. When agents and servers share a machine, aggregate throughput is bounded by its cores, not by the servers.",
         measure::count(plan.files),
         measure::count(plan.history)
     ));

@@ -8,8 +8,8 @@ use nanoversion_http::{Handler, Request, Response, Server, ServerConfig};
 use nanoversion_protocol::{
     Auth, CombinerConfig, Gate, Limits, ObjectSource, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects,
 };
-use nanoversion_stores::AnyStore;
 use nanoversion_stores::address::Credentials;
+use nanoversion_stores::{AnyStore, Cached};
 use segments::SegmentCache;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use tier::{Cache, Counters, MemoryCache, Tier};
 const USAGE: &str = "usage:
   nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
     [--workers N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
+    [--pool-connections N] [--store-cache-bytes N (default 1 GiB over postgres, s3 and shards, else 0)]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
   nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--workers N]
   nv-server keygen [--id ID]
@@ -84,6 +85,7 @@ fn server_config(flags: &BTreeMap<String, String>) -> Result<ServerConfig, Strin
     Ok(config)
 }
 
+const STORE_CACHE_BYTES_DEFAULT: u64 = 1 << 30;
 const SEGMENT_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 
 fn switch(flags: &BTreeMap<String, String>, name: &str, default: bool) -> Result<bool, String> {
@@ -235,8 +237,13 @@ fn serve(args: &[String]) -> Result<(), String> {
     let config = nanoversion_stores::Config {
         sync_writes: number(&flags, "sync-writes", u64::from(defaults.sync_writes))? != 0,
         log_index_entries_max: number(&flags, "log-index-entries-max", defaults.log_index_entries_max)?,
+        pool_connections_max: u32::try_from(number(&flags, "pool-connections", u64::from(defaults.pool_connections_max))?)
+            .map_err(|_| "--pool-connections fits u32".to_string())?,
         ..defaults
     };
+    if config.pool_connections_max == 0 {
+        return Err("--pool-connections must be at least 1".to_string());
+    }
     if config.log_index_entries_max == 0 {
         return Err("--log-index-entries-max must be at least 1".to_string());
     }
@@ -252,7 +259,9 @@ fn serve(args: &[String]) -> Result<(), String> {
     if !framed.compress {
         framed.train_sample_bytes = 0;
     }
-    let store = FramedStore::open(store, framed).map_err(|error| format!("open framed store: {error:?}"))?;
+    let remote = matches!(store, AnyStore::Postgres(_) | AnyStore::S3(_) | AnyStore::Sharded(_));
+    let cache_bytes = number(&flags, "store-cache-bytes", if remote { STORE_CACHE_BYTES_DEFAULT } else { 0 })?;
+    let store = FramedStore::open(Cached::new(store, cache_bytes), framed).map_err(|error| format!("open framed store: {error:?}"))?;
     let limits = Limits::standard();
     let mut service = RepoService::new(Repo::new(store, Config::standard()), limits);
     let mut combiner = CombinerConfig::standard();
@@ -308,6 +317,34 @@ fn tier(args: &[String], on_disk: bool) -> Result<(), String> {
     }
 }
 
+const CLOCK_TICKS_PER_SECOND: u64 = 100;
+
+fn process_cpu_ms() -> u64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0;
+    };
+    let Some((_, rest)) = text.rsplit_once(')') else {
+        return 0;
+    };
+    let fields: Vec<u64> = rest
+        .split_whitespace()
+        .skip(11)
+        .take(2)
+        .filter_map(|field| field.parse().ok())
+        .collect();
+    fields.iter().sum::<u64>() * 1000 / CLOCK_TICKS_PER_SECOND
+}
+
+fn process_rss_kb() -> u64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    text.lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}
+
 fn stats_response(text: String) -> Response {
     Response::text(200, &text)
 }
@@ -340,7 +377,7 @@ impl<O: ObjectSource> ObjectSource for Counted<'_, O> {
 }
 
 struct ServeHandler {
-    service: RepoService<FramedStore<AnyStore>>,
+    service: RepoService<FramedStore<Cached<AnyStore>>>,
     counters: Counters,
     limits: Limits,
 }
@@ -348,18 +385,22 @@ struct ServeHandler {
 impl Handler for ServeHandler {
     fn handle(&self, request: Request) -> Response {
         if request.method == "GET" && request.path() == "/v1/stats" {
-            let usage = self.service.repo.store.inner.log_usage();
+            let usage = self.service.repo.store.inner.inner.log_usage();
             return stats_response(format!(
                 "{}store_objects {}
 store_index_bytes {}
 store_segments {}
 store_refreshes {}
+process_cpu_ms {}
+process_rss_kb {}
 ",
                 self.counters.lines(),
                 usage.objects,
                 usage.index_bytes,
                 usage.segments,
-                usage.refreshes
+                usage.refreshes,
+                process_cpu_ms(),
+                process_rss_kb()
             ));
         }
         let counted = Counted {

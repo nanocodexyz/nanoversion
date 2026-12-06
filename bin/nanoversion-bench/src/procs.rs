@@ -81,7 +81,12 @@ pub fn nv_server(binary: &Path, name: &str, args: &[String], work: &Path) -> Fal
 }
 
 pub fn stats(url: &str) -> Fallible<BTreeMap<String, u64>> {
-    let client = Client::new(url, ClientConfig::standard()).map_err(|error| format!("{error:?}"))?;
+    let mut client = Client::new(url, ClientConfig::standard()).map_err(|error| format!("{error:?}"))?;
+    if let Ok(token) = std::env::var("NV_TOKEN")
+        && !token.is_empty()
+    {
+        client = client.with_authorization(format!("Bearer {token}"));
+    }
     let response = client.get("/v1/stats").map_err(|error| format!("stats {url}: {error:?}"))?;
     let text = String::from_utf8_lossy(&response.body).to_string();
     Ok(text

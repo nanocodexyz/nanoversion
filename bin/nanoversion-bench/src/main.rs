@@ -42,7 +42,11 @@ const USAGE: &str = "usage: nanoversion-bench [--markdown] [--framed] [--section
   [--nodes 8] [--rounds 12] [--round-lands 5] [--agents 8] [--agent-changes 10]
   [--scale-files 1000000] [--scale-history 100000] [--scale-store log:WORK/scale-repo] [--scale-hot 16]
   [--scale-threads 2] [--scale-checkpoints 1000,10000,100000] [--scale-ref-every 1000] [--scale-sparse t00/a0/b0]
-  [--fleet-servers 1,2,4] [--fleet-agents 128,1024] [--fanout-daemons 32,100] [--fanout-rounds 4]";
+  [--fleet-servers 1,2,4] [--fleet-agents 128,1024] [--fanout-daemons 32,100] [--fanout-rounds 4]
+  [--fleet-store URL] [--fleet-urls URL,URL] [--fleet-build on|off|only] [--fleet-workloads hot,team,reads]
+  [--fleet-start-at UNIX_MS] [--fleet-label NAME] [--fleet-server-args 'ARGS'] [--json]
+  fleet against servers already running elsewhere: --fleet-urls, with NV_TOKEN when they require tokens;
+  --json prints each fleet row as one JSON line on stdout as it is measured";
 
 struct Options {
     markdown: bool,
@@ -81,6 +85,14 @@ struct Options {
     scale_sparse: String,
     fleet_servers: Vec<u64>,
     fleet_agents: Vec<u64>,
+    fleet_store: Option<String>,
+    fleet_urls: Vec<String>,
+    fleet_build: fleet::Build,
+    fleet_workloads: Vec<String>,
+    fleet_start_at: Option<u64>,
+    fleet_label: String,
+    fleet_server_args: Vec<String>,
+    json: bool,
     fanout_daemons: Vec<u64>,
     fanout_rounds: u64,
 }
@@ -140,6 +152,14 @@ fn parse(args: &[String]) -> Fallible<Options> {
         scale_sparse: "t00/a0/b0".to_string(),
         fleet_servers: vec![1, 2, 4],
         fleet_agents: vec![128, 1024],
+        fleet_store: None,
+        fleet_urls: Vec::new(),
+        fleet_build: fleet::Build::On,
+        fleet_workloads: fleet::WORKLOADS.iter().map(|name| name.to_string()).collect(),
+        fleet_start_at: None,
+        fleet_label: String::new(),
+        fleet_server_args: Vec::new(),
+        json: false,
         fanout_daemons: vec![32, 100],
         fanout_rounds: 4,
     };
@@ -147,6 +167,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     while let Some(flag) = rest.next() {
         match flag.as_str() {
             "--markdown" => options.markdown = true,
+            "--json" => options.json = true,
             "--no-http" => options.http = false,
             "--no-git" => options.git = false,
             "--framed" => options.framed = true,
@@ -197,6 +218,27 @@ fn parse(args: &[String]) -> Fallible<Options> {
                     "--scale-sparse" => options.scale_sparse = value.clone(),
                     "--fleet-servers" => options.fleet_servers = numbers(value)?,
                     "--fleet-agents" => options.fleet_agents = numbers(value)?,
+                    "--fleet-store" => options.fleet_store = Some(value.clone()),
+                    "--fleet-urls" => options.fleet_urls = value.split(',').filter(|url| !url.is_empty()).map(str::to_string).collect(),
+                    "--fleet-build" => {
+                        options.fleet_build = match value.as_str() {
+                            "on" => fleet::Build::On,
+                            "off" => fleet::Build::Off,
+                            "only" => fleet::Build::Only,
+                            _ => {
+                                return Err(format!(
+                                    "--fleet-build takes on, off or only
+{USAGE}"
+                                ));
+                            }
+                        }
+                    }
+                    "--fleet-workloads" => {
+                        options.fleet_workloads = value.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect()
+                    }
+                    "--fleet-start-at" => options.fleet_start_at = Some(number(value)?),
+                    "--fleet-label" => options.fleet_label = value.clone(),
+                    "--fleet-server-args" => options.fleet_server_args = value.split_whitespace().map(str::to_string).collect(),
                     "--fanout-daemons" => options.fanout_daemons = numbers(value)?,
                     "--fanout-rounds" => options.fanout_rounds = number(value)?,
                     _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
@@ -819,6 +861,14 @@ fn run(args: &[String]) -> Fallible<()> {
             seconds: options.seconds,
             binary: &binary,
             work: &work,
+            store: options.fleet_store.as_deref(),
+            urls: &options.fleet_urls,
+            build: options.fleet_build,
+            workloads: &options.fleet_workloads,
+            start_at_ms: options.fleet_start_at,
+            json: options.json,
+            label: &options.fleet_label,
+            server_args: &options.fleet_server_args,
         })?);
     }
     if options.has("fanout") {

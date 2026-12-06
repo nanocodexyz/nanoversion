@@ -1,4 +1,5 @@
 pub mod address;
+pub mod cached;
 pub mod crypto;
 pub mod dir;
 pub mod index;
@@ -13,6 +14,7 @@ pub mod wire;
 use address::{Address, AddressError, Credentials};
 use nanoversion_core::{Hash, MemoryStore, Namespace, ObjectStore, RefStore, StoreError};
 
+pub use cached::Cached;
 pub use dir::DirStore;
 pub use log::LogStore;
 pub use postgres::PostgresStore;
