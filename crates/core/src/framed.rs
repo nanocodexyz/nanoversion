@@ -1,9 +1,11 @@
+use crate::compress::DELTA_LITERALS_MAX;
 use crate::dictionary::{DICTIONARY_CONTENT_BYTES_MAX, Dictionary, DictionaryId, train};
 use crate::frame::{Base, Encoding, Header, decode, encode, parse, raw};
 use crate::hash::Hash;
 use crate::repo::Canary;
 use crate::store::{Namespace, ObjectStore, RefStore, StoreError};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub const DERIVED_DICTIONARY: u8 = 200;
@@ -11,6 +13,12 @@ pub const DICTIONARY_REF: &str = "nv/dictionary";
 pub const DICTIONARIES_MAX: usize = 64;
 pub const DECODED_SHARDS_COUNT: usize = 16;
 pub const DELTA_HOPS_MAX: u8 = u8::MAX;
+const BLOB_HINTS_SHARDS_COUNT: usize = 16;
+const BLOB_HINTS_BUCKETS_PER_SHARD: usize = 8192;
+const BLOB_HINT_BYTES_MIN: usize = 256;
+const BLOB_ANCHOR_BYTES: usize = 64;
+const BLOB_SANITY_BYTES: usize = 32;
+const FLAG_BASE: u8 = 4;
 
 #[derive(Debug, Clone)]
 pub struct FramedConfig {
@@ -31,10 +39,10 @@ impl FramedConfig {
         FramedConfig {
             object_bytes_max: 128 * 1024 * 1024,
             chain_steps: 4,
-            delta_depth_max: 16,
+            delta_depth_max: 128,
             delta_base_bytes_max: 1024 * 1024,
             decoded_cache_bytes_max: 64 * 1024 * 1024,
-            train_sample_bytes: 2 * 1024 * 1024,
+            train_sample_bytes: 512 * 1024,
             dictionary_content_bytes_max: DICTIONARY_CONTENT_BYTES_MAX,
             compress: true,
             compress_bytes_min: 128,
@@ -46,6 +54,20 @@ impl FramedConfig {
 type Key = (Namespace, Hash);
 type Decoded = (Arc<[u8]>, u8);
 
+enum DecodedBytes {
+    Cached(Arc<[u8]>),
+    Owned(Vec<u8>),
+}
+
+impl DecodedBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            DecodedBytes::Cached(bytes) => bytes,
+            DecodedBytes::Owned(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Default)]
 struct DecodedShard {
     objects: HashMap<Key, Decoded>,
@@ -53,8 +75,71 @@ struct DecodedShard {
     bytes: u64,
 }
 
+#[derive(Clone, Copy)]
+struct HintBucket {
+    slots: [(u64, Hash); 4],
+    next: u8,
+}
+
+impl Default for HintBucket {
+    fn default() -> HintBucket {
+        HintBucket {
+            slots: [(0, Hash([0; 32])); 4],
+            next: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct HintShard {
+    buckets: Vec<HintBucket>,
+}
+
+impl HintShard {
+    fn lookup(&self, anchor: u64) -> Option<Hash> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let bucket = &self.buckets[((anchor >> 4) as usize) & (BLOB_HINTS_BUCKETS_PER_SHARD - 1)];
+        for (stored, hash) in bucket.slots {
+            if stored == anchor {
+                return Some(hash);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, anchor: u64, key: Hash) {
+        if self.buckets.is_empty() {
+            self.buckets = vec![HintBucket::default(); BLOB_HINTS_BUCKETS_PER_SHARD];
+        }
+        let bucket = &mut self.buckets[((anchor >> 4) as usize) & (BLOB_HINTS_BUCKETS_PER_SHARD - 1)];
+        for (stored, hash) in &mut bucket.slots {
+            if *stored == anchor {
+                *hash = key;
+                return;
+            }
+        }
+        let slot = usize::from(bucket.next & 3);
+        bucket.slots[slot] = (anchor, key);
+        bucket.next = bucket.next.wrapping_add(1);
+    }
+}
+
+fn anchor_hash(bytes: &[u8]) -> u64 {
+    let mut state = 0x6E76_616E_6368_6F72u64;
+    for chunk in bytes.as_chunks::<8>().0 {
+        let word = u64::from_le_bytes(*chunk);
+        state = (state ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    }
+    match state ^ (state >> 33) {
+        0 => 1,
+        value => value,
+    }
+}
+
 pub const SAMPLE_CLASSES_COUNT: usize = 3;
-pub const TRAIN_CLASSES_REQUIRED: usize = 2;
+pub const TRAIN_CLASSES_REQUIRED: usize = 1;
 
 #[derive(Default)]
 struct Samples {
@@ -76,8 +161,10 @@ pub struct FramedStore<S> {
     pub config: FramedConfig,
     current: RwLock<Option<Arc<Dictionary>>>,
     known: RwLock<BTreeMap<DictionaryId, Arc<Dictionary>>>,
+    trained: AtomicBool,
     samples: Mutex<Samples>,
     decoded: Vec<Mutex<DecodedShard>>,
+    blob_hints: Vec<Mutex<HintShard>>,
 }
 
 fn corrupt(namespace: Namespace, key: &Hash) -> impl Fn(crate::codec::DecodeError) -> StoreError + '_ {
@@ -87,21 +174,25 @@ fn corrupt(namespace: Namespace, key: &Hash) -> impl Fn(crate::codec::DecodeErro
 impl<S: ObjectStore + RefStore> FramedStore<S> {
     pub fn open(inner: S, config: FramedConfig) -> Result<FramedStore<S>, StoreError> {
         assert!(config.dictionary_content_bytes_max <= DICTIONARY_CONTENT_BYTES_MAX);
+        let done = config.train_sample_bytes == 0;
         let store = FramedStore {
             inner,
+            trained: AtomicBool::new(done),
             samples: Mutex::new(Samples {
-                done: config.train_sample_bytes == 0,
+                done,
                 ..Samples::default()
             }),
             config,
             current: RwLock::new(None),
             known: RwLock::new(BTreeMap::new()),
             decoded: (0..DECODED_SHARDS_COUNT).map(|_| Mutex::new(DecodedShard::default())).collect(),
+            blob_hints: (0..BLOB_HINTS_SHARDS_COUNT).map(|_| Mutex::new(HintShard::default())).collect(),
         };
         if let Some(hash) = store.inner.get_ref(DICTIONARY_REF)? {
             let dictionary = store.dictionary(&Dictionary::id_of(&hash))?;
             *store.current.write().expect("dictionary lock") = Some(dictionary);
             store.samples.lock().expect("samples lock").done = true;
+            store.trained.store(true, Ordering::Release);
         }
         Ok(store)
     }
@@ -154,11 +245,14 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
     }
 
     fn sample(&self, namespace: Namespace, bytes: &[u8]) -> Result<(), StoreError> {
+        if self.trained.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut samples = self.samples.lock().expect("samples lock");
         if samples.done {
             return Ok(());
         }
-        let class_bytes_max = self.config.train_sample_bytes / SAMPLE_CLASSES_COUNT as u64;
+        let class_bytes_max = (self.config.train_sample_bytes / SAMPLE_CLASSES_COUNT as u64).max(1);
         let class = sample_class(namespace);
         if samples.bytes[class] < class_bytes_max {
             samples.objects.push((class.min(1), bytes.to_vec()));
@@ -169,41 +263,89 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         }
         samples.done = true;
         let objects = std::mem::take(&mut samples.objects);
-        drop(samples);
         let views: Vec<(usize, &[u8])> = objects.iter().map(|(set, bytes)| (*set, bytes.as_slice())).collect();
-        self.put_dictionary(&train(&views, self.config.dictionary_content_bytes_max))?;
+        let trained_bytes = train(&views, self.config.dictionary_content_bytes_max);
+        let result = self.put_dictionary(&trained_bytes);
+        self.trained.store(true, Ordering::Release);
+        result?;
         Ok(())
     }
 }
 
 impl<S: ObjectStore + RefStore> FramedStore<S> {
-    fn shard(&self, key: &Hash) -> &Mutex<DecodedShard> {
-        &self.decoded[key.0[1] as usize % DECODED_SHARDS_COUNT]
+    fn shard(&self, key: &Hash) -> (&Mutex<DecodedShard>, u64) {
+        let index = key.0[1] as usize % DECODED_SHARDS_COUNT;
+        (
+            &self.decoded[index],
+            self.config.decoded_cache_bytes_max / DECODED_SHARDS_COUNT as u64,
+        )
     }
 
     fn cached(&self, namespace: Namespace, key: &Hash) -> Option<Decoded> {
-        let shard = self.shard(key).lock().expect("decoded lock");
+        let (mutex, _) = self.shard(key);
+        let shard = mutex.lock().expect("decoded lock");
         shard.objects.get(&(namespace, *key)).cloned()
     }
 
     fn remember(&self, namespace: Namespace, key: &Hash, bytes: Arc<[u8]>, depth: u8) {
-        let shard_bytes_max = self.config.decoded_cache_bytes_max / DECODED_SHARDS_COUNT as u64;
+        let (mutex, shard_bytes_max) = self.shard(key);
         if bytes.len() as u64 > shard_bytes_max {
             return;
         }
-        let mut shard = self.shard(key).lock().expect("decoded lock");
+        let mut shard = mutex.lock().expect("decoded lock");
         if shard.objects.contains_key(&(namespace, *key)) {
             return;
         }
+        let mut skipped = 0usize;
         while shard.bytes + bytes.len() as u64 > shard_bytes_max {
-            let oldest = shard.order.pop_front().expect("bytes in use means an entry");
-            let (evicted, _) = shard.objects.remove(&oldest).expect("order and objects agree");
-            shard.bytes -= evicted.len() as u64;
+            let Some(oldest) = shard.order.pop_front() else {
+                break;
+            };
+            if namespace != Namespace::Tree && oldest.0 == Namespace::Tree && skipped < shard.order.len() {
+                shard.order.push_back(oldest);
+                skipped += 1;
+                continue;
+            }
+            if let Some((evicted, _)) = shard.objects.remove(&oldest) {
+                shard.bytes -= evicted.len() as u64;
+            }
+        }
+        if shard.bytes + bytes.len() as u64 > shard_bytes_max {
+            return;
         }
         shard.bytes += bytes.len() as u64;
         shard.order.push_back((namespace, *key));
         shard.objects.insert((namespace, *key), (bytes, depth));
-        assert_eq!(shard.order.len(), shard.objects.len());
+    }
+
+    fn take_cached_if_pressured(&self, namespace: Namespace, key: &Hash) -> Option<Decoded> {
+        let (mutex, shard_bytes_max) = self.shard(key);
+        let mut guard = mutex.lock().expect("decoded lock");
+        let shard = &mut *guard;
+        if shard_bytes_max < 256 * 1024 || shard.bytes * 2 <= shard_bytes_max {
+            return shard.objects.get(&(namespace, *key)).cloned();
+        }
+        let found = shard.objects.remove(&(namespace, *key))?;
+        shard.bytes -= found.0.len() as u64;
+        if shard.order.len() > shard.objects.len() * 2 + 64 {
+            let objects = &shard.objects;
+            shard.order.retain(|entry| objects.contains_key(entry));
+        }
+        Some(found)
+    }
+
+    fn hint_lookup(&self, anchor: u64) -> Option<Hash> {
+        self.blob_hints[(anchor as usize) & (BLOB_HINTS_SHARDS_COUNT - 1)]
+            .lock()
+            .expect("blob hints lock")
+            .lookup(anchor)
+    }
+
+    fn hint_insert(&self, anchor: u64, key: Hash) {
+        self.blob_hints[(anchor as usize) & (BLOB_HINTS_SHARDS_COUNT - 1)]
+            .lock()
+            .expect("blob hints lock")
+            .insert(anchor, key);
     }
 
     fn materialize(&self, namespace: Namespace, key: &Hash, frame: &[u8], hops: u8) -> Result<(Vec<u8>, u8), StoreError> {
@@ -273,15 +415,54 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         Err(StoreError::Corrupt { namespace, key: *key })
     }
 
-    fn delta_base(&self, namespace: Namespace, base: &Hash) -> Result<Option<Decoded>, StoreError> {
-        if let Some(found) = self.cached(namespace, base) {
-            return Ok(Some(found));
+    fn delta_base(&self, namespace: Namespace, base: &Hash, evict: bool) -> Result<Option<(DecodedBytes, u8, bool)>, StoreError> {
+        let cached = match evict {
+            true => self.take_cached_if_pressured(namespace, base),
+            false => self.cached(namespace, base),
+        };
+        if let Some((bytes, depth)) = cached {
+            return Ok(Some((DecodedBytes::Cached(bytes), depth, true)));
         }
         let Some(frame) = self.inner.get(namespace, base)? else {
             return Ok(None);
         };
         let (bytes, depth) = self.materialize(namespace, base, &frame, 0)?;
-        Ok(Some((Arc::from(bytes), depth)))
+        Ok(Some((DecodedBytes::Owned(bytes), depth, false)))
+    }
+
+    fn try_blob_delta(&self, key: &Hash, bytes: &[u8]) -> Result<bool, StoreError> {
+        if bytes.len() < BLOB_HINT_BYTES_MIN || bytes.len() as u64 > self.config.delta_base_bytes_max {
+            return Ok(false);
+        }
+        let head = anchor_hash(&bytes[..BLOB_ANCHOR_BYTES]);
+        let tail = anchor_hash(&bytes[bytes.len() - BLOB_ANCHOR_BYTES..]);
+        let candidate = self
+            .hint_lookup(head)
+            .filter(|base| base != key)
+            .or_else(|| self.hint_lookup(tail).filter(|base| base != key));
+        let mut stored = false;
+        if let Some(base) = candidate
+            && let Some((base_bytes, base_depth, _)) = self.delta_base(Namespace::Blob, &base, false)?
+            && self.depth_allowed(base_depth)
+            && base_bytes.as_slice().len() as u64 <= self.config.delta_base_bytes_max
+            && base_depth < u8::MAX
+            && bytes.len().abs_diff(base_bytes.as_slice().len()) <= DELTA_LITERALS_MAX
+            && base_bytes.as_slice().len() >= BLOB_SANITY_BYTES
+            && (bytes[..BLOB_SANITY_BYTES] == base_bytes.as_slice()[..BLOB_SANITY_BYTES]
+                || bytes[bytes.len() - BLOB_SANITY_BYTES..] == base_bytes.as_slice()[base_bytes.as_slice().len() - BLOB_SANITY_BYTES..])
+        {
+            let depth = base_depth + 1;
+            let delta = Base { key: base, depth };
+            let frame = encode(bytes, &self.encoding(None, Some((delta, base_bytes.as_slice()))));
+            if frame.get(1).is_some_and(|flags| flags & FLAG_BASE != 0) && frame.len() * 4 <= bytes.len() {
+                self.put_frame(Namespace::Blob, key, bytes, &frame)?;
+                self.remember(Namespace::Blob, key, Arc::from(bytes), depth);
+                stored = true;
+            }
+        }
+        self.hint_insert(head, *key);
+        self.hint_insert(tail, *key);
+        Ok(stored)
     }
 
     pub fn compressible(&self, namespace: Namespace, bytes: &[u8]) -> bool {
@@ -298,7 +479,11 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
         if namespace != Namespace::Derived(DERIVED_DICTIONARY) {
             self.sample(namespace, bytes)?;
         }
-        let frame = match self.compressible(namespace, bytes) {
+        if namespace == Namespace::Blob && self.compressible(namespace, bytes) && self.try_blob_delta(key, bytes)? {
+            return Ok(());
+        }
+        let compress_full = self.compressible(namespace, bytes) && matches!(namespace, Namespace::Blob);
+        let frame = match compress_full {
             true => encode(bytes, &self.encoding(self.current_dictionary().as_deref(), None)),
             false => raw(bytes),
         };
@@ -311,18 +496,28 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
         if !self.compressible(namespace, bytes) {
             return self.put(namespace, key, bytes);
         }
-        let Some((base_bytes, base_depth)) = self.delta_base(namespace, base)? else {
+        let evict = namespace == Namespace::Tree && base != key;
+        let Some((base_bytes, base_depth, _)) = self.delta_base(namespace, base, evict)? else {
             return self.put(namespace, key, bytes);
         };
-        if !self.depth_allowed(base_depth) || base_bytes.len() as u64 > self.config.delta_base_bytes_max || base_depth == u8::MAX {
+        if !self.depth_allowed(base_depth) || base_bytes.as_slice().len() as u64 > self.config.delta_base_bytes_max || base_depth == u8::MAX
+        {
             return self.put(namespace, key, bytes);
         }
         self.sample(namespace, bytes)?;
-        let dictionary = self.current_dictionary();
+        let dictionary = if namespace == Namespace::Tree {
+            None
+        } else {
+            self.current_dictionary()
+        };
         let depth = base_depth + 1;
         let delta = Base { key: *base, depth };
-        let frame = encode(bytes, &self.encoding(dictionary.as_deref(), Some((delta, &base_bytes))));
-        if frame.len() * 2 > bytes.len() {
+        let frame = encode(bytes, &self.encoding(dictionary.as_deref(), Some((delta, base_bytes.as_slice()))));
+        let keep = match namespace {
+            Namespace::Tree => frame.get(1).is_some_and(|flags| flags & FLAG_BASE != 0) && frame.len() < bytes.len(),
+            _ => frame.get(1).is_some_and(|flags| flags & FLAG_BASE != 0) && frame.len() * 2 <= bytes.len(),
+        };
+        if !keep {
             return self.put(namespace, key, bytes);
         }
         self.put_frame(namespace, key, bytes, &frame)?;

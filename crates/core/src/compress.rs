@@ -1,8 +1,9 @@
 use crate::bits::{BitReader, BitWriter};
 use crate::codec::DecodeError;
-use crate::dictionary::Dictionary;
+use crate::dictionary::{DICTIONARY_ID_BYTES, Dictionary};
+use crate::frame::{read_varint, write_varint};
 use crate::huffman::{CODE_BITS_MAX, Code, Table, code_lengths, lengths_cost_bits, read_lengths, write_lengths};
-use crate::lz::{Chains, MATCH_BYTES_MIN, Matcher, Prefix, Sequence, delta_parse};
+use crate::lz::{MATCH_BYTES_MIN, Matcher, Prefix, Sequence, delta_parse_into, with_scratch};
 use crate::repo::Canary;
 
 pub const BLOCK_BYTES_MAX: usize = 1 << 17;
@@ -15,8 +16,12 @@ pub const DISTANCE_SYMBOLS: usize = 48;
 const BLOCK_STORED: u32 = 0;
 const BLOCK_INLINE: u32 = 1;
 const BLOCK_SHARED: u32 = 2;
+const BLOCK_SPECIAL: u32 = 3;
 const SHARED_SET_BITS: u64 = 1;
 pub const SHARED_ONLY_BYTES_MAX: usize = 16 * 1024;
+pub const DELTA_LITERALS_MAX: usize = 1024;
+pub const DELTA_RAW_FAST_BYTES_MAX: usize = 128;
+const TOKEN_FAST_RATIO: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct Tables {
@@ -39,6 +44,7 @@ impl Tables {
     }
 }
 
+#[inline]
 pub fn bucket(value: u32) -> (usize, u32, u32) {
     if (value as usize) < BUCKET_DIRECT {
         return (value as usize, 0, 0);
@@ -53,6 +59,7 @@ pub fn bucket(value: u32) -> (usize, u32, u32) {
     )
 }
 
+#[inline]
 fn unbucket(symbol: usize, reader: &mut BitReader) -> Result<u32, DecodeError> {
     if symbol < BUCKET_DIRECT {
         return Ok(symbol as u32);
@@ -63,9 +70,29 @@ fn unbucket(symbol: usize, reader: &mut BitReader) -> Result<u32, DecodeError> {
     Ok((1 << top) | (half << (top - 1)) | extra)
 }
 
+#[inline]
+fn zigzag_encode(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+#[inline]
+fn zigzag_decode(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+#[inline]
+fn varint_bytes(mut value: u64) -> usize {
+    let mut count = 1usize;
+    while value >= 0x80 {
+        value >>= 7;
+        count += 1;
+    }
+    count
+}
+
 pub struct Frequencies {
-    pub literal_lengths: Vec<u64>,
-    pub distances: Vec<u64>,
+    pub literal_lengths: [u64; LITERAL_LENGTH_SYMBOLS],
+    pub distances: [u64; DISTANCE_SYMBOLS],
     pub extra_bits: u64,
 }
 
@@ -90,8 +117,8 @@ pub fn frequencies(local: &[u8], start: usize, sequences: &[Sequence], into: &mu
 impl Frequencies {
     pub fn new() -> Frequencies {
         Frequencies {
-            literal_lengths: vec![0; LITERAL_LENGTH_SYMBOLS],
-            distances: vec![0; DISTANCE_SYMBOLS],
+            literal_lengths: [0; LITERAL_LENGTH_SYMBOLS],
+            distances: [0; DISTANCE_SYMBOLS],
             extra_bits: 0,
         }
     }
@@ -121,6 +148,74 @@ fn emit(writer: &mut BitWriter, local: &[u8], start: usize, sequences: &[Sequenc
         tables.distances.put(writer, distance_symbol);
         writer.bits(distance_extra, distance_bits);
     }
+}
+
+fn delta_raw_bytes(base_len: usize, sequences: &[Sequence]) -> usize {
+    let mut bytes = 3usize;
+    for sequence in sequences {
+        let literals = sequence.literals as usize;
+        bytes += varint_bytes(literals as u64) + literals;
+        if sequence.length > 0 {
+            bytes += varint_bytes(u64::from(sequence.length) - MATCH_BYTES_MIN as u64);
+            bytes += varint_bytes(zigzag_encode(i64::from(sequence.distance) - base_len as i64));
+        }
+    }
+    bytes
+}
+
+fn write_delta_raw(writer: &mut BitWriter, input: &[u8], base_len: usize, sequences: &[Sequence], last: bool) {
+    writer.bits(u32::from(last), 1);
+    writer.bits(BLOCK_SPECIAL, 2);
+    writer.bits((input.len() - 1) as u32, BLOCK_BYTES_BITS);
+    let out = writer.align_out();
+    let mut cursor = 0usize;
+    for sequence in sequences {
+        let literals = sequence.literals as usize;
+        write_varint(out, literals as u64);
+        out.extend_from_slice(&input[cursor..cursor + literals]);
+        cursor += literals;
+        if sequence.length > 0 {
+            write_varint(out, u64::from(sequence.length) - MATCH_BYTES_MIN as u64);
+            write_varint(out, zigzag_encode(i64::from(sequence.distance) - base_len as i64));
+            cursor += sequence.length as usize;
+        }
+    }
+    assert_eq!(cursor, input.len());
+}
+
+fn decode_delta_raw(reader: &mut BitReader, local: &mut Vec<u8>, base_len: usize, end: usize) -> Result<(), DecodeError> {
+    let (bytes, mut offset) = reader.aligned_slice();
+    while local.len() < end {
+        let literals = usize::try_from(read_varint(bytes, &mut offset)?).map_err(|_| DecodeError::Invalid { what: "delta literals" })?;
+        if literals > end - local.len() {
+            return Err(DecodeError::Invalid {
+                what: "delta literals past block end",
+            });
+        }
+        if bytes.len() - offset < literals {
+            return Err(DecodeError::Truncated {
+                offset,
+                bytes_wanted: literals,
+            });
+        }
+        local.extend_from_slice(&bytes[offset..offset + literals]);
+        offset += literals;
+        if local.len() == end {
+            break;
+        }
+        let length_extra = usize::try_from(read_varint(bytes, &mut offset)?).map_err(|_| DecodeError::Invalid { what: "delta length" })?;
+        let Some(length) = length_extra.checked_add(MATCH_BYTES_MIN) else {
+            return Err(DecodeError::Invalid { what: "delta length" });
+        };
+        let delta = zigzag_decode(read_varint(bytes, &mut offset)?);
+        let distance = base_len as i64 + delta;
+        if distance <= 0 || length > end - local.len() {
+            return Err(DecodeError::Invalid { what: "delta match" });
+        }
+        copy_match(local, distance as usize, length, &[])?;
+    }
+    reader.set_position(offset);
+    Ok(())
 }
 
 pub struct Context<'a> {
@@ -191,8 +286,6 @@ fn choose(local: &[u8], start: usize, end: usize, sequences: &[Sequence], shared
     Choice::Stored
 }
 
-pub const DELTA_LITERALS_MAX: usize = 1024;
-
 fn write_block(
     writer: &mut BitWriter,
     local: &[u8],
@@ -245,53 +338,130 @@ fn plant(sequences: &mut [Sequence], canary: Canary) {
     }
 }
 
-pub fn compress(input: &[u8], context: &Context) -> Compressed {
-    assert!(!input.is_empty(), "empty objects are framed raw");
-    let mut local = Vec::with_capacity(context.base.len() + input.len());
-    local.extend_from_slice(context.base);
-    local.extend_from_slice(input);
-    let shared: &[Tables] = context.dictionary.map_or(&[], |dictionary| &dictionary.tables);
-    let mut writer = BitWriter::new(Vec::with_capacity(input.len() / 2 + 16));
-    if input.len() <= BLOCK_BYTES_MAX
-        && let Some(mut sequences) = delta_parse(context.base, input, DELTA_LITERALS_MAX)
-    {
-        plant(&mut sequences, context.canary);
-        let uses_dictionary = write_block(&mut writer, &local, context.base.len(), local.len(), &sequences, shared, true);
+fn compress_delta_fast(input: &[u8], base_len: usize, sequences: &[Sequence], shared: &[Tables]) -> Compressed {
+    let raw_bytes = delta_raw_bytes(base_len, sequences);
+    if raw_bytes <= DELTA_RAW_FAST_BYTES_MAX {
+        let mut writer = BitWriter::new(Vec::with_capacity(raw_bytes));
+        write_delta_raw(&mut writer, input, base_len, sequences, true);
         return Compressed {
             stream: writer.finish(),
-            uses_dictionary,
+            uses_dictionary: false,
         };
     }
-    let mut chains = Chains::new(local.len());
-    for position in 0..context.base.len() {
-        chains.insert(&local, position);
+    let mut counted = Frequencies::new();
+    frequencies(input, 0, sequences, &mut counted);
+    let raw_bits = raw_bytes as u64 * 8;
+    let shared_hit = shared_best(&counted, shared).filter(|(cost, _)| *cost + (DICTIONARY_ID_BYTES as u64 * 8) < raw_bits);
+    if let Some((_, set)) = shared_hit {
+        let mut writer = BitWriter::new(Vec::with_capacity(raw_bytes));
+        writer.bits(1, 1);
+        writer.bits(BLOCK_SHARED, 2);
+        writer.bits((input.len() - 1) as u32, BLOCK_BYTES_BITS);
+        writer.bits(set as u32, SHARED_SET_BITS as u32);
+        emit(&mut writer, input, 0, sequences, &shared[set]);
+        return Compressed {
+            stream: writer.finish(),
+            uses_dictionary: true,
+        };
     }
-    let mut matcher = Matcher {
-        local: &local,
-        chains,
-        prefix: context.dictionary.map(|dictionary| Prefix {
-            bytes: &dictionary.content,
-            chains: &dictionary.chains,
-        }),
-        chain_steps: context.chain_steps,
-    };
-    let mut uses_dictionary = false;
-    let mut start = context.base.len();
-    loop {
-        let end = (start + BLOCK_BYTES_MAX).min(local.len());
-        let mut sequences = matcher.parse(start, end);
-        plant(&mut sequences, context.canary);
-        let last = end == local.len();
-        uses_dictionary |= write_block(&mut writer, &local, start, end, &sequences, shared, last);
-        start = end;
-        if last {
-            break;
-        }
-    }
+    let mut writer = BitWriter::new(Vec::with_capacity(raw_bytes));
+    write_delta_raw(&mut writer, input, base_len, sequences, true);
     Compressed {
         stream: writer.finish(),
-        uses_dictionary,
+        uses_dictionary: false,
     }
+}
+
+pub fn compress(input: &[u8], context: &Context) -> Compressed {
+    assert!(!input.is_empty(), "empty objects are framed raw");
+    let shared: &[Tables] = context.dictionary.map_or(&[], |dictionary| &dictionary.tables);
+    if !context.base.is_empty() && input.len() <= BLOCK_BYTES_MAX {
+        let fast = with_scratch(|scratch| {
+            if !delta_parse_into(context.base, input, DELTA_LITERALS_MAX, &mut scratch.sequences) {
+                return None;
+            }
+            plant(&mut scratch.sequences, context.canary);
+            Some(compress_delta_fast(input, context.base.len(), &scratch.sequences, shared))
+        });
+        if let Some(compressed) = fast {
+            return compressed;
+        }
+    }
+    let mut token_candidate: Option<Vec<u8>> = None;
+    if context.base.is_empty()
+        && input.len() <= BLOCK_BYTES_MAX
+        && let Some(dictionary) = context.dictionary
+        && let Some(token_table) = &dictionary.token_table
+    {
+        let mut writer = BitWriter::new(Vec::with_capacity(input.len() / 2 + 16));
+        writer.bits(1, 1);
+        writer.bits(BLOCK_SPECIAL, 2);
+        writer.bits((input.len() - 1) as u32, BLOCK_BYTES_BITS);
+        token_table.encode_into(input, &mut writer);
+        let stream = writer.finish();
+        if context.canary == Canary::None && stream.len() * TOKEN_FAST_RATIO <= input.len() {
+            return Compressed {
+                stream,
+                uses_dictionary: true,
+            };
+        }
+        token_candidate = Some(stream);
+    }
+    let lz = with_scratch(|scratch| {
+        scratch.local.clear();
+        scratch.local.reserve(context.base.len() + input.len());
+        scratch.local.extend_from_slice(context.base);
+        scratch.local.extend_from_slice(input);
+        let local_len = scratch.local.len();
+        scratch.chains.reset(local_len);
+        for position in 0..context.base.len() {
+            scratch.chains.insert(&scratch.local, position);
+        }
+        let mut writer = BitWriter::new(Vec::with_capacity(input.len() / 2 + 16));
+        let mut uses_dictionary = false;
+        let mut start = context.base.len();
+        let prefix = context.dictionary.map(|dictionary| Prefix {
+            bytes: &dictionary.content,
+            chains: &dictionary.chains,
+        });
+        loop {
+            let end = (start + BLOCK_BYTES_MAX).min(local_len);
+            {
+                let mut matcher = Matcher {
+                    local: &scratch.local,
+                    chains: &mut scratch.chains,
+                    prefix: prefix.as_ref().map(|p| Prefix {
+                        bytes: p.bytes,
+                        chains: p.chains,
+                    }),
+                    chain_steps: context.chain_steps,
+                };
+                matcher.parse_into(start, end, &mut scratch.sequences);
+            }
+            plant(&mut scratch.sequences, context.canary);
+            let last = end == local_len;
+            uses_dictionary |= write_block(&mut writer, &scratch.local, start, end, &scratch.sequences, shared, last);
+            start = end;
+            if last {
+                break;
+            }
+        }
+        Compressed {
+            stream: writer.finish(),
+            uses_dictionary,
+        }
+    });
+    if let Some(stream) = token_candidate {
+        let lz_cost = lz.stream.len() + if lz.uses_dictionary { DICTIONARY_ID_BYTES } else { 0 };
+        let token_cost = stream.len() + DICTIONARY_ID_BYTES;
+        if token_cost <= lz_cost && context.canary == Canary::None {
+            return Compressed {
+                stream,
+                uses_dictionary: true,
+            };
+        }
+    }
+    lz
 }
 
 fn copy_match(local: &mut Vec<u8>, distance: usize, length: usize, prefix: &[u8]) -> Result<(), DecodeError> {
@@ -394,6 +564,18 @@ pub fn decompress(stream: &[u8], dictionary: Option<&Dictionary>, base: &[u8], r
                 let set = reader.bits(SHARED_SET_BITS as u32)? as usize;
                 let tables = sets.get(set).ok_or(DecodeError::Invalid { what: "shared table set" })?;
                 decode_symbols(&mut reader, tables, &mut local, end, prefix)?;
+            }
+            BLOCK_SPECIAL => {
+                if base.is_empty() {
+                    let token_table = dictionary
+                        .and_then(|dictionary| dictionary.token_table.as_ref())
+                        .ok_or(DecodeError::Invalid {
+                            what: "token block without token dictionary",
+                        })?;
+                    token_table.decode_into(&mut reader, &mut local, end)?;
+                } else {
+                    decode_delta_raw(&mut reader, &mut local, base.len(), end)?;
+                }
             }
             tag => return Err(DecodeError::Tag { offset, tag: tag as u8 }),
         }

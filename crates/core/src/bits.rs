@@ -13,7 +13,7 @@ impl BitWriter {
         BitWriter { out, buffer: 0, count: 0 }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn bits(&mut self, value: u32, count: u32) {
         assert!(count <= BITS_PER_WRITE_MAX);
         assert!(count == 32 || value >> count == 0, "value fits its bit count");
@@ -26,6 +26,7 @@ impl BitWriter {
         }
     }
 
+    #[inline]
     pub fn align(&mut self) {
         while self.count > 0 {
             self.out.push(self.buffer as u8);
@@ -33,6 +34,12 @@ impl BitWriter {
             self.count = self.count.saturating_sub(8);
         }
         self.buffer = 0;
+    }
+
+    #[inline]
+    pub fn align_out(&mut self) -> &mut Vec<u8> {
+        self.align();
+        &mut self.out
     }
 
     pub fn bytes(&mut self, bytes: &[u8]) {
@@ -79,7 +86,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn peek(&mut self, count: u32) -> u32 {
         assert!(count <= BITS_PER_WRITE_MAX);
         if self.count < count {
@@ -88,7 +95,7 @@ impl<'a> BitReader<'a> {
         (self.buffer & ((1u64 << count) - 1)) as u32
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn consume(&mut self, count: u32) -> Result<(), DecodeError> {
         if count > self.count {
             return Err(DecodeError::Truncated {
@@ -108,17 +115,33 @@ impl<'a> BitReader<'a> {
         Ok(value)
     }
 
+    #[inline]
     pub fn align(&mut self) {
         let partial = self.count % 8;
         self.buffer >>= partial;
         self.count -= partial;
     }
 
+    #[inline]
     fn unread(&mut self) {
         assert_eq!(self.count % 8, 0);
         self.position -= (self.count / 8) as usize;
         self.buffer = 0;
         self.count = 0;
+    }
+
+    #[inline]
+    pub fn aligned_slice(&mut self) -> (&'a [u8], usize) {
+        self.align();
+        self.unread();
+        (self.bytes, self.position)
+    }
+
+    #[inline]
+    pub fn set_position(&mut self, position: usize) {
+        assert!(position <= self.bytes.len());
+        assert_eq!(self.count, 0);
+        self.position = position;
     }
 
     pub fn bytes(&mut self, length: usize) -> Result<&'a [u8], DecodeError> {

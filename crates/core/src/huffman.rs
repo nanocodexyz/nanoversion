@@ -18,65 +18,85 @@ pub struct Table {
     bits: u32,
 }
 
-fn tree_lengths(frequencies: &[u64]) -> Vec<u8> {
-    let mut leaves: Vec<(u64, usize)> = frequencies
-        .iter()
-        .enumerate()
-        .filter(|(_, frequency)| **frequency > 0)
-        .map(|(symbol, frequency)| (*frequency, symbol))
-        .collect();
-    leaves.sort_unstable();
-    let mut lengths = vec![0u8; frequencies.len()];
-    if leaves.is_empty() {
-        return lengths;
+fn tree_lengths_into(frequencies: &[u64], lengths: &mut [u8]) {
+    let mut leaves = [(0u64, 0u16); SYMBOLS_MAX];
+    let mut count = 0usize;
+    for (symbol, frequency) in frequencies.iter().enumerate() {
+        lengths[symbol] = 0;
+        if *frequency > 0 {
+            leaves[count] = (*frequency, symbol as u16);
+            count += 1;
+        }
     }
-    if leaves.len() == 1 {
-        lengths[leaves[0].1] = 1;
-        return lengths;
+    if count == 0 {
+        return;
     }
-    let count = leaves.len();
-    let mut weights: Vec<u64> = leaves.iter().map(|(frequency, _)| *frequency).collect();
-    let mut parents = vec![0usize; count.saturating_mul(2).saturating_sub(1)];
+    if count == 1 {
+        lengths[leaves[0].1 as usize] = 1;
+        return;
+    }
+    leaves[..count].sort_unstable();
+    let total_nodes = count * 2 - 1;
+    let mut weights = [0u64; SYMBOLS_MAX * 2];
+    let mut parents = [0u16; SYMBOLS_MAX * 2];
+    for index in 0..count {
+        weights[index] = leaves[index].0;
+    }
     let (mut leaf, mut internal) = (0usize, count);
-    for created in count..count * 2 - 1 {
-        let mut pick = || {
-            let take_leaf = leaf < count && (internal >= created || weights[leaf] <= weights[internal]);
-            if take_leaf {
-                leaf += 1;
-                leaf - 1
-            } else {
-                internal += 1;
-                internal - 1
-            }
+    for created in count..total_nodes {
+        let first = if leaf < count && (internal >= created || weights[leaf] <= weights[internal]) {
+            let picked = leaf;
+            leaf += 1;
+            picked
+        } else {
+            let picked = internal;
+            internal += 1;
+            picked
         };
-        let (first, second) = (pick(), pick());
-        weights.push(weights[first] + weights[second]);
-        parents[first] = created;
-        parents[second] = created;
+        let second = if leaf < count && (internal >= created || weights[leaf] <= weights[internal]) {
+            let picked = leaf;
+            leaf += 1;
+            picked
+        } else {
+            let picked = internal;
+            internal += 1;
+            picked
+        };
+        weights[created] = weights[first] + weights[second];
+        parents[first] = created as u16;
+        parents[second] = created as u16;
     }
-    let mut depths = vec![0u32; count * 2 - 1];
-    for node in (0..count * 2 - 2).rev() {
-        depths[node] = depths[parents[node]] + 1;
+    let mut depths = [0u16; SYMBOLS_MAX * 2];
+    for node in (0..total_nodes - 1).rev() {
+        depths[node] = depths[parents[node] as usize] + 1;
     }
-    for (index, (_, symbol)) in leaves.iter().enumerate() {
-        lengths[*symbol] = u8::try_from(depths[index]).unwrap_or(u8::MAX);
+    for index in 0..count {
+        lengths[leaves[index].1 as usize] = u8::try_from(depths[index]).unwrap_or(u8::MAX);
     }
-    lengths
 }
 
-pub fn code_lengths(frequencies: &[u64], bits_max: u32) -> Vec<u8> {
-    assert!(frequencies.len() <= SYMBOLS_MAX);
-    assert!((1u64 << bits_max) as usize >= frequencies.len());
-    let mut scaled = frequencies.to_vec();
+pub fn code_lengths_into(frequencies: &[u64], bits_max: u32, lengths: &mut [u8]) {
+    let symbols = frequencies.len();
+    assert!(symbols <= SYMBOLS_MAX);
+    assert_eq!(lengths.len(), symbols);
+    assert!((1u64 << bits_max) as usize >= symbols);
+    let mut scaled = [0u64; SYMBOLS_MAX];
+    scaled[..symbols].copy_from_slice(frequencies);
     loop {
-        let lengths = tree_lengths(&scaled);
+        tree_lengths_into(&scaled[..symbols], lengths);
         if lengths.iter().all(|length| u32::from(*length) <= bits_max) {
-            return lengths;
+            return;
         }
-        for frequency in scaled.iter_mut().filter(|frequency| **frequency > 0) {
+        for frequency in scaled[..symbols].iter_mut().filter(|frequency| **frequency > 0) {
             *frequency = frequency.div_ceil(2);
         }
     }
+}
+
+pub fn code_lengths(frequencies: &[u64], bits_max: u32) -> Vec<u8> {
+    let mut lengths = vec![0u8; frequencies.len()];
+    code_lengths_into(frequencies, bits_max, &mut lengths);
+    lengths
 }
 
 fn kraft_ok(lengths: &[u8], bits_max: u32) -> bool {
@@ -114,6 +134,7 @@ impl Code {
         Some(Code { lengths, codes })
     }
 
+    #[inline]
     pub fn cost_bits(&self, frequencies: &[u64]) -> Option<u64> {
         let mut total = 0u64;
         for (frequency, length) in frequencies.iter().zip(&self.lengths) {
@@ -125,7 +146,7 @@ impl Code {
         Some(total)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn put(&self, writer: &mut BitWriter, symbol: usize) {
         let length = u32::from(self.lengths[symbol]);
         assert!(length > 0, "symbol has a code");
@@ -148,7 +169,7 @@ impl Code {
 }
 
 impl Table {
-    #[inline]
+    #[inline(always)]
     pub fn symbol(&self, reader: &mut BitReader) -> Result<usize, DecodeError> {
         let entry = self.entries[reader.peek(self.bits) as usize];
         let length = u32::from(entry & 15);

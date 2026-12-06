@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 pub const MATCH_BYTES_MIN: usize = 4;
 pub const MATCH_BYTES_MAX: usize = (1 << 16) + 3;
 pub const WINDOW_BYTES: usize = 1 << 20;
@@ -18,9 +20,11 @@ pub struct Sequence {
 pub struct Chains {
     heads: Vec<u32>,
     links: Vec<u32>,
+    mask: usize,
     bits: u32,
 }
 
+#[inline(always)]
 fn word(bytes: &[u8], position: usize) -> u32 {
     u32::from_le_bytes(bytes[position..position + 4].try_into().expect("four bytes"))
 }
@@ -32,8 +36,22 @@ impl Chains {
         Chains {
             heads: vec![NONE; 1 << bits],
             links: vec![NONE; links],
+            mask: links - 1,
             bits,
         }
+    }
+
+    pub fn reset(&mut self, bytes: usize) {
+        let bits = (usize::BITS - bytes.max(1).leading_zeros() + 1).clamp(HASH_BITS_MIN, HASH_BITS_MAX);
+        let heads_len = 1usize << bits;
+        self.heads.resize(heads_len, NONE);
+        self.heads[..heads_len].fill(NONE);
+        let links_len = bytes.max(1).next_power_of_two().min(WINDOW_BYTES);
+        if self.links.len() < links_len {
+            self.links.resize(links_len, NONE);
+        }
+        self.mask = links_len - 1;
+        self.bits = bits;
     }
 
     pub fn index(bytes: &[u8]) -> Chains {
@@ -44,20 +62,22 @@ impl Chains {
         chains
     }
 
+    #[inline(always)]
     fn slot(&self, bytes: &[u8], position: usize) -> usize {
         (word(bytes, position).wrapping_mul(HASH_MULTIPLIER) >> (32 - self.bits)) as usize
     }
 
+    #[inline(always)]
     pub fn insert(&mut self, bytes: &[u8], position: usize) {
         if position + 4 > bytes.len() {
             return;
         }
         let slot = self.slot(bytes, position);
-        let mask = self.links.len() - 1;
-        self.links[position & mask] = self.heads[slot];
+        self.links[position & self.mask] = self.heads[slot];
         self.heads[slot] = u32::try_from(position).expect("positions fit u32");
     }
 
+    #[inline(always)]
     fn first(&self, bytes: &[u8], probe: &[u8], position: usize) -> u32 {
         if position + 4 > probe.len() || bytes.len() < 4 {
             return NONE;
@@ -65,11 +85,37 @@ impl Chains {
         self.heads[(word(probe, position).wrapping_mul(HASH_MULTIPLIER) >> (32 - self.bits)) as usize]
     }
 
+    #[inline(always)]
     fn next(&self, candidate: u32) -> u32 {
-        self.links[candidate as usize & (self.links.len() - 1)]
+        self.links[candidate as usize & self.mask]
     }
 }
 
+pub struct Scratch {
+    pub local: Vec<u8>,
+    pub chains: Chains,
+    pub sequences: Vec<Sequence>,
+}
+
+impl Scratch {
+    fn new() -> Scratch {
+        Scratch {
+            local: Vec::new(),
+            chains: Chains::new(1),
+            sequences: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
+}
+
+pub fn with_scratch<R>(run: impl FnOnce(&mut Scratch) -> R) -> R {
+    SCRATCH.with(|cell| run(&mut cell.borrow_mut()))
+}
+
+#[inline]
 pub fn common_length(left: &[u8], left_start: usize, right: &[u8], right_start: usize, limit: usize) -> usize {
     let limit = limit.min(left.len() - left_start).min(right.len() - right_start);
     let mut length = 0;
@@ -93,14 +139,15 @@ pub struct Prefix<'a> {
     pub chains: &'a Chains,
 }
 
-pub struct Matcher<'a> {
+pub struct Matcher<'a, 'c> {
     pub local: &'a [u8],
-    pub chains: Chains,
+    pub chains: &'c mut Chains,
     pub prefix: Option<Prefix<'a>>,
     pub chain_steps: usize,
 }
 
-impl Matcher<'_> {
+impl Matcher<'_, '_> {
+    #[inline]
     fn local_best(&self, position: usize, limit: usize, best: &mut (usize, usize)) {
         let mut candidate = self.chains.first(self.local, self.local, position);
         let mut steps = 0;
@@ -127,6 +174,7 @@ impl Matcher<'_> {
         }
     }
 
+    #[inline]
     fn prefix_best(&self, position: usize, limit: usize, best: &mut (usize, usize)) {
         let Some(prefix) = &self.prefix else {
             return;
@@ -157,9 +205,9 @@ impl Matcher<'_> {
         }
     }
 
-    pub fn parse(&mut self, start: usize, end: usize) -> Vec<Sequence> {
+    pub fn parse_into(&mut self, start: usize, end: usize, sequences: &mut Vec<Sequence>) {
         assert!(start <= end && end <= self.local.len());
-        let mut sequences = Vec::with_capacity((end - start) / 16 + 1);
+        sequences.clear();
         let mut literals = 0u32;
         let mut misses = 0u32;
         let mut position = start;
@@ -199,6 +247,11 @@ impl Matcher<'_> {
                 distance: 0,
             });
         }
+    }
+
+    pub fn parse(&mut self, start: usize, end: usize) -> Vec<Sequence> {
+        let mut sequences = Vec::with_capacity((end - start) / 16 + 1);
+        self.parse_into(start, end, &mut sequences);
         sequences
     }
 }
@@ -224,6 +277,7 @@ fn push_match(sequences: &mut Vec<Sequence>, literals: &mut u32, mut length: usi
     }
 }
 
+#[inline]
 pub fn common_suffix(left: &[u8], right: &[u8], limit: usize) -> usize {
     let limit = limit.min(left.len()).min(right.len());
     let mut length = 0;
@@ -242,20 +296,42 @@ pub fn common_suffix(left: &[u8], right: &[u8], limit: usize) -> usize {
     length
 }
 
-pub fn delta_parse(base: &[u8], input: &[u8], literals_max: usize) -> Option<Vec<Sequence>> {
+pub fn delta_parse_into(base: &[u8], input: &[u8], literals_max: usize, sequences: &mut Vec<Sequence>) -> bool {
+    sequences.clear();
     if base.is_empty() || input.is_empty() || base.len() + input.len() > WINDOW_BYTES {
-        return None;
+        return false;
     }
     let shared = base.len().min(input.len());
-    let mut sequences = Vec::new();
+    let prefix = common_length(input, 0, base, 0, shared);
+    let prefix_match = if prefix >= MATCH_BYTES_MIN { prefix } else { 0 };
+    let fast_suffix = common_suffix(&input[prefix_match..], base, input.len() - prefix_match);
+    let fast_suffix_match = if fast_suffix >= MATCH_BYTES_MIN { fast_suffix } else { 0 };
+    let fast_gap = input.len() - prefix_match - fast_suffix_match;
+    if fast_gap <= DELTA_GAP_BYTES_MAX * 2 && fast_gap <= literals_max {
+        let mut literals = 0u32;
+        if prefix_match > 0 {
+            push_match(sequences, &mut literals, prefix_match, base.len());
+        }
+        literals += fast_gap as u32;
+        if fast_suffix_match > 0 {
+            push_match(sequences, &mut literals, fast_suffix_match, input.len());
+        }
+        if literals > 0 {
+            sequences.push(Sequence {
+                literals,
+                length: 0,
+                distance: 0,
+            });
+        }
+        return true;
+    }
     let mut literals = 0u32;
     let mut position = 0;
+    if prefix_match > 0 {
+        push_match(sequences, &mut literals, prefix_match, base.len());
+        position = prefix_match;
+    }
     loop {
-        let run = common_length(input, position, base, position, shared - position);
-        if run >= MATCH_BYTES_MIN {
-            push_match(&mut sequences, &mut literals, run, base.len());
-            position += run;
-        }
         let search_end = (position + DELTA_GAP_BYTES_MAX).min(shared.saturating_sub(DELTA_RESYNC_BYTES));
         let resync = (position + 1..=search_end).find(|at| input[*at..*at + DELTA_RESYNC_BYTES] == base[*at..*at + DELTA_RESYNC_BYTES]);
         let Some(resync) = resync else {
@@ -264,7 +340,12 @@ pub fn delta_parse(base: &[u8], input: &[u8], literals_max: usize) -> Option<Vec
         literals += (resync - position) as u32;
         position = resync;
         if literals as usize > literals_max {
-            return None;
+            return false;
+        }
+        let run = common_length(input, position, base, position, shared - position);
+        if run >= MATCH_BYTES_MIN {
+            push_match(sequences, &mut literals, run, base.len());
+            position += run;
         }
     }
     let suffix = match common_suffix(&input[position..], base, input.len() - position) {
@@ -273,10 +354,10 @@ pub fn delta_parse(base: &[u8], input: &[u8], literals_max: usize) -> Option<Vec
     };
     literals += (input.len() - position - suffix) as u32;
     if literals as usize > literals_max {
-        return None;
+        return false;
     }
     if suffix > 0 {
-        push_match(&mut sequences, &mut literals, suffix, input.len());
+        push_match(sequences, &mut literals, suffix, input.len());
     }
     if literals > 0 {
         sequences.push(Sequence {
@@ -285,5 +366,13 @@ pub fn delta_parse(base: &[u8], input: &[u8], literals_max: usize) -> Option<Vec
             distance: 0,
         });
     }
-    Some(sequences)
+    true
+}
+
+pub fn delta_parse(base: &[u8], input: &[u8], literals_max: usize) -> Option<Vec<Sequence>> {
+    let mut sequences = Vec::new();
+    match delta_parse_into(base, input, literals_max, &mut sequences) {
+        true => Some(sequences),
+        false => None,
+    }
 }
