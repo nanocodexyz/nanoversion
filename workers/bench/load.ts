@@ -499,7 +499,23 @@ class WsWriteClient {
     if (this.buf.length > 0) this.parseFrames();
   }
 
-  static connect(opts: Options, query: string): Promise<WsWriteClient> {
+  private static maskPool = randomBytes(65536);
+  private static maskOffset = 0;
+
+  static async connect(opts: Options, query: string): Promise<WsWriteClient> {
+    let last: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await WsWriteClient.connectOnce(opts, query);
+      } catch (error) {
+        last = error;
+        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+      }
+    }
+    throw last;
+  }
+
+  private static connectOnce(opts: Options, query: string): Promise<WsWriteClient> {
     const parsed = new URL(opts.url);
     const basePath = parsed.pathname.replace(/\/$/, "");
     const isTls = parsed.protocol === "https:";
@@ -583,12 +599,20 @@ class WsWriteClient {
       frame[1] = 0x80 | 127;
       frame.writeBigUInt64BE(BigInt(length), 2);
     }
-    const mask = randomBytes(4);
-    frame[headerLen] = mask[0];
-    frame[headerLen + 1] = mask[1];
-    frame[headerLen + 2] = mask[2];
-    frame[headerLen + 3] = mask[3];
+    if (WsWriteClient.maskOffset + 4 > WsWriteClient.maskPool.length) {
+      WsWriteClient.maskPool = randomBytes(65536);
+      WsWriteClient.maskOffset = 0;
+    }
+    const m0 = WsWriteClient.maskPool[WsWriteClient.maskOffset++];
+    const m1 = WsWriteClient.maskPool[WsWriteClient.maskOffset++];
+    const m2 = WsWriteClient.maskPool[WsWriteClient.maskOffset++];
+    const m3 = WsWriteClient.maskPool[WsWriteClient.maskOffset++];
+    frame[headerLen] = m0;
+    frame[headerLen + 1] = m1;
+    frame[headerLen + 2] = m2;
+    frame[headerLen + 3] = m3;
     const start = headerLen + 4;
+    const mask = [m0, m1, m2, m3];
     for (let index = 0; index < length; index++) frame[start + index] = payload[index] ^ mask[index & 3];
     this.socket.write(frame);
   }
@@ -946,24 +970,33 @@ async function checkout(pool: HttpPool, opts: Options, head: Uint8Array): Promis
   let level: Uint8Array[] = [root.body.slice(0, HASH_BYTES)];
   const blobs: Uint8Array[] = [];
   while (level.length > 0) {
-    const answered = await callPool(pool, "POST", "/v1/objects", wants(3, level));
-    if (answered.status !== 200) throw new Error("trees " + answered.status);
     const next: Uint8Array[] = [];
-    for (const tree of decodeObjects(answered.body)) {
-      if (tree === null) throw new Error("tree missing");
-      for (const entry of decodeTree(tree)) (entry.directory ? next : blobs).push(entry.hash);
+    for (let cursor = 0; cursor < level.length; ) {
+      const slice = level.slice(cursor, cursor + FRAMES_WANTS_MAX);
+      const answered = await callPool(pool, "POST", "/v1/objects", wants(3, slice));
+      if (answered.status !== 200) throw new Error("trees " + answered.status);
+      const got = decodeObjects(answered.body);
+      if (got.length === 0) throw new Error("empty trees response");
+      for (const tree of got) {
+        if (tree === null) throw new Error("tree missing");
+        for (const entry of decodeTree(tree)) (entry.directory ? next : blobs).push(entry.hash);
+      }
+      cursor += got.length;
     }
     level = next;
   }
   let bytes = 0;
   if (opts.checkoutMode === "frames") {
-    for (let start = 0; start < blobs.length; start += FRAMES_WANTS_MAX) {
+    for (let start = 0; start < blobs.length; ) {
       const got = await callPool(pool, "POST", "/v1/frames", wants(1, blobs.slice(start, start + FRAMES_WANTS_MAX)));
       if (got.status !== 200) throw new Error("frames " + got.status);
-      for (const frame of decodeObjects(got.body)) {
+      const frames = decodeObjects(got.body);
+      if (frames.length === 0) throw new Error("empty frames response");
+      for (const frame of frames) {
         if (frame === null) throw new Error("blob missing");
         bytes += frame.length;
       }
+      start += frames.length;
     }
     return { files: blobs.length, bytes };
   }
@@ -1150,12 +1183,14 @@ async function main(): Promise<void> {
     const costBefore = { ...cost };
     const startedIso = new Date().toISOString();
     if (opts.transport === "ws") {
+      const seedLane = laneOf(opts.ref, lanesCount);
       const activeLanes = [...agentsPerLane.keys()];
-      const connsPerLane = opts.wsConns > 0 ? opts.wsConns : activeLanes.length === 1 ? Math.max(1, Math.min(16, Math.ceil(opts.agents / 128))) : 1;
+      const connsPerLane = opts.wsConns > 0 ? opts.wsConns : activeLanes.length === 1 ? Math.max(1, Math.min(16, Math.ceil(opts.agents / 64))) : 1;
       await Promise.all(
         activeLanes.map(async (lane) => {
           const laneRefs = refsPerLane.get(lane)!;
-          const query = laneRefs.size === 1 ? "?ref=" + encodeURIComponent([...laneRefs][0]) : "?lane=" + lane;
+          const baseQuery = laneRefs.size === 1 ? "?ref=" + encodeURIComponent([...laneRefs][0]) : "?lane=" + lane;
+          const query = seedLane !== lane ? baseQuery + "&hint=" + seedLane : baseQuery;
           const conns = await Promise.all(Array.from({ length: connsPerLane }, () => WsWriteClient.connect(opts, query)));
           wsByLane.set(lane, conns);
           wsAll.push(...conns);
@@ -1167,6 +1202,8 @@ async function main(): Promise<void> {
     }
     const batcher = opts.transport === "batch" ? new LaneWriteBatcher(pool, opts.batchSize, agentsPerLane) : null;
     const samples: number[] = [];
+    const coldSamples: number[] = [];
+    const steadySamples: number[] = [];
     const statuses = new Map<number, number>();
     let rebased = 0;
     let httpWriteRequests = 0;
@@ -1200,6 +1237,8 @@ async function main(): Promise<void> {
             }
             const elapsedMs = performance.now() - sent;
             samples.push(elapsedMs);
+            if (land === 0) coldSamples.push(elapsedMs);
+            else steadySamples.push(elapsedMs);
             recordTiming(answer.timing, answer.lane, elapsedMs);
             statuses.set(answer.status, (statuses.get(answer.status) ?? 0) + 1);
             if (answer.status !== 200) continue;
@@ -1272,6 +1311,8 @@ async function main(): Promise<void> {
       rebased,
       landsPerSecond: Math.round((ok * 1000) / elapsed),
       writeLatencyMs: latency(samples),
+      steadyStateWriteLatencyMs: steadySamples.length > 0 ? latency(steadySamples) : latency(samples),
+      coldWriteLatencyMs: latency(coldSamples),
       writePhasesMs: Object.fromEntries([...phaseSamples].sort(([left], [right]) => (left < right ? -1 : 1)).map(([name, values]) => [name, latency(values)])),
       lanes: laneHistograms(before, after, after.get("repo_lanes") ?? 1),
       durableObject: {
@@ -1284,6 +1325,11 @@ async function main(): Promise<void> {
         commitWaitMsPerBatch: Math.round(delta("repo_commitWaitMs") / Math.max(delta("repo_batches"), 1)),
         storeReadsPerLand: Number((delta("repo_storeReads") / Math.max(ok, 1)).toFixed(2)),
         failedBatches: delta("repo_failedBatches"),
+        directPacks: delta("repo_directPacks"),
+        flushes: delta("repo_flushes"),
+        flushFailures: delta("repo_flushFailures"),
+        walBytesMax: after.get("repo_walBytesMax") ?? 0,
+        computeMsMax: after.get("repo_computeMsMax") ?? 0,
         note: "stats are per Durable Object (exact) plus the one isolate that answered /v1/stats (partial)",
       },
       costCountsPerLand: {
