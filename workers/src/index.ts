@@ -18,7 +18,6 @@ const OBJECTS_WANTS_MAX = 4096;
 const OBJECTS_RESPONSE_BYTES_MAX = 32 * 1024 * 1024;
 const FRAME_BUFFER_BYTES_MAX = 1024 * 1024;
 const SEED_BYTES_MAX = 16 * 1024 * 1024;
-const REPAIR_OBJECTS_MAX = 32;
 const REPO_ENDPOINTS: Record<string, Set<string>> = {
   GET: new Set(["ref", "refs"]),
   POST: new Set(["land", "ref"]),
@@ -26,7 +25,7 @@ const REPO_ENDPOINTS: Record<string, Set<string>> = {
 
 let cache: ObjectCache | null = null;
 const dictionaries = new Map<string, { hash: Uint8Array | undefined; checkedMs: number }>();
-const totals = { ...counters(), repaired: 0, lookasides: 0, requests: 0, edgeHits: 0, isolateHits: 0, objectStoreReads: 0, durableCalls: 0, framesFast: 0, framesStepped: 0 };
+const totals = { ...counters(), lookasides: 0, requests: 0, edgeHits: 0, isolateHits: 0, objectStoreReads: 0, durableCalls: 0, framesFast: 0, framesStepped: 0 };
 
 interface Cost {
   durable: number;
@@ -49,18 +48,12 @@ function repoStub(env: Env, repo: string): DurableObjectStub<import("./repo").Re
   return env.REPOS.get(env.REPOS.idFromName(repo));
 }
 
-function lookaside(env: Env, repo: string, spent: Cost, repair = false): Lookaside {
+function lookaside(env: Env, repo: string, spent: Cost): Lookaside {
   return async (ids) => {
     spent.durable++;
     totals.durableCalls++;
     totals.lookasides++;
-    const found = (await repoStub(env, repo).objects(repo, ids)) as [string, Uint8Array][];
-    if (repair) {
-      const repaired = found.slice(0, REPAIR_OBJECTS_MAX);
-      totals.repaired += repaired.length;
-      spent.background(Promise.all(repaired.map(([id, bytes]) => env.OBJECTS.put(objectKey(repo, id), bytes))));
-    }
-    return found;
+    return (await repoStub(env, repo).objects(repo, ids)) as [string, Uint8Array][];
   };
 }
 
@@ -123,7 +116,8 @@ export default worker;
 
 async function step(env: Env, repo: string, call: Call, spent: Cost): Promise<{ answer: Answer; context: ReturnType<typeof newContext> }> {
   const hash = call.method === "POST" ? await dictionaryOf(env, repo, spent) : dictionaries.get(repo)?.hash;
-  const context = newContext(repo, isolateCache(env), new DictionaryRef(hash), null, lookaside(env, repo, spent));
+  const context = newContext(repo, isolateCache(env), new DictionaryRef(hash));
+  context.index = lookaside(env, repo, spent);
   try {
     const answer = await run(engines, env.OBJECTS, context, call);
     await flush(env.OBJECTS, context);
@@ -145,7 +139,8 @@ async function stateless(env: Env, repo: string, call: Call, spent: Cost): Promi
 
 async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<Response> {
   const hash = await dictionaryOf(env, repo, spent);
-  const context = newContext(repo, isolateCache(env), new DictionaryRef(hash), null, lookaside(env, repo, spent));
+  const context = newContext(repo, isolateCache(env), new DictionaryRef(hash));
+  context.index = lookaside(env, repo, spent);
   let committed: Answer;
   try {
     committed = await run(engines, env.OBJECTS, context, { method: "POST", target: COMMIT_PATH, body: call.body });
@@ -175,37 +170,47 @@ async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<R
   return new Response(body, { headers: { "content-type": BINARY_TYPE, ...costHeaders(spent) } });
 }
 
-async function frameOf(env: Env, repo: string, id: string, spent: Cost): Promise<Uint8Array | null> {
-  const held = isolateCache(env).get(id);
-  if (held !== undefined) return held;
-  const object = await env.OBJECTS.get(objectKey(repo, id));
-  spent.storeReads++;
-  totals.objectStoreReads++;
-  if (object === null) return (await lookaside(env, repo, spent, true)([id]))[0]?.[1] ?? null;
-  const bytes = new Uint8Array(await object.arrayBuffer());
-  isolateCache(env).set(id, bytes);
-  return bytes;
+async function framesOf(env: Env, repo: string, ids: string[], spent: Cost): Promise<Map<string, Uint8Array>> {
+  const held = isolateCache(env);
+  const found = new Map<string, Uint8Array>();
+  const missing: string[] = [];
+  for (const id of new Set(ids)) {
+    const bytes = held.get(id);
+    if (bytes !== undefined) found.set(id, bytes);
+    else missing.push(id);
+  }
+  if (missing.length === 0) return found;
+  for (const [id, bytes] of await lookaside(env, repo, spent)(missing)) {
+    found.set(id, bytes);
+    held.set(id, bytes);
+  }
+  await parallel(
+    missing.filter((id) => !found.has(id)),
+    FETCH_PARALLEL_MAX,
+    async (id) => {
+      const object = await env.OBJECTS.get(objectKey(repo, id));
+      spent.storeReads++;
+      totals.objectStoreReads++;
+      if (object === null) return;
+      const bytes = new Uint8Array(await object.arrayBuffer());
+      found.set(id, bytes);
+      held.set(id, bytes);
+    },
+  );
+  return found;
 }
 
 async function framesPost(env: Env, repo: string, call: Call, spent: Cost): Promise<Response> {
   const ids = decodeWants(call.body, OBJECTS_WANTS_MAX);
   if (ids === null) return stateless(env, repo, call, spent);
-  const found: (Uint8Array | null)[] = new Array(ids.length).fill(null);
-  let selfContained = true;
-  await parallel(
-    ids.map((id, index) => ({ id, index })),
-    FETCH_PARALLEL_MAX,
-    async ({ id, index }) => {
-      const frame = await frameOf(env, repo, id, spent);
-      if (frame !== null && !frameIsSelfContained(frame)) selfContained = false;
-      found[index] = frame;
-    },
-  );
-  if (!selfContained) {
+  const frames = await framesOf(env, repo, ids, spent);
+  const found = ids.map((id) => frames.get(id) ?? null);
+  if (found.some((frame) => frame !== null && !frameIsSelfContained(frame))) {
     totals.framesStepped++;
     return stateless(env, repo, call, spent);
   }
   totals.framesFast++;
+  spent.cache = spent.storeReads === 0 && spent.durable === 0 ? "isolate" : "store";
   let bytes = 0;
   let answered = 0;
   for (const frame of found) {
@@ -240,14 +245,16 @@ async function storedFrame(env: Env, repo: string, id: string, spent: Cost): Pro
     totals.isolateHits++;
     return frameIsSelfContained(held) ? held : null;
   }
+  spent.cache = "store";
+  const indexed = (await lookaside(env, repo, spent)([id]))[0]?.[1];
+  if (indexed !== undefined) {
+    isolateCache(env).set(id, indexed);
+    return frameIsSelfContained(indexed) ? indexed : null;
+  }
   const object = await env.OBJECTS.get(objectKey(repo, id));
   spent.storeReads++;
   totals.objectStoreReads++;
-  spent.cache = "store";
-  if (object === null) {
-    const held = (await lookaside(env, repo, spent, true)([id]))[0]?.[1];
-    return held !== undefined && frameIsSelfContained(held) ? held : null;
-  }
+  if (object === null) return null;
   if (object.size <= FRAME_BUFFER_BYTES_MAX) {
     const bytes = new Uint8Array(await object.arrayBuffer());
     isolateCache(env).set(id, bytes);

@@ -4,22 +4,24 @@ The nanoversion server at the edge: the same Rust core compiled to wasm32, objec
 
 ## Layout
 
-- `src/index.ts`: the Worker. Routes `/v1/...` (repository `default`) and `/{repo}/v1/...`. Object reads go Cache API, then the isolate's cache, then R2; ref reads and every ref mutation go to the repository's Durable Object; everything else runs in the isolate.
-- `src/repo.ts`: `RepoObject`, the Durable Object: loads the refs and hands calls to its `Combiner`.
-- `src/combiner.ts`: queues land, ref and write calls and runs each batch as one round step, then writes objects to R2 and refs to storage.
-- `src/steps.ts`: the step loop (call, fetch what it needs from R2, call again), R2 reads and writes.
+- `src/index.ts`: the Worker. Routes `/v1/...` (repository `default`) and `/{repo}/v1/...`. Writes commit in the isolate and land through the repository's Durable Object over RPC; ref reads and ref mutations go to the object; frames come from the Cache API, the isolate, the object's pack index or R2; everything else runs in the isolate.
+- `src/repo.ts`: `RepoObject`, the Durable Object: SQLite tables `refs`, `packs`, `objects` (the pack index) and `warm`, and the RPC methods `land`, `call`, `objects`, `dictionary` and `stats`.
+- `src/combiner.ts`: batches calls into one round step, pipelines batches, writes each batch as one pack, publishes refs in order and asks for a dictionary once it has samples.
+- `src/pack.ts`: packs in the native segment record format.
+- `src/steps.ts`: the step loop (call, fetch what it needs, call again).
 - `src/engine.ts`: the wasm instance and the host functions it imports.
-- `src/serve.ts`: routing, the shared wasm engine and responses.
 - `build.sh`: builds `crates/wasm` for wasm32-unknown-unknown into `build/nanoversion.wasm`; wrangler runs it before dev and deploy.
 
 ## Bindings (wrangler.toml)
 
 | binding | kind | holds |
 | --- | --- | --- |
-| `OBJECTS` | R2 bucket `nanoversion-objects` | immutable objects at `{repo}/{namespace}/{hex}`, the S3 store's layout with the repository as prefix |
-| `REPOS` | Durable Object class `RepoObject` (SQLite-backed) | refs at `ref/{name}`, one object per repository |
-| `CACHE_BYTES_MAX` | var | object cache bound per Worker isolate (32 MiB) |
-| `REPO_CACHE_BYTES_MAX` | var | object cache bound per Durable Object (64 MiB) |
+| `OBJECTS` | R2 bucket `nanoversion-objects` | packs at `{repo}/packs/{uuid}`, objects written outside packs at `{repo}/{namespace}/{hex}`, a mirror of refs at `{repo}/refs/{name}`; every object is a native frame |
+| `REPOS` | Durable Object class `RepoObject` (SQLite-backed, migration `v1`) | refs, the pack index and the warm set, one object per repository |
+| `CACHE_BYTES_MAX` | var | frame cache bound per Worker isolate (32 MiB) |
+| `REPO_CACHE_BYTES_MAX` | var | frame cache bound per Durable Object (64 MiB) |
+| `MIRROR_REFS` | var, optional | `0` stops mirroring refs into R2 |
+| `NV_AUTH_KEYS` | secret, optional | turns on capability tokens |
 
 ## Run locally
 
@@ -31,7 +33,9 @@ nv write --server http://127.0.0.1:8787 --ref main -m seed < edits
 nv clone http://127.0.0.1:8787 copy
 ```
 
-`npm run bench -- 128 160` drives the Durable Object's `Combiner` and the wasm under node with an in-memory bucket and prints lands/s, batch sizes, store rounds and objects per land: the compute ceiling of one ref, without the emulator.
+`npm run bench -- 128 160` drives the isolate's commit step and the Durable Object's `Combiner` under node with an in-memory bucket and prints lands/s, Durable Object and isolate time per land, batch sizes, R2 writes and bytes per land. `LATENCY_MS=30` delays every bucket call.
+
+`npm run load -- --url http://127.0.0.1:8787 --agents 64 --lands 20` drives a running Worker (wrangler dev or deployed, HTTP or HTTPS): agents write and land 2-file changes on a fresh ref (`bench/...`), then `--checkouts N` full checkouts walk the head's trees (`/v1/objects`) and fetch every blob (`--checkout-mode frames` batches `/v1/frames`, `get` fetches each `/v1/frame` to measure the Cache API). It prints JSON: lands/s, write latency p50/p90/p99, batches and packs, checkout throughput and cache tiers, cost counts per land (Durable Object requests, R2 class A/B, SQLite rows) and list-price dollars per million lands. `NV_TOKEN` sends a capability token, `CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET` a Cloudflare Access service token, `--header 'name: value'` anything else; `CF_API_TOKEN` and `CF_ACCOUNT_ID` add Worker and Durable Object CPU time and R2 operations from the GraphQL analytics API.
 
 `scripts/e2e-workers.sh` builds everything, starts `wrangler dev` with local R2 and Durable Object emulation, and runs clone, concurrent lands with server rebase, a same-line conflict, history and blame, a sparse clone and concurrent agents landing through `nv write`. `/v1/stats` reports the Durable Object's batches, rounds and cache and the isolate's counters.
 
@@ -66,11 +70,18 @@ npx wrangler r2 bucket create nanoversion-objects
 npx wrangler deploy
 ```
 
-`nv` speaks plain HTTP only (std has no TLS). Reach a deployed Worker through a route on a zone that does not force HTTPS, or through a TLS-terminating proxy on the client's side.
+`nv` speaks HTTPS, so it clones and lands against the deployed `https://` URL. Objects are addressed by BLAKE3 and stored as frames in packs, so a bucket written by an older deployment (raw SHA-256 objects) is not readable: use a new repository path or a new bucket.
+
+Measure it:
+
+```
+npm run load -- --url https://WORKER_HOST/load1 --agents 128 --lands 20 --seed-files 1000 --checkouts 100 --checkout-parallel 16
+npm run load -- --url https://WORKER_HOST/load2 --agents 16 --lands 10 --checkouts 50 --checkout-mode get
+```
 
 ## Host ABI
 
-No bindings crate. The module exports `memory`, `nv_alloc(bytes)`, `nv_free(pointer, bytes)`, `nv_step(pointer, bytes)` and `nv_unavailable(pointer, bytes)`. A call is `u32 round, str method, str target, bytes body` (little-endian, strings and bytes prefixed with a u32 length); `nv_step` returns a pointer to a u32 length followed by an outcome: `0, u32 status, u32 headers, (str, str)*, bytes body` or `1, u32 count, (u32 namespace, 32-byte hash)*`, the objects it needs. The host frees it with `nv_free(pointer, 4 + length)`.
+No bindings crate. The module exports `memory`, `nv_alloc(bytes)`, `nv_free(pointer, bytes)`, `nv_step(pointer, bytes)`, `nv_unavailable(pointer, bytes)`, `nv_reset()` (drops the instance's framed store and its decoded cache) and `nv_authorize`. Objects crossing the ABI are frames. A call is `u32 round, str method, str target, bytes body` (little-endian, strings and bytes prefixed with a u32 length); `nv_step` returns a pointer to a u32 length followed by an outcome: `0, u32 status, u32 headers, (str, str)*, bytes body` or `1, u32 count, (u32 namespace, 32-byte hash)*`, the objects it needs. The host frees it with `nv_free(pointer, 4 + length)`.
 
 Imports, module `nv`: `object_get(namespace, key) -> i64` (length, -1 not fetched yet, -2 absent) and `object_take(out)`; `object_put(namespace, key, bytes, length) -> i32` (0, or 1 when the key holds other bytes); `object_fresh(namespace, key) -> i32` (1 when the object exists only as this context's unflushed put); `ref_get(name, length, out) -> i32` (1, 0 none, -1 no refs here); `ref_cas(name, length, expected or 0, new) -> i32`; `ref_list(prefix, length) -> i64` and `ref_take(out)`. Namespaces: 1 blob, 2 changeset, 3 tree, 256 + kind for derived.
 

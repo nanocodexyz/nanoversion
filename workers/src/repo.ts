@@ -66,7 +66,7 @@ export class RepoObject extends DurableObject<Env> {
   private mirrorPending = new Map<string, Uint8Array>();
   private mirroring = false;
   private repo = "";
-  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0 };
+  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
@@ -111,12 +111,14 @@ export class RepoObject extends DurableObject<Env> {
         const { bytes, offsets } = encodePack(objects);
         await this.env.OBJECTS.put(key, bytes);
         const pack = sql.exec<{ seq: number }>("INSERT INTO packs (key) VALUES (?) RETURNING seq", key).one().seq;
+        this.counts.sqliteRows += 1 + objects.length;
         objects.forEach((object, index) => {
           sql.exec("INSERT OR IGNORE INTO objects (id, pack, offset, length) VALUES (?, ?, ?, ?)", object.id, pack, offsets[index], object.bytes.length);
         });
       },
       readIndexed: (ids) => this.readIndexed(ids),
       publish: (changes) => {
+        this.counts.sqliteRows += changes.size;
         for (const [name, hash] of changes) {
           sql.exec("INSERT INTO refs (name, hash) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET hash = excluded.hash", name, buffer(hash));
         }
@@ -126,6 +128,7 @@ export class RepoObject extends DurableObject<Env> {
         sql.exec("INSERT INTO warm (objects) VALUES (?)", buffer(encodeWarm(objects)));
         sql.exec("DELETE FROM warm WHERE seq <= (SELECT MAX(seq) FROM warm) - ?", WARM_ROWS_MAX);
         this.counts.warmRows++;
+        this.counts.sqliteRows += 2;
       },
       mirror: (changes) => {
         if (this.env.MIRROR_REFS === "0") return;

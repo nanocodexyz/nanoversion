@@ -5,6 +5,7 @@
   "scripts": {
     "build": "sh build.sh",
     "bench": "sh build.sh && esbuild bench/lands.ts --bundle --platform=node --format=esm --outfile=build/lands.mjs && node build/lands.mjs",
+    "load": "esbuild bench/load.ts --bundle --platform=node --format=esm --outfile=build/load.mjs --log-level=warning && node build/load.mjs",
     "check": "tsc --noEmit",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"

@@ -23,10 +23,9 @@ export interface Held {
 
 export type Lookaside = (ids: string[]) => Promise<[string, Uint8Array][]>;
 
-const ADDRESSED = /^(blob|changeset|tree)\//;
 
-export function newContext(repo: string, cache: ObjectCache, refs: HostRefs, inflight: Held | null = null, lookaside: Lookaside | null = null): Context {
-  return { repo, cache, fetched: new Map(), absent: new Set(), pending: new Map(), inflight, index: null, lookaside, fresh: new Set(), refs, counters: counters() };
+export function newContext(repo: string, cache: ObjectCache, refs: HostRefs, inflight: Held | null = null): Context {
+  return { repo, cache, fetched: new Map(), absent: new Set(), pending: new Map(), inflight, index: null, fresh: new Set(), refs, counters: counters() };
 }
 
 export function objectKey(repo: string, id: string): string {
@@ -35,7 +34,6 @@ export function objectKey(repo: string, id: string): string {
 
 export async function fetchNeeds(bucket: Bucket, context: Context, needs: Need[]): Promise<void> {
   const started = Date.now();
-  const missing: string[] = [];
   let ids: string[] = [];
   for (const id of new Set(needs.map((need) => need.namespace + "/" + need.hex))) {
     if (context.fetched.has(id) || context.absent.has(id) || context.pending.has(id) || context.inflight?.has(id)) continue;
@@ -44,6 +42,7 @@ export async function fetchNeeds(bucket: Bucket, context: Context, needs: Need[]
     else ids.push(id);
   }
   if (context.index !== null && ids.length > 0) {
+    context.counters.lookasides++;
     const indexed = new Map(await context.index(ids));
     for (const [id, bytes] of indexed) {
       context.fetched.set(id, bytes);
@@ -57,8 +56,7 @@ export async function fetchNeeds(bucket: Bucket, context: Context, needs: Need[]
     const object = await bucket.get(objectKey(context.repo, id));
     context.counters.storeReads++;
     if (object === null) {
-      if (context.lookaside !== null && ADDRESSED.test(id)) missing.push(id);
-      else context.absent.add(id);
+      context.absent.add(id);
       return;
     }
     const bytes = new Uint8Array(await object.arrayBuffer());
@@ -67,19 +65,6 @@ export async function fetchNeeds(bucket: Bucket, context: Context, needs: Need[]
     context.counters.fetched++;
     context.counters.fetchedBytes += bytes.length;
   });
-  if (missing.length > 0 && context.lookaside !== null) {
-    context.counters.lookasides++;
-    const found = new Map(await context.lookaside(missing));
-    for (const id of missing) {
-      const bytes = found.get(id);
-      if (bytes === undefined) {
-        context.absent.add(id);
-        continue;
-      }
-      context.fetched.set(id, bytes);
-      context.cache.set(id, bytes);
-    }
-  }
   context.counters.storeReadMs += Date.now() - started;
 }
 
