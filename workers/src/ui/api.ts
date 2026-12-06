@@ -25,6 +25,7 @@ const SUMMARY_PATHS_MAX = 6;
 const MEMO_ENTRIES_MAX = 20000;
 const FETCH_PARALLEL_MAX = 16;
 const R2_LIST_REPOS_MAX = 1000;
+const HUB_CACHE_TTL_MS = 2000;
 const LADDER_STEP_CHANGESETS = 8;
 const BLAME_WARM_CHANGESETS_MAX = 1000;
 const LADDER_PROBES_MAX = 4096;
@@ -71,6 +72,11 @@ export interface BlameResult {
   changesets: Record<string, Summary>;
 }
 
+export interface RepoPresence {
+  exists: boolean;
+  hub: RepoRecord | null;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -80,7 +86,15 @@ export class ApiError extends Error {
   }
 }
 
+interface HubCacheEntry {
+  snapshot: HubSnapshot;
+  byName: Map<string, RepoRecord>;
+  atMs: number;
+}
+
 const memo = new Map<string, unknown>();
+let hubCache: HubCacheEntry | null = null;
+let hubInflight: Promise<HubCacheEntry> | null = null;
 
 function remember<T>(key: string, value: T): T {
   if (memo.size >= MEMO_ENTRIES_MAX) memo.delete(memo.keys().next().value as string);
@@ -159,6 +173,10 @@ export class Repo {
       await probe(chain[index]).catch(() => undefined);
     }
     return probe(id);
+  }
+
+  async ref(name: string): Promise<string | null> {
+    return decodeOptionHash(await this.proto("/v1/ref/" + encodeURIComponent(name)));
   }
 
   async refs(): Promise<{ name: string; id: string }[]> {
@@ -433,30 +451,71 @@ async function raw(request: Request, context: ExecutionContext, repo: Repo, id: 
   return response;
 }
 
-export async function hubSnapshot(env: UiEnv): Promise<HubSnapshot> {
+async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
+  const [hubData, r2Prefixes] = await Promise.all([
+    env.HUB
+      ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
+          .fetch("https://hub/hub/live")
+          .then(async (response) => (response.ok ? ((await response.json()) as HubSnapshot) : null))
+          .catch(() => null)
+      : Promise.resolve(null),
+    env.OBJECTS.list({ delimiter: "/", limit: R2_LIST_REPOS_MAX })
+      .then((objects) => objects.delimitedPrefixes)
+      .catch(() => [] as string[]),
+  ]);
   const listed = new Map<string, RepoRecord>();
   let feed: HubSnapshot["feed"] = [];
   let now = Date.now();
-  if (env.HUB) {
-    const response = await env.HUB.get(env.HUB.idFromName(HUB_NAME)).fetch("https://hub/hub/live");
-    if (response.ok) {
-      const data = (await response.json()) as HubSnapshot;
-      for (const repo of data.repos ?? []) listed.set(repo.name, repo);
-      feed = data.feed ?? [];
-      now = data.now ?? now;
+  if (hubData !== null) {
+    for (const repo of hubData.repos ?? []) listed.set(repo.name, repo);
+    feed = hubData.feed ?? [];
+    now = hubData.now ?? now;
+  }
+  for (const prefix of r2Prefixes) {
+    const name = prefix.replace(/\/$/, "");
+    if (REPO_NAME.test(name) && !listed.has(name)) {
+      listed.set(name, { name, heads: {}, lands: 0, updated: 0, last: null, rates: [] });
     }
   }
-  try {
-    const objects = await env.OBJECTS.list({ delimiter: "/", limit: R2_LIST_REPOS_MAX });
-    for (const prefix of objects.delimitedPrefixes) {
-      const name = prefix.replace(/\/$/, "");
-      if (REPO_NAME.test(name) && !listed.has(name)) {
-        listed.set(name, { name, heads: {}, lands: 0, updated: 0, last: null, rates: [] });
-      }
-    }
-  } catch {}
   const reposList = [...listed.values()].sort((left, right) => right.updated - left.updated || left.name.localeCompare(right.name));
-  return { type: "hello", repos: reposList, feed, now };
+  const entry: HubCacheEntry = { snapshot: { type: "hello", repos: reposList, feed, now }, byName: listed, atMs: Date.now() };
+  hubCache = entry;
+  return entry;
+}
+
+export async function hubSnapshot(env: UiEnv, maxAgeMs = 0): Promise<HubSnapshot> {
+  if (maxAgeMs > 0 && hubCache !== null && Date.now() - hubCache.atMs <= maxAgeMs) return hubCache.snapshot;
+  if (hubInflight !== null) return (await hubInflight).snapshot;
+  hubInflight = fetchHubSnapshot(env).finally(() => {
+    hubInflight = null;
+  });
+  return (await hubInflight).snapshot;
+}
+
+export async function lookupRepoPresence(env: UiEnv, repoName: string): Promise<RepoPresence> {
+  if (hubCache !== null && Date.now() - hubCache.atMs <= HUB_CACHE_TTL_MS) {
+    const cached = hubCache.byName.get(repoName);
+    if (cached !== undefined) return { exists: true, hub: cached };
+  }
+  if (!env.HUB) return { exists: true, hub: null };
+  const [hubRecord, hasR2] = await Promise.all([
+    env.HUB.get(env.HUB.idFromName(HUB_NAME))
+      .fetch("https://hub/hub/repo/" + encodeURIComponent(repoName))
+      .then(async (response) => {
+        if (response.ok) return (await response.json()) as RepoRecord;
+        await response.body?.cancel();
+        return null;
+      })
+      .catch(() => null),
+    env.OBJECTS.list({ prefix: repoName + "/", limit: 1 })
+      .then((listed) => listed.objects.length > 0 || listed.delimitedPrefixes.length > 0)
+      .catch(() => false),
+  ]);
+  if (hubRecord !== null) {
+    if (hubCache !== null) hubCache.byName.set(repoName, hubRecord);
+    return { exists: true, hub: hubRecord };
+  }
+  return { exists: hasR2, hub: null };
 }
 
 async function repos(env: UiEnv): Promise<Response> {

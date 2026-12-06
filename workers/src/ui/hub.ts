@@ -3,6 +3,7 @@ import { FEED_LANDS_MAX, FLUSH_INTERVAL_MS, type LandEvent, type LiveItem, PERSI
 const REPO_KEY_PREFIX = "repo/";
 const FEED_KEY = "feed";
 const HUB_FEED_MAX = FEED_LANDS_MAX * 2;
+const REPO_ROUTE_PREFIX = "/hub/repo/";
 
 export interface RepoRecord {
   name: string;
@@ -50,6 +51,17 @@ export class HubObject implements DurableObject {
       }
       return upgrade(this.state, request, () => hello);
     }
+    if (path.startsWith(REPO_ROUTE_PREFIX)) {
+      let name = path.slice(REPO_ROUTE_PREFIX.length);
+      try {
+        name = decodeURIComponent(name);
+      } catch {
+        return new Response("bad repo", { status: 400 });
+      }
+      const record = this.repos.get(name);
+      if (record === undefined) return new Response("not found", { status: 404 });
+      return Response.json(this.withRates(record, Date.now()), { headers: { "cache-control": "no-store" } });
+    }
     if (path === "/hub/list") return Response.json(this.list());
     if (path === "/hub/publish" && request.method === "POST") {
       this.publish((await request.json()) as LiveItem);
@@ -59,12 +71,15 @@ export class HubObject implements DurableObject {
   }
 
   private list(): RepoRecord[] {
-    return [...this.repos.values()].sort((left, right) => right.updated - left.updated).map((record) => this.withRates(record));
+    const now = Date.now();
+    return [...this.repos.values()]
+      .sort((left, right) => right.updated - left.updated || left.name.localeCompare(right.name))
+      .map((record) => this.withRates(record, now));
   }
 
-  private withRates(record: RepoRecord): RepoRecord {
+  private withRates(record: RepoRecord, now = Date.now()): RepoRecord {
     const ring = this.rings.get(record.name);
-    return { ...record, rates: ring === undefined ? [] : ring.values(Date.now()) };
+    return { ...record, rates: ring === undefined ? [] : ring.values(now) };
   }
 
   private publish(item: LiveItem): void {

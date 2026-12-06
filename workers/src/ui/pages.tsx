@@ -3,15 +3,27 @@ import { renderToReadableStream } from "react-dom/server";
 import { styles as siteStyles } from "nds/site";
 import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, Nav, Repo as RepoCard, type RepoItem, Repos, Row, Rows, Section, Sparkline, Stat, Stats, Stream, Time, Toolbar, ago, plural, rate } from "nds/swarm";
 import { CLIENT_SCRIPT, CRITICAL_CSS, FONT_HREF } from "./assets";
-import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, parallel, pathTarget } from "./api";
+import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
 import { highlightLinesHtml, isBinaryBytes, renderDiffHtml, renderFileHtml } from "./highlight";
 import { type HubSnapshot, type RepoRecord } from "./hub";
 import { type LandEvent, type Snapshot } from "./live";
 
 const FRAGMENT_HEADER = "x-nds-fragment";
 const TITLE_HEADER = "x-nds-title";
+const CACHED_AT_HEADER = "x-nv-cached-at";
+const CACHE_STATUS_HEADER = "x-nv-cache";
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const FRESH = "no-store";
+const SSR_FRESH_SECONDS = 2;
+const SSR_STALE_SECONDS = 30;
+const SSR_CACHE_SECONDS = SSR_FRESH_SECONDS + SSR_STALE_SECONDS;
+const SSR_CACHE_CONTROL = "public, max-age=" + SSR_FRESH_SECONDS + ", stale-while-revalidate=" + SSR_STALE_SECONDS;
+const SSR_STORE_CACHE_CONTROL = "public, max-age=" + SSR_CACHE_SECONDS;
+const SSR_REFRESHING_MAX = 256;
+const DEFAULT_VARY = FRAGMENT_HEADER + ", sec-ch-ua-mobile, user-agent";
+const HUB_REPOS_SSR_MAX = 24;
+const HUB_FEED_SSR_MAX = 12;
+const REPO_FEED_SSR_MAX = 24;
 const MOBILE_UA = /Mobile|Android|iPhone|iPod|Mobi/i;
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
 const README_NAME = /^readme(\.(md|markdown|txt|rst))?$/i;
@@ -23,6 +35,7 @@ const LOG_PAGE = 40;
 const HISTORY_PAGE = 60;
 const ASSET_VER = CLIENT_SCRIPT.slice(CLIENT_SCRIPT.lastIndexOf("-") + 1, CLIENT_SCRIPT.lastIndexOf(".")) || "1";
 const utf8 = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+const refreshing = new Set<string>();
 
 interface NavSpec {
   current: string;
@@ -90,13 +103,19 @@ function toLandItem(land: LandEvent, showRepo: boolean): LandItem {
   };
 }
 
+function activeRates(values: readonly number[] | undefined): readonly number[] {
+  if (!values || values.length === 0) return [];
+  for (let i = 0; i < values.length; i++) if (values[i] !== 0) return values;
+  return [];
+}
+
 function toRepoItem(record: RepoRecord): RepoItem {
   return {
     href: "/" + record.name,
     lands: record.lands,
     last: record.last ? { author: record.last.author, message: firstLine(record.last.message) } : null,
     name: record.name,
-    rates: record.rates ?? [],
+    rates: activeRates(record.rates),
     updated: record.updated,
   };
 }
@@ -114,21 +133,69 @@ function repoNav(repo: string, current: string, refName: string): NavSpec {
   };
 }
 
+function sortRefs(refs: { name: string; id: string }[]): { name: string; id: string }[] {
+  return [...refs].sort((left, right) => {
+    const rank = (name: string) => (name === "main" ? 0 : name === "master" ? 1 : 2);
+    const diff = rank(left.name) - rank(right.name);
+    return diff !== 0 ? diff : left.name.localeCompare(right.name);
+  });
+}
+
+function headsToRefs(heads: Record<string, string>): { name: string; id: string }[] {
+  const out: { name: string; id: string }[] = [];
+  for (const [name, id] of Object.entries(heads)) {
+    if (!name.startsWith("nv/")) out.push({ name, id });
+  }
+  return sortRefs(out);
+}
+
 function pickDefaultRef(refs: { name: string; id: string }[]): { name: string; id: string } | null {
   return refs.find((r) => r.name === "main") ?? refs.find((r) => r.name === "master") ?? refs[0] ?? null;
 }
 
-async function resolveRef(repo: Repo, rest: string[]): Promise<ResolvedRef> {
-  const refs = await repo.refs();
+function pickDefaultRefName(heads: Record<string, string> | undefined): string {
+  if (!heads) return "main";
+  const found = pickDefaultRef(headsToRefs(heads));
+  return found ? found.name : "main";
+}
+
+async function resolveRef(env: UiEnv, repo: Repo, rest: string[]): Promise<ResolvedRef> {
+  if (rest.length > 0 && HEX.test(rest[0])) {
+    return { ref: null, id: rest[0], path: rest.slice(1).join("/"), rev: rest[0] };
+  }
+  const presence = await lookupRepoPresence(env, repo.name);
+  if (!presence.exists) {
+    throw new ApiError(404, rest.length === 0 ? "repository has no refs" : "no ref or changeset named " + rest[0]);
+  }
   if (rest.length === 0) {
+    const preferred = pickDefaultRefName(presence.hub?.heads);
+    const preferredId = await repo.ref(preferred).catch(() => null);
+    if (preferredId !== null) return { ref: preferred, id: preferredId, path: "", rev: preferred };
+    if (preferred !== "main") {
+      const mainId = await repo.ref("main").catch(() => null);
+      if (mainId !== null) return { ref: "main", id: mainId, path: "", rev: "main" };
+    }
+    const refs = await repo.refs();
     const def = pickDefaultRef(refs);
     if (!def) throw new ApiError(404, "repository has no refs");
     return { ref: def.name, id: def.id, path: "", rev: def.name };
   }
-  if (HEX.test(rest[0])) {
-    return { ref: null, id: rest[0], path: rest.slice(1).join("/"), rev: rest[0] };
+  const direct = await repo.ref(rest[0]).catch(() => null);
+  if (direct !== null) return { ref: rest[0], id: direct, path: rest.slice(1).join("/"), rev: rest[0] };
+  if (rest.length > 1 && presence.hub !== null) {
+    const hubNames = Object.keys(presence.hub.heads)
+      .filter((name) => !name.startsWith("nv/"))
+      .sort((a, b) => b.length - a.length || a.localeCompare(b));
+    for (const candidate of hubNames) {
+      const segs = candidate.split("/");
+      if (segs.length <= rest.length && segs.every((seg, i) => rest[i] === seg)) {
+        const id = await repo.ref(candidate).catch(() => null);
+        if (id !== null) return { ref: candidate, id, path: rest.slice(segs.length).join("/"), rev: candidate };
+      }
+    }
   }
-  const sorted = [...refs].sort((a, b) => b.name.length - a.name.length);
+  const refs = await repo.refs();
+  const sorted = [...refs].sort((a, b) => b.name.length - a.name.length || a.name.localeCompare(b.name));
   for (const candidate of sorted) {
     const segs = candidate.name.split("/");
     if (segs.length <= rest.length && segs.every((seg, i) => rest[i] === seg)) {
@@ -157,13 +224,123 @@ function combineRates(repos: RepoRecord[]): number[] {
   return out;
 }
 
+function isMobileDevice(request: Request): boolean {
+  const chMobile = request.headers.get("sec-ch-ua-mobile");
+  if (chMobile === "?1") return true;
+  if (chMobile === "?0") return false;
+  return MOBILE_UA.test(request.headers.get("user-agent") ?? "");
+}
+
 function detectDiffView(request: Request, url: URL): { view: "unified" | "split"; explicit: boolean } {
   const param = url.searchParams.get("view");
   if (param === "unified" || param === "split") return { view: param, explicit: true };
-  const chMobile = request.headers.get("sec-ch-ua-mobile");
-  if (chMobile === "?1") return { view: "unified", explicit: false };
-  const ua = request.headers.get("user-agent") ?? "";
-  return { view: MOBILE_UA.test(ua) ? "unified" : "split", explicit: false };
+  return { view: isMobileDevice(request) ? "unified" : "split", explicit: false };
+}
+
+function ssrCacheKey(url: URL, isFragment: boolean, isMobile: boolean): Request {
+  const key = new URL(url.origin + "/__ssr" + url.pathname);
+  const params = new URLSearchParams(url.search);
+  params.set("__frag", isFragment ? "1" : "0");
+  params.set("__dev", isMobile ? "m" : "d");
+  params.set("__v", ASSET_VER);
+  key.search = params.toString();
+  return new Request(key.toString(), { method: "GET" });
+}
+
+function buildStoredResponse(response: Response, body: ReadableStream<Uint8Array> | null, storeCacheControl: string, cachedAtMs: number): Response {
+  const headers = new Headers(response.headers);
+  headers.delete("vary");
+  headers.delete("set-cookie");
+  headers.delete(CACHE_STATUS_HEADER);
+  headers.set("cache-control", storeCacheControl);
+  if (cachedAtMs > 0) headers.set(CACHED_AT_HEADER, String(cachedAtMs));
+  return new Response(body, { status: response.status, headers });
+}
+
+function buildClientHitResponse(hit: Response, isHead: boolean, cacheControl: string, vary: string, statusTag: string): Response {
+  const headers = new Headers(hit.headers);
+  headers.delete(CACHED_AT_HEADER);
+  headers.set("cache-control", cacheControl);
+  headers.set("vary", vary);
+  headers.set(CACHE_STATUS_HEADER, statusTag);
+  if (isHead) {
+    void hit.body?.cancel();
+    return new Response(null, { status: hit.status, headers });
+  }
+  return new Response(hit.body, { status: hit.status, headers });
+}
+
+async function serveCachedSsr(
+  request: Request,
+  context: ExecutionContext,
+  url: URL,
+  isFragment: boolean,
+  immutable: boolean,
+  vary: string,
+  render: () => Promise<Response>,
+): Promise<Response> {
+  const canCache = !request.headers.has("authorization");
+  const isHead = request.method === "HEAD";
+  if (!canCache) {
+    const response = await render();
+    if (isHead) {
+      void response.body?.cancel();
+      return new Response(null, { status: response.status, headers: response.headers });
+    }
+    return response;
+  }
+  const edge = caches.default;
+  const cacheKey = ssrCacheKey(url, isFragment, isMobileDevice(request));
+  const clientCacheControl = immutable ? IMMUTABLE : SSR_CACHE_CONTROL;
+  const storeCacheControl = immutable ? IMMUTABLE : SSR_STORE_CACHE_CONTROL;
+  const hit = await edge.match(cacheKey);
+  if (hit) {
+    if (immutable) return buildClientHitResponse(hit, isHead, clientCacheControl, vary, "edge");
+    const cachedAtMs = Number(hit.headers.get(CACHED_AT_HEADER) ?? "0");
+    const ageMs = Date.now() - cachedAtMs;
+    if (cachedAtMs > 0 && ageMs <= SSR_FRESH_SECONDS * 1000) {
+      return buildClientHitResponse(hit, isHead, clientCacheControl, vary, "edge");
+    }
+    if (cachedAtMs > 0 && ageMs <= SSR_CACHE_SECONDS * 1000) {
+      if (!refreshing.has(cacheKey.url) && refreshing.size < SSR_REFRESHING_MAX) {
+        refreshing.add(cacheKey.url);
+        context.waitUntil(
+          new Promise<void>((resolve) => setTimeout(resolve, 0))
+            .then(() => render())
+            .then((fresh) => {
+              if (fresh.status !== 200 || fresh.body === null) return fresh.body?.cancel();
+              return edge.put(cacheKey, buildStoredResponse(fresh, fresh.body, storeCacheControl, Date.now()));
+            })
+            .catch(() => undefined)
+            .finally(() => {
+              refreshing.delete(cacheKey.url);
+            }),
+        );
+      }
+      return buildClientHitResponse(hit, isHead, clientCacheControl, vary, "stale");
+    }
+    void hit.body?.cancel();
+  }
+  const response = await render();
+  const headers = new Headers(response.headers);
+  headers.set("cache-control", response.status === 200 ? clientCacheControl : FRESH);
+  headers.set("vary", vary);
+  headers.set(CACHE_STATUS_HEADER, "miss");
+  if (response.status !== 200 || response.body === null) {
+    if (isHead) {
+      void response.body?.cancel();
+      return new Response(null, { status: response.status, headers });
+    }
+    return new Response(response.body, { status: response.status, headers });
+  }
+  const storedAtMs = immutable ? 0 : Date.now();
+  if (isHead) {
+    context.waitUntil(edge.put(cacheKey, buildStoredResponse(response, response.body, storeCacheControl, storedAtMs)).catch(() => undefined));
+    return new Response(null, { status: response.status, headers });
+  }
+  const [clientBody, cacheBody] = response.body.tee();
+  context.waitUntil(edge.put(cacheKey, buildStoredResponse(response, cacheBody, storeCacheControl, storedAtMs)).catch(() => undefined));
+  return new Response(clientBody, { status: response.status, headers });
 }
 
 function PageBox(props: { meta: PageMeta; children: ReactNode }) {
@@ -255,27 +432,30 @@ function RepoTemplate(props: { now: number }) {
 function HubView(props: { snapshot: HubSnapshot }) {
   const { snapshot } = props;
   const now = snapshot.now;
+  const totalRepos = snapshot.repos.length;
+  const visibleRepos = snapshot.repos.slice(0, HUB_REPOS_SSR_MAX);
   const totalLands = snapshot.repos.reduce((sum, r) => sum + r.lands, 0);
   const globalSeries = combineRates(snapshot.repos);
-  const recent = [...snapshot.feed].reverse();
+  const recent = snapshot.feed.slice(-HUB_FEED_SSR_MAX).reverse();
+  const reposMeta = totalRepos > visibleRepos.length ? "top " + visibleRepos.length + " of " + plural(totalRepos, "repo") : plural(totalRepos, "repo");
   return (
     <>
       <Stats>
-        <Stat label="Repositories" slot="repos" value={snapshot.repos.length.toLocaleString("en-US")} />
+        <Stat label="Repositories" slot="repos" value={totalRepos.toLocaleString("en-US")} />
         <Stat label="Total lands" slot="lands" value={totalLands.toLocaleString("en-US")} />
         <Stat label="Lands / s" slot="rate" tone="agent" value={rate(avgRate(globalSeries))}>
           <Sparkline label="global lands per second" slot="spark" values={globalSeries} />
         </Stat>
         <Stat label="Stream" tone="accent" value="live" />
       </Stats>
-      <Section title="Repositories" meta={plural(snapshot.repos.length, "repo")}>
+      <Section title="Repositories" meta={reposMeta}>
         <Repos>
-          {snapshot.repos.length === 0 ? (
+          {visibleRepos.length === 0 ? (
             <li data-empty="" style={{ listStyle: "none" }}>
               <Empty>No repositories yet. Push with nv write to start streaming.</Empty>
             </li>
           ) : (
-            snapshot.repos.map((record) => (
+            visibleRepos.map((record) => (
               <div key={record.name} data-lands={record.lands} style={{ display: "contents" }}>
                 <RepoCard repo={toRepoItem(record)} now={now} />
               </div>
@@ -311,8 +491,8 @@ function RepoLiveView(props: { repo: string; snapshot: Snapshot; refs: { name: s
   const rebasedPerMin = snapshot.series.rebased.reduce((a, b) => a + b, 0);
   const conflictsPerMin = snapshot.series.conflicts.reduce((a, b) => a + b, 0);
   const rebasedPct = landsPerMin > 0 ? Math.round((rebasedPerMin / landsPerMin) * 100) + "%" : "0%";
-  const recent = [...snapshot.feed].reverse();
-  const heads = refs.length > 0 ? refs : Object.entries(snapshot.heads).map(([name, id]) => ({ name, id }));
+  const recent = snapshot.feed.slice(-REPO_FEED_SSR_MAX).reverse();
+  const heads = refs.length > 0 ? refs : headsToRefs(snapshot.heads);
   return (
     <>
       <Stats>
@@ -344,7 +524,7 @@ function RepoLiveView(props: { repo: string; snapshot: Snapshot; refs: { name: s
         <Stream name="lands">
           {recent.length === 0 ? (
             <li data-empty="" style={{ listStyle: "none" }}>
-              <Empty>No lands recorded yet for {repo}.</Empty>
+              <Empty>{"No lands recorded yet for " + repo + "."}</Empty>
             </li>
           ) : (
             recent.map((land) => (
@@ -816,10 +996,21 @@ async function streamHtml(
   return new Response(stream, { status, headers });
 }
 
+function emptyRepoSnapshot(repoName: string, now: number): Snapshot {
+  return {
+    type: "hello",
+    repo: repoName,
+    heads: {},
+    feed: [],
+    series: { lands: [], rebased: [], conflicts: [], refused: [] },
+    agents: 0,
+    now,
+  };
+}
+
 export async function handlePage(request: Request, env: UiEnv, context: ExecutionContext, inner: Inner): Promise<Response> {
   const url = new URL(request.url);
   const isFragment = request.headers.get(FRAGMENT_HEADER) === "1";
-  const now = Date.now();
   const parts = url.pathname.split("/").filter(Boolean).map((segment) => {
     try {
       return decodeURIComponent(segment);
@@ -830,17 +1021,19 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
 
   try {
     if (parts.length === 0) {
-      const snapshot = await hubSnapshot(env);
-      const globalSeries = combineRates(snapshot.repos);
-      const meta: PageMeta = {
-        title: "nanoversion",
-        crumbs: [],
-        nav: null,
-        livePath: "/api/live",
-        mode: "hub",
-        series: JSON.stringify(globalSeries),
-      };
-      return streamHtml(<HubView snapshot={snapshot} />, meta, isFragment, 200, FRESH);
+      return await serveCachedSsr(request, context, url, isFragment, false, DEFAULT_VARY, async () => {
+        const snapshot = await hubSnapshot(env, 0);
+        const globalSeries = combineRates(snapshot.repos);
+        const meta: PageMeta = {
+          title: "nanoversion",
+          crumbs: [],
+          nav: null,
+          livePath: "/api/live",
+          mode: "hub",
+          series: JSON.stringify(globalSeries),
+        };
+        return streamHtml(<HubView snapshot={snapshot} />, meta, isFragment, 200, SSR_CACHE_CONTROL);
+      });
     }
 
     const repoName = parts[0];
@@ -850,149 +1043,191 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
     const rest = parts.slice(2);
 
     if (view === "live" || view === "activity") {
-      const stub = env.REPOS.get(env.REPOS.idFromName(repoName));
-      const [liveResp, refs] = await Promise.all([
-        stub.fetch(new Request(url.origin + "/" + repoName + "/v1/ui/live")),
-        repo.refs().catch(() => [] as { name: string; id: string }[]),
-      ]);
-      const snapshot: Snapshot = liveResp.ok
-        ? ((await liveResp.json()) as Snapshot)
-        : { type: "hello", repo: repoName, heads: {}, feed: [], series: { lands: [], rebased: [], conflicts: [], refused: [] }, agents: 0, now };
-      const defRef = pickDefaultRef(refs)?.name ?? Object.keys(snapshot.heads)[0] ?? "main";
-      const meta: PageMeta = {
-        title: repoName + " · nanoversion",
-        crumbs: [{ href: "/" + repoName, label: repoName }],
-        nav: repoNav(repoName, "/" + repoName, defRef),
-        livePath: "/api/r/" + repoName + "/live",
-        mode: "repo",
-        series: JSON.stringify(snapshot.series),
-      };
-      return streamHtml(<RepoLiveView repo={repoName} snapshot={snapshot} refs={refs} />, meta, isFragment, 200, FRESH);
+      return await serveCachedSsr(request, context, url, isFragment, false, DEFAULT_VARY, async () => {
+        const now = Date.now();
+        const presence = await lookupRepoPresence(env, repoName);
+        let snapshot = emptyRepoSnapshot(repoName, now);
+        const mergedHeads: Record<string, string> = {};
+        if (presence.hub !== null) Object.assign(mergedHeads, presence.hub.heads);
+        if (presence.exists) {
+          const stub = env.REPOS.get(env.REPOS.idFromName(repoName));
+          const liveResp = await stub.fetch(new Request(url.origin + "/" + repoName + "/v1/ui/live")).catch(() => null);
+          if (liveResp !== null && liveResp.ok) {
+            snapshot = (await liveResp.json()) as Snapshot;
+            Object.assign(mergedHeads, snapshot.heads);
+          } else {
+            await liveResp?.body?.cancel();
+          }
+          if (Object.keys(mergedHeads).length === 0) {
+            const mainId = await repo.ref("main").catch(() => null);
+            if (mainId !== null) mergedHeads.main = mainId;
+          }
+        }
+        const refs = headsToRefs(mergedHeads);
+        const defRef = pickDefaultRef(refs)?.name ?? "main";
+        const meta: PageMeta = {
+          title: repoName + " · nanoversion",
+          crumbs: [{ href: "/" + repoName, label: repoName }],
+          nav: repoNav(repoName, "/" + repoName, defRef),
+          livePath: "/api/r/" + repoName + "/live",
+          mode: "repo",
+          series: JSON.stringify(snapshot.series),
+        };
+        return streamHtml(<RepoLiveView repo={repoName} snapshot={snapshot} refs={refs} />, meta, isFragment, 200, SSR_CACHE_CONTROL);
+      });
     }
 
     if (view === "changeset") {
       const id = rest[0] ?? "";
       if (!HEX.test(id)) throw new ApiError(400, "invalid changeset id");
       const { view: diffView, explicit } = detectDiffView(request, url);
-      const edge = caches.default;
-      const cacheKey = new Request(
-        url.origin + "/__ssr/changeset/" + repoName + "/" + id + "?view=" + diffView + "&frag=" + (isFragment ? "1" : "0") + "&v=" + ASSET_VER,
-      );
-      const hit = await edge.match(cacheKey);
-      if (hit) {
-        const headers = new Headers(hit.headers);
-        headers.set("x-nv-cache", "edge");
-        return new Response(hit.body, { status: hit.status, headers });
-      }
-      const [diff, refs] = await Promise.all([diffData(repo, id), repo.refs().catch(() => [] as { name: string; id: string }[])]);
-      const defRef = pickDefaultRef(refs)?.name ?? "main";
-      const diffsPromise = renderDiffFiles(repo, diff.files, diffView);
-      const rendered = isFragment ? await diffsPromise : diffsPromise;
-      const meta: PageMeta = {
-        title: shortId(id) + " · " + repoName + " · nanoversion",
-        crumbs: [
-          { href: "/" + repoName, label: repoName },
-          { href: "/" + repoName + "/changeset/" + id, label: shortId(id) },
-        ],
-        nav: repoNav(repoName, "/" + repoName + "/commits/" + pathTarget(defRef), defRef),
-        livePath: "/api/r/" + repoName + "/live",
-        mode: "static",
-      };
-      const varyExtra: Record<string, string> = explicit ? {} : { vary: "sec-ch-ua-mobile, user-agent" };
-      const response = await streamHtml(
-        <ChangesetView repo={repoName} diff={diff} view={diffView} rendered={rendered} now={now} />,
-        meta,
-        isFragment,
-        200,
-        IMMUTABLE,
-        varyExtra,
-      );
-      if (response.body) {
-        const [clientBody, cacheBody] = response.body.tee();
-        context.waitUntil(edge.put(cacheKey, new Response(cacheBody, { status: response.status, headers: response.headers })));
-        return new Response(clientBody, { status: response.status, headers: response.headers });
-      }
-      return response;
+      const vary = explicit ? FRAGMENT_HEADER : DEFAULT_VARY;
+      return await serveCachedSsr(request, context, url, isFragment, true, vary, async () => {
+        const now = Date.now();
+        const [diff, presence] = await Promise.all([diffData(repo, id), lookupRepoPresence(env, repoName)]);
+        const defRef = pickDefaultRefName(presence.hub?.heads);
+        const diffsPromise = renderDiffFiles(repo, diff.files, diffView);
+        const rendered = isFragment ? await diffsPromise : diffsPromise;
+        const meta: PageMeta = {
+          title: shortId(id) + " · " + repoName + " · nanoversion",
+          crumbs: [
+            { href: "/" + repoName, label: repoName },
+            { href: "/" + repoName + "/changeset/" + id, label: shortId(id) },
+          ],
+          nav: repoNav(repoName, "/" + repoName + "/commits/" + pathTarget(defRef), defRef),
+          livePath: "/api/r/" + repoName + "/live",
+          mode: "static",
+        };
+        return streamHtml(<ChangesetView repo={repoName} diff={diff} view={diffView} rendered={rendered} now={now} />, meta, isFragment, 200, IMMUTABLE);
+      });
     }
 
     if (view === "refs") {
-      const refs = await repo.refs();
-      const defRef = pickDefaultRef(refs)?.name ?? "main";
-      const meta: PageMeta = {
-        title: "Refs · " + repoName + " · nanoversion",
-        crumbs: [
-          { href: "/" + repoName, label: repoName },
-          { href: "/" + repoName + "/refs", label: "refs" },
-        ],
-        nav: repoNav(repoName, "/" + repoName + "/refs", defRef),
-        livePath: "/api/r/" + repoName + "/live",
-        mode: "static",
-      };
-      return streamHtml(<RefsView repo={repoName} refs={refs} />, meta, isFragment, 200, FRESH);
+      return await serveCachedSsr(request, context, url, isFragment, false, DEFAULT_VARY, async () => {
+        const presence = await lookupRepoPresence(env, repoName);
+        let refs: { name: string; id: string }[] = [];
+        if (presence.exists) {
+          const mergedHeads: Record<string, string> = {};
+          if (presence.hub !== null) Object.assign(mergedHeads, presence.hub.heads);
+          const stub = env.REPOS.get(env.REPOS.idFromName(repoName));
+          const liveResp = await stub.fetch(new Request(url.origin + "/" + repoName + "/v1/ui/live")).catch(() => null);
+          if (liveResp !== null && liveResp.ok) {
+            const snap = (await liveResp.json()) as Snapshot;
+            Object.assign(mergedHeads, snap.heads);
+          } else {
+            await liveResp?.body?.cancel();
+          }
+          refs = headsToRefs(mergedHeads);
+          if (refs.length === 0) refs = sortRefs(await repo.refs().catch(() => []));
+        }
+        const defRef = pickDefaultRef(refs)?.name ?? "main";
+        const meta: PageMeta = {
+          title: "Refs · " + repoName + " · nanoversion",
+          crumbs: [
+            { href: "/" + repoName, label: repoName },
+            { href: "/" + repoName + "/refs", label: "refs" },
+          ],
+          nav: repoNav(repoName, "/" + repoName + "/refs", defRef),
+          livePath: "/api/r/" + repoName + "/live",
+          mode: "static",
+        };
+        return streamHtml(<RefsView repo={repoName} refs={refs} />, meta, isFragment, 200, SSR_CACHE_CONTROL);
+      });
     }
 
     if (view === "commits") {
-      const resolved = await resolveRef(repo, rest);
-      const cursorParam = url.searchParams.get("cursor") ?? url.searchParams.get("before");
-      const startId = cursorParam && HEX.test(cursorParam) ? cursorParam : resolved.id;
-      const log = await logData(repo, startId, LOG_PAGE);
-      const navRef = resolved.ref ?? "main";
-      const meta: PageMeta = {
-        title: "Commits · " + resolved.rev + " · " + repoName + " · nanoversion",
-        crumbs: [
-          { href: "/" + repoName, label: repoName },
-          { href: "/" + repoName + "/commits/" + pathTarget(resolved.rev), label: "commits" },
-        ],
-        nav: repoNav(repoName, "/" + repoName + "/commits/" + pathTarget(navRef), navRef),
-        livePath: "/api/r/" + repoName + "/live",
-        mode: "static",
-      };
-      const cache = resolved.ref === null ? IMMUTABLE : FRESH;
-      return streamHtml(<CommitsView repo={repoName} title={"Commits on " + resolved.rev} rev={resolved.rev} path="" log={log} now={now} />, meta, isFragment, 200, cache);
+      const immutable = rest.length > 0 && HEX.test(rest[0]);
+      return await serveCachedSsr(request, context, url, isFragment, immutable, DEFAULT_VARY, async () => {
+        const now = Date.now();
+        const resolved = await resolveRef(env, repo, rest);
+        const cursorParam = url.searchParams.get("cursor") ?? url.searchParams.get("before");
+        const startId = cursorParam && HEX.test(cursorParam) ? cursorParam : resolved.id;
+        const log = await logData(repo, startId, LOG_PAGE);
+        const navRef = resolved.ref ?? "main";
+        const meta: PageMeta = {
+          title: "Commits · " + resolved.rev + " · " + repoName + " · nanoversion",
+          crumbs: [
+            { href: "/" + repoName, label: repoName },
+            { href: "/" + repoName + "/commits/" + pathTarget(resolved.rev), label: "commits" },
+          ],
+          nav: repoNav(repoName, "/" + repoName + "/commits/" + pathTarget(navRef), navRef),
+          livePath: "/api/r/" + repoName + "/live",
+          mode: "static",
+        };
+        const cache = resolved.ref === null ? IMMUTABLE : SSR_CACHE_CONTROL;
+        return streamHtml(<CommitsView repo={repoName} title={"Commits on " + resolved.rev} rev={resolved.rev} path="" log={log} now={now} />, meta, isFragment, 200, cache);
+      });
     }
 
     if (view === "history") {
-      const resolved = await resolveRef(repo, rest);
-      const log = await historyData(repo, resolved.id, resolved.path, HISTORY_PAGE);
-      const navRef = resolved.ref ?? "main";
-      const meta: PageMeta = {
-        title: "History · " + (resolved.path || resolved.rev) + " · " + repoName + " · nanoversion",
-        crumbs: [
-          { href: "/" + repoName, label: repoName },
-          { href: "/" + repoName + "/history/" + pathTarget(resolved.rev) + (resolved.path ? "/" + pathTarget(resolved.path) : ""), label: "history" },
-        ],
-        nav: repoNav(repoName, "/" + repoName + "/commits/" + pathTarget(navRef), navRef),
-        livePath: "/api/r/" + repoName + "/live",
-        mode: "static",
-      };
-      const cache = resolved.ref === null ? IMMUTABLE : FRESH;
-      return streamHtml(
-        <CommitsView repo={repoName} title={"History of " + (resolved.path || resolved.rev)} rev={resolved.rev} path={resolved.path} log={log} now={now} />,
-        meta,
-        isFragment,
-        200,
-        cache,
-      );
+      const immutable = rest.length > 0 && HEX.test(rest[0]);
+      return await serveCachedSsr(request, context, url, isFragment, immutable, DEFAULT_VARY, async () => {
+        const now = Date.now();
+        const resolved = await resolveRef(env, repo, rest);
+        const log = await historyData(repo, resolved.id, resolved.path, HISTORY_PAGE);
+        const navRef = resolved.ref ?? "main";
+        const meta: PageMeta = {
+          title: "History · " + (resolved.path || resolved.rev) + " · " + repoName + " · nanoversion",
+          crumbs: [
+            { href: "/" + repoName, label: repoName },
+            { href: "/" + repoName + "/history/" + pathTarget(resolved.rev) + (resolved.path ? "/" + pathTarget(resolved.path) : ""), label: "history" },
+          ],
+          nav: repoNav(repoName, "/" + repoName + "/commits/" + pathTarget(navRef), navRef),
+          livePath: "/api/r/" + repoName + "/live",
+          mode: "static",
+        };
+        const cache = resolved.ref === null ? IMMUTABLE : SSR_CACHE_CONTROL;
+        return streamHtml(
+          <CommitsView repo={repoName} title={"History of " + (resolved.path || resolved.rev)} rev={resolved.rev} path={resolved.path} log={log} now={now} />,
+          meta,
+          isFragment,
+          200,
+          cache,
+        );
+      });
     }
 
     if (view === "tree" || view === "blob") {
-      const resolved = await resolveRef(repo, rest);
-      const located = await entryData(repo, resolved.id, resolved.path);
-      const navRef = resolved.ref ?? "main";
-      const cache = resolved.ref === null ? IMMUTABLE : FRESH;
-      if (located.kind === "dir") {
-        const head = await repo.changeset(resolved.id);
-        const readmeEntry = located.entries.find((e) => e.kind !== "dir" && README_NAME.test(e.name) && e.bytes <= 256 * 1024);
-        let readme: { name: string; html: string; lines: number } | null = null;
-        if (readmeEntry) {
-          const bytes = await repo.blob(readmeEntry.hash);
-          if (!isBinaryBytes(bytes)) {
-            const text = utf8.decode(bytes);
-            readme = { name: readmeEntry.name, html: await renderFileHtml(readmeEntry.name, text), lines: text.split("\n").length };
+      const immutable = rest.length > 0 && HEX.test(rest[0]);
+      return await serveCachedSsr(request, context, url, isFragment, immutable, DEFAULT_VARY, async () => {
+        const now = Date.now();
+        const resolved = await resolveRef(env, repo, rest);
+        const located = await entryData(repo, resolved.id, resolved.path);
+        const navRef = resolved.ref ?? "main";
+        const cache = resolved.ref === null ? IMMUTABLE : SSR_CACHE_CONTROL;
+        if (located.kind === "dir") {
+          const head = await repo.changeset(resolved.id);
+          const readmeEntry = located.entries.find((e) => e.kind !== "dir" && README_NAME.test(e.name) && e.bytes <= 256 * 1024);
+          let readme: { name: string; html: string; lines: number } | null = null;
+          if (readmeEntry) {
+            const bytes = await repo.blob(readmeEntry.hash);
+            if (!isBinaryBytes(bytes)) {
+              const text = utf8.decode(bytes);
+              readme = { name: readmeEntry.name, html: await renderFileHtml(readmeEntry.name, text), lines: text.split("\n").length };
+            }
           }
+          const meta: PageMeta = {
+            title: (resolved.path ? resolved.path + " · " : "") + repoName + " · nanoversion",
+            crumbs: [
+              { href: "/" + repoName, label: repoName },
+              { href: "/" + repoName + "/tree/" + pathTarget(resolved.rev), label: resolved.rev },
+            ],
+            nav: repoNav(repoName, "/" + repoName + "/tree/" + pathTarget(navRef), navRef),
+            livePath: "/api/r/" + repoName + "/live",
+            mode: "static",
+          };
+          return streamHtml(
+            <TreeView repo={repoName} resolved={resolved} dir={located} head={{ id: head.id, parents: head.parents, author: head.author, message: head.message, time: head.time, files: head.changes.length, paths: [] }} readme={readme} now={now} />,
+            meta,
+            isFragment,
+            200,
+            cache,
+          );
         }
+        const blobPromise = renderBlobContent(repo, resolved.id, resolved.path, located);
+        const rendered = isFragment ? await blobPromise : blobPromise;
         const meta: PageMeta = {
-          title: (resolved.path ? resolved.path + " · " : "") + repoName + " · nanoversion",
+          title: resolved.path + " · " + repoName + " · nanoversion",
           crumbs: [
             { href: "/" + repoName, label: repoName },
             { href: "/" + repoName + "/tree/" + pathTarget(resolved.rev), label: resolved.rev },
@@ -1001,51 +1236,36 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
           livePath: "/api/r/" + repoName + "/live",
           mode: "static",
         };
-        return streamHtml(
-          <TreeView repo={repoName} resolved={resolved} dir={located} head={{ id: head.id, parents: head.parents, author: head.author, message: head.message, time: head.time, files: head.changes.length, paths: [] }} readme={readme} now={now} />,
-          meta,
-          isFragment,
-          200,
-          cache,
-        );
-      }
-      const blobPromise = renderBlobContent(repo, resolved.id, resolved.path, located);
-      const rendered = isFragment ? await blobPromise : blobPromise;
-      const meta: PageMeta = {
-        title: resolved.path + " · " + repoName + " · nanoversion",
-        crumbs: [
-          { href: "/" + repoName, label: repoName },
-          { href: "/" + repoName + "/tree/" + pathTarget(resolved.rev), label: resolved.rev },
-        ],
-        nav: repoNav(repoName, "/" + repoName + "/tree/" + pathTarget(navRef), navRef),
-        livePath: "/api/r/" + repoName + "/live",
-        mode: "static",
-      };
-      return streamHtml(<BlobView repo={repoName} resolved={resolved} file={located} rendered={rendered} />, meta, isFragment, 200, cache);
+        return streamHtml(<BlobView repo={repoName} resolved={resolved} file={located} rendered={rendered} />, meta, isFragment, 200, cache);
+      });
     }
 
     if (view === "blame") {
-      const resolved = await resolveRef(repo, rest);
-      if (resolved.path === "") throw new ApiError(400, "blame requires a file path");
-      const located = await entryData(repo, resolved.id, resolved.path);
-      if (located.kind === "dir") throw new ApiError(400, "cannot blame a directory");
-      const [blame, bytes] = await Promise.all([blameData(repo, resolved.id, resolved.path), repo.blob(located.hash)]);
-      if (isBinaryBytes(bytes)) throw new ApiError(400, "cannot blame a binary file");
-      const text = utf8.decode(bytes);
-      const lines = highlightLinesHtml(resolved.path, text);
-      const navRef = resolved.ref ?? "main";
-      const meta: PageMeta = {
-        title: "Blame · " + resolved.path + " · " + repoName + " · nanoversion",
-        crumbs: [
-          { href: "/" + repoName, label: repoName },
-          { href: "/" + repoName + "/blame/" + pathTarget(resolved.rev) + "/" + pathTarget(resolved.path), label: "blame" },
-        ],
-        nav: repoNav(repoName, "/" + repoName + "/tree/" + pathTarget(navRef), navRef),
-        livePath: "/api/r/" + repoName + "/live",
-        mode: "static",
-      };
-      const cache = resolved.ref === null ? IMMUTABLE : FRESH;
-      return streamHtml(<BlameView repo={repoName} resolved={resolved} blame={blame} lines={lines} now={now} />, meta, isFragment, 200, cache);
+      const immutable = rest.length > 0 && HEX.test(rest[0]);
+      return await serveCachedSsr(request, context, url, isFragment, immutable, DEFAULT_VARY, async () => {
+        const now = Date.now();
+        const resolved = await resolveRef(env, repo, rest);
+        if (resolved.path === "") throw new ApiError(400, "blame requires a file path");
+        const located = await entryData(repo, resolved.id, resolved.path);
+        if (located.kind === "dir") throw new ApiError(400, "cannot blame a directory");
+        const [blame, bytes] = await Promise.all([blameData(repo, resolved.id, resolved.path), repo.blob(located.hash)]);
+        if (isBinaryBytes(bytes)) throw new ApiError(400, "cannot blame a binary file");
+        const text = utf8.decode(bytes);
+        const lines = highlightLinesHtml(resolved.path, text);
+        const navRef = resolved.ref ?? "main";
+        const meta: PageMeta = {
+          title: "Blame · " + resolved.path + " · " + repoName + " · nanoversion",
+          crumbs: [
+            { href: "/" + repoName, label: repoName },
+            { href: "/" + repoName + "/blame/" + pathTarget(resolved.rev) + "/" + pathTarget(resolved.path), label: "blame" },
+          ],
+          nav: repoNav(repoName, "/" + repoName + "/tree/" + pathTarget(navRef), navRef),
+          livePath: "/api/r/" + repoName + "/live",
+          mode: "static",
+        };
+        const cache = resolved.ref === null ? IMMUTABLE : SSR_CACHE_CONTROL;
+        return streamHtml(<BlameView repo={repoName} resolved={resolved} blame={blame} lines={lines} now={now} />, meta, isFragment, 200, cache);
+      });
     }
 
     throw new ApiError(404, "no page " + view);
