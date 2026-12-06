@@ -165,17 +165,20 @@ impl PostgresStore {
         let prefixes: Vec<String> = batch.iter().map(|queued| queued.namespace.prefix()).collect();
         let mut sql = String::from("INSERT INTO nv_object (namespace, key, bytes) VALUES ");
         let mut params: Vec<Param> = Vec::with_capacity(batch.len() * 3);
-        for (index, queued) in batch.iter().enumerate() {
-            if index > 0 {
+        let mut order: Vec<usize> = (0..batch.len()).collect();
+        order.sort_by(|&left, &right| (&prefixes[left], &batch[left].key.0[..]).cmp(&(&prefixes[right], &batch[right].key.0[..])));
+        order.dedup_by(|right, left| prefixes[*left] == prefixes[*right] && batch[*left].key.0 == batch[*right].key.0);
+        for (position, &index) in order.iter().enumerate() {
+            if position > 0 {
                 sql.push(',');
             }
-            sql.push_str(&format!("(${}, ${}, ${})", index * 3 + 1, index * 3 + 2, index * 3 + 3));
+            sql.push_str(&format!("(${}, ${}, ${})", position * 3 + 1, position * 3 + 2, position * 3 + 3));
             params.push(Param::Text(&prefixes[index]));
-            params.push(Param::Bytes(&queued.key.0));
-            params.push(Param::Bytes(&queued.bytes));
+            params.push(Param::Bytes(&batch[index].key.0));
+            params.push(Param::Bytes(&batch[index].bytes));
         }
         sql.push_str(" ON CONFLICT DO NOTHING RETURNING namespace, key");
-        let outcome = match lease.query(&sql, &params, batch.len() as u64) {
+        let outcome = match lease.query(&sql, &params, order.len() as u64) {
             Ok(outcome) => outcome,
             Err(error) => return failed(error),
         };
