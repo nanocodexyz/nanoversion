@@ -6,3 +6,5 @@ diagrams.mjs
 check.mjs
 content
 content/**
+.wrangler
+.wrangler/**
