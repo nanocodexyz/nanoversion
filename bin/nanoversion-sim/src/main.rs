@@ -6,6 +6,7 @@ mod edge;
 mod edit;
 mod fault;
 mod frames;
+mod mirror;
 mod phases;
 mod prng;
 mod reference;
@@ -52,6 +53,7 @@ fn caught_by(canary: Canary) -> Invariant {
         }
         Canary::StepAnswersOnMiss => Invariant::Edge,
         Canary::TokenSkipsMac | Canary::TokenIgnoresExpiry | Canary::TokenIgnoresScope => Invariant::Auth,
+        Canary::MirrorFollowsFirstParentOnly => Invariant::Mirror,
     }
 }
 

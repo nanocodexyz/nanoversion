@@ -359,7 +359,8 @@ impl Sim {
         for name in files.keys() {
             self.check_blame_history(&self.repo, &head, name, limit)?;
         }
-        self.check_fresh()
+        self.check_fresh()?;
+        self.check_mirror()
     }
 
     fn check_fresh(&mut self) -> Checked<()> {

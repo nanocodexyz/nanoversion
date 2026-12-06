@@ -164,7 +164,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             samples.objects.push((class.min(1), bytes.to_vec()));
             samples.bytes[class] += bytes.len() as u64;
         }
-        if samples.bytes[..TRAIN_CLASSES_REQUIRED].iter().any(|bytes| *bytes < class_bytes_max) {
+        if samples.bytes.iter().filter(|bytes| **bytes >= class_bytes_max).count() < TRAIN_CLASSES_REQUIRED {
             return Ok(());
         }
         samples.done = true;

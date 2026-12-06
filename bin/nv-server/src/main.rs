@@ -1,3 +1,4 @@
+mod mirror;
 mod segments;
 mod tier;
 
@@ -24,7 +25,10 @@ const USAGE: &str = "usage:
   serve also takes [--compress on|off]; cache and daemon take [--verify on|off] (default on for cache, off for daemon)
   serve, cache and daemon take [--repo NAME] [--auth on|off]: with keys in NV_AUTH_KEYS or --auth-keys FILE
     ('id:hex' entries, the first signs, all verify) every request but /v1/health needs a token of the right scope;
-    without keys a server listens only on loopback unless --auth off; cache and daemon send NV_TOKEN upstream";
+    without keys a server listens only on loopback unless --auth off; cache and daemon send NV_TOKEN upstream
+  nv-server mirror --from URL --to URL [--from-format framed|raw] [--to-format framed|raw] [--derive on|off]
+    [--compress on|off] [--chain-steps N] [--delta-depth-max N] [--every SECONDS] [--changesets-max N]
+  mirror copies every ref and what it reaches from one store to another, once or every SECONDS";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -34,6 +38,7 @@ fn main() {
         Some("daemon") => tier(&args[1..], true),
         Some("keygen") => keygen(&args[1..]),
         Some("token") => token(&args[1..]),
+        Some("mirror") => mirror::run(&args[1..]),
         _ => Err(USAGE.to_string()),
     };
     if let Err(error) = result {
@@ -190,14 +195,18 @@ fn token(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn serve(args: &[String]) -> Result<(), String> {
-    let flags = parse_flags(args)?;
-    let credentials = Credentials {
+fn credentials() -> Credentials {
+    Credentials {
         access_key: environment("AWS_ACCESS_KEY_ID"),
         secret_key: environment("AWS_SECRET_ACCESS_KEY"),
         user: environment("PGUSER"),
         password: environment("PGPASSWORD"),
-    };
+    }
+}
+
+fn serve(args: &[String]) -> Result<(), String> {
+    let flags = parse_flags(args)?;
+    let credentials = credentials();
     let defaults = nanoversion_stores::Config::default();
     let config = nanoversion_stores::Config {
         sync_writes: number(&flags, "sync-writes", u64::from(defaults.sync_writes))? != 0,

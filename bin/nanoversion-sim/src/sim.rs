@@ -30,6 +30,7 @@ pub enum Invariant {
     Frame,
     Edge,
     Auth,
+    Mirror,
 }
 
 #[derive(Debug)]
@@ -147,6 +148,9 @@ pub struct Sim {
     pub log: LandLog,
     pub batch_per_mille: u64,
     pub flush_per_mille: u64,
+    pub mirror: Repo<FaultStore>,
+    pub mirror_config: nanoversion_core::MirrorConfig,
+    pub mirrored_changesets: u64,
 }
 
 pub fn file(kind: Kind, bytes: Vec<u8>) -> File {
@@ -244,6 +248,7 @@ impl Sim {
         let store = FaultStore::new(memory, prng.fork(), rates);
         let agents_count = prng.between(AGENTS_MIN, AGENTS_MAX);
         let agents = (0..agents_count).map(crate::agent::Agent::new).collect();
+        let mirror = crate::mirror::destination(seed, &config);
         let batch_per_mille = [0, 300, 900, 1000][prng.index(4)];
         let flush_per_mille = prng.between(50, 600);
         Sim {
@@ -271,6 +276,9 @@ impl Sim {
             log: LandLog::new(),
             batch_per_mille,
             flush_per_mille,
+            mirror,
+            mirror_config: crate::mirror::config(seed),
+            mirrored_changesets: 0,
         }
     }
 
