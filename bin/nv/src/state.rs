@@ -112,20 +112,49 @@ pub fn kind_parse(text: &str) -> Option<Kind> {
     }
 }
 
-pub fn encode_index(index: &Index) -> String {
-    let mut out = String::with_capacity(index.len() * 128);
-    for (path, tracked) in index {
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn push_hex(out: &mut Vec<u8>, hash: &Hash) {
+    for &byte in &hash.0 {
+        out.push(HEX_DIGITS[(byte >> 4) as usize]);
+        out.push(HEX_DIGITS[(byte & 0x0f) as usize]);
+    }
+}
+
+fn push_u128(out: &mut Vec<u8>, mut value: u128) {
+    let mut digits = [0u8; 40];
+    let mut cursor = digits.len();
+    loop {
+        cursor -= 1;
+        digits[cursor] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[cursor..]);
+}
+
+pub fn encode_index_entries<'a>(entries: impl ExactSizeIterator<Item = (&'a Path, &'a Tracked)>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entries.len() * 112);
+    for (path, tracked) in entries {
         assert!(!path.as_str().contains('\n'), "indexed paths have no newline");
-        let kind = kind_name(tracked.kind);
-        out.push_str(&format!(
-            "{} {kind} {} {} {}\n",
-            tracked.blob,
-            tracked.bytes,
-            tracked.mtime_ns,
-            path.as_str()
-        ));
+        push_hex(&mut out, &tracked.blob);
+        out.push(b' ');
+        out.extend_from_slice(kind_name(tracked.kind).as_bytes());
+        out.push(b' ');
+        push_u128(&mut out, u128::from(tracked.bytes));
+        out.push(b' ');
+        push_u128(&mut out, tracked.mtime_ns);
+        out.push(b' ');
+        out.extend_from_slice(path.as_str().as_bytes());
+        out.push(b'\n');
     }
     out
+}
+
+pub fn encode_index(index: &Index) -> Vec<u8> {
+    encode_index_entries(index.iter())
 }
 
 pub fn decode_index(text: &str) -> Result<Index, NvError> {

@@ -120,14 +120,13 @@ fn clone(url: &str, directory: &str, flags: &BTreeMap<String, String>) -> Result
     };
     let mut work = Work::create(root, state)?;
     work.state.base = work.server.get_ref(&work.state.ref_name)?;
-    let mut files_count = 0;
-    if let Some(base) = work.state.base {
-        let root_tree = work.server.root_tree(&base)?;
-        let files = work.walk_trees(root_tree)?;
-        files_count = files.len();
-        work.write_files(&files)?;
-    }
-    work.save()?;
+    let files_count = match work.state.base {
+        Some(base) => work.clone_head(base)?,
+        None => {
+            work.save()?;
+            0
+        }
+    };
     let base = work.state.base.map_or("empty".to_string(), |base| base.to_hex());
     println!(
         "cloned {} at {base}: {files_count} files, fetched {} objects ({} bytes)",
