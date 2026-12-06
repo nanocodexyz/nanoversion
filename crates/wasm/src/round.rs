@@ -2,7 +2,7 @@ use crate::host::Host;
 use crate::shared::{EdgeService, EdgeStore, Shared};
 use crate::write::commit_for_land;
 use nanoversion_core::codec::{DecodeError, Reader, Writer};
-use nanoversion_core::{Hash, LandLog, LandOutcome, Prepare, Prepared, Refusal, Repo};
+use nanoversion_core::{Hash, LandLog, LandOutcome, Prepare, Prepared, RefStore, Refusal, Repo};
 use nanoversion_http::{Handler, Request, Response};
 use nanoversion_protocol::wire::{Limits, WriteRequest, WriteResponse, encode_land};
 use nanoversion_protocol::{BINARY_TYPE, percent_decode, ref_name_check, refusal_response};
@@ -99,6 +99,9 @@ pub fn round<H: Host>(service: &EdgeService<H>, calls: Vec<Request>) -> Vec<Resp
         }
         for ((index, id, write), result) in land_all(&service.repo, &name, candidates) {
             responses[index] = Some(land_response(id, write, result));
+        }
+        if let Ok(Some(head)) = service.repo.store.get_ref(&name) {
+            let _ = service.repo.root_tree(&head);
         }
     }
     let unanswered = || {
