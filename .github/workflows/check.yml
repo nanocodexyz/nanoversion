@@ -23,6 +23,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
@@ -42,3 +45,40 @@ jobs:
         run: scripts/check
       - name: scripts/e2e.sh
         run: scripts/e2e.sh
+      - name: scripts/e2e-ops.sh
+        run: scripts/e2e-ops.sh
+
+  workers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: workers/package-lock.json
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+          rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: workers-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain*') }}-${{ github.sha }}
+          restore-keys: |
+            workers-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain*') }}-
+            check-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain*') }}-
+            workers-${{ runner.os }}-
+      - name: Workers typecheck and wasm build
+        run: |
+          cd workers
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit
+          sh build.sh
+      - name: scripts/e2e-workers.sh
+        run: scripts/e2e-workers.sh

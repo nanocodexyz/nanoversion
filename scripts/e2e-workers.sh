@@ -12,8 +12,18 @@ FILES="${NV_E2E_FILES:-25}"
 AGENTS="${NV_E2E_AGENTS:-16}"
 LANDS="${NV_E2E_LANDS:-10}"
 PIDS=()
+kill_tree() {
+  local pid="$1"
+  local child
+  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+    kill_tree "$child"
+  done
+  kill "$pid" 2>/dev/null || true
+}
 cleanup() {
-  kill "${PIDS[@]}" 2>/dev/null || true
+  for pid in "${PIDS[@]}"; do
+    kill_tree "$pid"
+  done
   pkill -f "workerd serve.*127.0.0.1:$PORT" 2>/dev/null || true
   wait 2>/dev/null || true
   rm -rf "$WORK" 2>/dev/null || { sleep 1; rm -rf "$WORK"; }
@@ -31,8 +41,8 @@ stat_of() {
   curl -fs "$EDGE/v1/stats" | awk -v key="$1" '$1 == key { print $2 }'
 }
 runtime_cpu_ms() {
-  for pid in $(pgrep -x "$1"); do cat "/proc/$pid/stat"; done |
-    awk -v tick="$(getconf CLK_TCK)" '{ total += $14 + $15 } END { print int(total * 1000 / tick) }'
+  for pid in $(pgrep -x "$1" || true); do cat "/proc/$pid/stat" 2>/dev/null || true; done |
+    awk -v tick="$(getconf CLK_TCK)" '{ total += $14 + $15 } END { print int((total + 0) * 1000 / tick) }'
 }
 percentile() {
   sort -n "$1" | awk -v p="$2" '{ v[NR] = $1 } END { i = int(NR * p / 100); if (i < 1) i = 1; print v[i] }'
