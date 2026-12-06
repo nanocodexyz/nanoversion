@@ -44,17 +44,17 @@ pub fn hash(input: &[u8]) -> [u8; OUT_BYTES] {
     }
     let chunks_total = input.len().div_ceil(CHUNK_BYTES);
     let chunks_full = input.len() / CHUNK_BYTES;
-    let mut stack = [[0u32; 8]; CVS_STACK_MAX];
+    let mut stack = [[0u8; OUT_BYTES]; CVS_STACK_MAX];
     let mut heap = Vec::new();
-    let cvs: &mut [[u32; 8]] = if chunks_total <= CVS_STACK_MAX {
+    let cvs: &mut [[u8; OUT_BYTES]] = if chunks_total <= CVS_STACK_MAX {
         &mut stack[..chunks_total]
     } else {
-        heap.resize(chunks_total, [0u32; 8]);
+        heap.resize(chunks_total, [0u8; OUT_BYTES]);
         &mut heap
     };
     lanes::chunks(&input[..chunks_full * CHUNK_BYTES], &mut cvs[..chunks_full]);
     if chunks_full < chunks_total {
-        cvs[chunks_full] = chunk(&input[chunks_full * CHUNK_BYTES..], chunks_full as u64, 0);
+        cvs[chunks_full] = bytes_of(&chunk(&input[chunks_full * CHUNK_BYTES..], chunks_full as u64, 0));
     }
     let mut count = chunks_total;
     while count > 2 {
@@ -66,7 +66,12 @@ pub fn hash(input: &[u8]) -> [u8; OUT_BYTES] {
         count = pairs + count % 2;
     }
     assert_eq!(count, 2);
-    bytes_of(&parent(&cvs[0], &cvs[1], ROOT))
+    let mut message = [0u8; BLOCK_BYTES];
+    message[..OUT_BYTES].copy_from_slice(&cvs[0]);
+    message[OUT_BYTES..].copy_from_slice(&cvs[1]);
+    let mut cv = IV;
+    lanes::compress_one(&mut cv, &words_of(&message), 0, BLOCK_BYTES as u32, PARENT | ROOT);
+    bytes_of(&cv)
 }
 
 fn chunk(input: &[u8], counter: u64, flags_root: u32) -> [u32; 8] {
@@ -84,15 +89,6 @@ fn chunk(input: &[u8], counter: u64, flags_root: u32) -> [u32; 8] {
         }
         lanes::compress_one(&mut cv, &words_of(&block), counter, (end - start) as u32, flags);
     }
-    cv
-}
-
-fn parent(left: &[u32; 8], right: &[u32; 8], flags_root: u32) -> [u32; 8] {
-    let mut message = [0u32; 16];
-    message[..8].copy_from_slice(left);
-    message[8..].copy_from_slice(right);
-    let mut cv = IV;
-    lanes::compress_one(&mut cv, &message, 0, BLOCK_BYTES as u32, PARENT | flags_root);
     cv
 }
 
