@@ -1,4 +1,4 @@
-import { FEED_LANDS_MAX, FLUSH_INTERVAL_MS, type LandEvent, type LiveItem, PERSIST_INTERVAL_MS, broadcast, upgrade } from "./live";
+import { FEED_LANDS_MAX, FLUSH_INTERVAL_MS, type LandEvent, type LiveItem, PERSIST_INTERVAL_MS, Ring, SERIES_SECONDS, broadcast, upgrade } from "./live";
 
 const REPO_KEY_PREFIX = "repo/";
 const FEED_KEY = "feed";
@@ -10,10 +10,12 @@ interface RepoRecord {
   lands: number;
   updated: number;
   last: LandEvent | null;
+  rates?: number[];
 }
 
 export class HubObject implements DurableObject {
   private repos = new Map<string, RepoRecord>();
+  private rings = new Map<string, Ring>();
   private feed: LandEvent[] = [];
   private pending = new Map<string, LiveItem>();
   private dirty = new Set<string>();
@@ -43,14 +45,26 @@ export class HubObject implements DurableObject {
   }
 
   private list(): RepoRecord[] {
-    return [...this.repos.values()].sort((left, right) => right.updated - left.updated);
+    return [...this.repos.values()].sort((left, right) => right.updated - left.updated).map((record) => this.withRates(record));
+  }
+
+  private withRates(record: RepoRecord): RepoRecord {
+    const ring = this.rings.get(record.name);
+    return { ...record, rates: ring === undefined ? [] : ring.values(Date.now()) };
   }
 
   private publish(item: LiveItem): void {
     const record = this.repos.get(item.repo) ?? { name: item.repo, heads: {}, lands: 0, updated: 0, last: null };
     Object.assign(record.heads, item.heads);
-    record.lands += item.lands.length + item.more;
+    const count = item.stats?.lands ?? item.lands.length + item.more;
+    record.lands += count;
     record.updated = Date.now();
+    let ring = this.rings.get(item.repo);
+    if (ring === undefined) {
+      ring = new Ring(SERIES_SECONDS);
+      this.rings.set(item.repo, ring);
+    }
+    ring.add(count, record.updated);
     record.last = item.lands[item.lands.length - 1] ?? record.last;
     this.repos.set(item.repo, record);
     this.dirty.add(item.repo);
@@ -77,7 +91,7 @@ export class HubObject implements DurableObject {
       this.feed.push(...keep);
     }
     if (this.feed.length > HUB_FEED_MAX) this.feed.splice(0, this.feed.length - HUB_FEED_MAX);
-    if (items.length > 0) broadcast(this.state, { type: "lands", items, repos: items.map((item) => this.repos.get(item.repo)) });
+    if (items.length > 0) broadcast(this.state, { type: "lands", items, repos: items.map((item) => this.withRates(this.repos.get(item.repo)!)) });
     if (Date.now() - this.lastPersist >= PERSIST_INTERVAL_MS) {
       this.lastPersist = Date.now();
       const entries: Record<string, unknown> = { [FEED_KEY]: this.feed };
