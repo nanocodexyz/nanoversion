@@ -9,6 +9,7 @@ import { authorize } from "./auth";
 import { type CheckoutDeps, checkoutImmutable, checkoutObject, checkoutStats } from "./checkout";
 import { laneCount, laneName, laneOf, mergeRefLists, refOfTarget, scopeOf, sumStats } from "./lanes";
 import { handleUi } from "./ui/api";
+import { handlePage } from "./ui/pages";
 import { writeLandRef } from "./ui/wire";
 import { LANE_HEADER, SERVER_TIMING_HEADER, serverTiming } from "./timing";
 
@@ -159,7 +160,10 @@ const worker = {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) return handleUi(request, env, context, (inner) => worker.fetch(inner, env, context));
     const routed = route(url.pathname);
-    if (routed === null) return new Response("no route: use /v1/... or /<repo>/v1/...", { status: 404 });
+    if (routed === null) {
+      if (request.method === "GET" || request.method === "HEAD") return handlePage(request, env, context, (inner) => worker.fetch(inner, env, context));
+      return new Response("no route: use /v1/... or /<repo>/v1/...", { status: 404 });
+    }
     totals.requests++;
     const endpoint = routed.path.split("/")[2] ?? "";
     if (endpoint === "edge") return new Response("internal endpoint", { status: 404 });
