@@ -202,3 +202,88 @@ impl Matcher<'_> {
         sequences
     }
 }
+
+pub const DELTA_GAP_BYTES_MAX: usize = 64;
+pub const DELTA_RESYNC_BYTES: usize = 8;
+
+fn push_match(sequences: &mut Vec<Sequence>, literals: &mut u32, mut length: usize, distance: usize) {
+    assert!(length >= MATCH_BYTES_MIN);
+    assert!(distance <= WINDOW_BYTES);
+    while length > 0 {
+        let take = match length > MATCH_BYTES_MAX {
+            true => (length - MATCH_BYTES_MIN).min(MATCH_BYTES_MAX),
+            false => length,
+        };
+        sequences.push(Sequence {
+            literals: *literals,
+            length: take as u32,
+            distance: distance as u32,
+        });
+        *literals = 0;
+        length -= take;
+    }
+}
+
+pub fn common_suffix(left: &[u8], right: &[u8], limit: usize) -> usize {
+    let limit = limit.min(left.len()).min(right.len());
+    let mut length = 0;
+    while length + 8 <= limit {
+        let a = u64::from_le_bytes(left[left.len() - length - 8..left.len() - length].try_into().expect("eight"));
+        let b = u64::from_le_bytes(right[right.len() - length - 8..right.len() - length].try_into().expect("eight"));
+        let difference = a ^ b;
+        if difference != 0 {
+            return length + (difference.leading_zeros() / 8) as usize;
+        }
+        length += 8;
+    }
+    while length < limit && left[left.len() - length - 1] == right[right.len() - length - 1] {
+        length += 1;
+    }
+    length
+}
+
+pub fn delta_parse(base: &[u8], input: &[u8], literals_max: usize) -> Option<Vec<Sequence>> {
+    if base.is_empty() || input.is_empty() || base.len() + input.len() > WINDOW_BYTES {
+        return None;
+    }
+    let shared = base.len().min(input.len());
+    let mut sequences = Vec::new();
+    let mut literals = 0u32;
+    let mut position = 0;
+    loop {
+        let run = common_length(input, position, base, position, shared - position);
+        if run >= MATCH_BYTES_MIN {
+            push_match(&mut sequences, &mut literals, run, base.len());
+            position += run;
+        }
+        let search_end = (position + DELTA_GAP_BYTES_MAX).min(shared.saturating_sub(DELTA_RESYNC_BYTES));
+        let resync = (position + 1..=search_end).find(|at| input[*at..*at + DELTA_RESYNC_BYTES] == base[*at..*at + DELTA_RESYNC_BYTES]);
+        let Some(resync) = resync else {
+            break;
+        };
+        literals += (resync - position) as u32;
+        position = resync;
+        if literals as usize > literals_max {
+            return None;
+        }
+    }
+    let suffix = match common_suffix(&input[position..], base, input.len() - position) {
+        length if length >= MATCH_BYTES_MIN => length,
+        _ => 0,
+    };
+    literals += (input.len() - position - suffix) as u32;
+    if literals as usize > literals_max {
+        return None;
+    }
+    if suffix > 0 {
+        push_match(&mut sequences, &mut literals, suffix, input.len());
+    }
+    if literals > 0 {
+        sequences.push(Sequence {
+            literals,
+            length: 0,
+            distance: 0,
+        });
+    }
+    Some(sequences)
+}

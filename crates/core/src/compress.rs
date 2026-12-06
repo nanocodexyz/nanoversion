@@ -2,7 +2,7 @@ use crate::bits::{BitReader, BitWriter};
 use crate::codec::DecodeError;
 use crate::dictionary::Dictionary;
 use crate::huffman::{CODE_BITS_MAX, Code, Table, code_lengths, lengths_cost_bits, read_lengths, write_lengths};
-use crate::lz::{Chains, MATCH_BYTES_MIN, Matcher, Prefix, Sequence};
+use crate::lz::{Chains, MATCH_BYTES_MIN, Matcher, Prefix, Sequence, delta_parse};
 use crate::repo::Canary;
 
 pub const BLOCK_BYTES_MAX: usize = 1 << 17;
@@ -191,11 +191,77 @@ fn choose(local: &[u8], start: usize, end: usize, sequences: &[Sequence], shared
     Choice::Stored
 }
 
+pub const DELTA_LITERALS_MAX: usize = 1024;
+
+fn write_block(
+    writer: &mut BitWriter,
+    local: &[u8],
+    start: usize,
+    end: usize,
+    sequences: &[Sequence],
+    shared: &[Tables],
+    last: bool,
+) -> bool {
+    let choice = choose(local, start, end, sequences, shared);
+    let kind = match choice {
+        Choice::Stored => BLOCK_STORED,
+        Choice::Inline(_) => BLOCK_INLINE,
+        Choice::Shared(_) => BLOCK_SHARED,
+    };
+    writer.bits(u32::from(last), 1);
+    writer.bits(kind, 2);
+    writer.bits((end - start - 1) as u32, BLOCK_BYTES_BITS);
+    let reaches_prefix = sequences.iter().scan(start, |cursor, sequence| {
+        *cursor += sequence.literals as usize;
+        let reaches = sequence.length > 0 && sequence.distance as usize > *cursor;
+        *cursor += sequence.length as usize;
+        Some(reaches)
+    });
+    match &choice {
+        Choice::Stored => {
+            writer.bytes(&local[start..end]);
+            false
+        }
+        Choice::Inline(tables) => {
+            write_lengths(writer, &tables.literal_lengths.lengths);
+            write_lengths(writer, &tables.distances.lengths);
+            emit(writer, local, start, sequences, tables);
+            reaches_prefix.into_iter().any(|reaches| reaches)
+        }
+        Choice::Shared(set) => {
+            writer.bits(*set as u32, SHARED_SET_BITS as u32);
+            emit(writer, local, start, sequences, &shared[*set]);
+            true
+        }
+    }
+}
+
+fn plant(sequences: &mut [Sequence], canary: Canary) {
+    if canary == Canary::LzDistanceOffByOne {
+        sequences
+            .iter_mut()
+            .filter(|sequence| sequence.distance > 1)
+            .for_each(|sequence| sequence.distance -= 1);
+    }
+}
+
 pub fn compress(input: &[u8], context: &Context) -> Compressed {
     assert!(!input.is_empty(), "empty objects are framed raw");
     let mut local = Vec::with_capacity(context.base.len() + input.len());
     local.extend_from_slice(context.base);
     local.extend_from_slice(input);
+    let shared: &[Tables] = context.dictionary.map_or(&[], |dictionary| &dictionary.tables);
+    let mut writer = BitWriter::new(Vec::with_capacity(input.len() / 2 + 16));
+    if input.len() <= BLOCK_BYTES_MAX
+        && let Some(mut sequences) = delta_parse(context.base, input, DELTA_LITERALS_MAX)
+    {
+        plant(&mut sequences, context.canary);
+        let uses_dictionary = write_block(&mut writer, &local, context.base.len(), local.len(), &sequences, shared, true);
+        return Compressed {
+            stream: writer.finish(),
+            uses_dictionary,
+        };
+    }
     let mut chains = Chains::new(local.len());
     for position in 0..context.base.len() {
         chains.insert(&local, position);
@@ -209,49 +275,14 @@ pub fn compress(input: &[u8], context: &Context) -> Compressed {
         }),
         chain_steps: context.chain_steps,
     };
-    let shared: &[Tables] = context.dictionary.map_or(&[], |dictionary| &dictionary.tables);
-    let mut writer = BitWriter::new(Vec::with_capacity(input.len() / 2 + 16));
     let mut uses_dictionary = false;
     let mut start = context.base.len();
     loop {
         let end = (start + BLOCK_BYTES_MAX).min(local.len());
         let mut sequences = matcher.parse(start, end);
-        if context.canary == Canary::LzDistanceOffByOne {
-            sequences
-                .iter_mut()
-                .filter(|sequence| sequence.distance > 1)
-                .for_each(|sequence| sequence.distance -= 1);
-        }
+        plant(&mut sequences, context.canary);
         let last = end == local.len();
-        let choice = choose(&local, start, end, &sequences, shared);
-        let kind = match choice {
-            Choice::Stored => BLOCK_STORED,
-            Choice::Inline(_) => BLOCK_INLINE,
-            Choice::Shared(_) => BLOCK_SHARED,
-        };
-        writer.bits(u32::from(last), 1);
-        writer.bits(kind, 2);
-        writer.bits((end - start - 1) as u32, BLOCK_BYTES_BITS);
-        let reaches_prefix = sequences.iter().scan(start, |cursor, sequence| {
-            *cursor += sequence.literals as usize;
-            let reaches = sequence.length > 0 && sequence.distance as usize > *cursor;
-            *cursor += sequence.length as usize;
-            Some(reaches)
-        });
-        match &choice {
-            Choice::Stored => writer.bytes(&local[start..end]),
-            Choice::Inline(tables) => {
-                uses_dictionary |= reaches_prefix.into_iter().any(|reaches| reaches);
-                write_lengths(&mut writer, &tables.literal_lengths.lengths);
-                write_lengths(&mut writer, &tables.distances.lengths);
-                emit(&mut writer, &local, start, &sequences, tables);
-            }
-            Choice::Shared(set) => {
-                uses_dictionary = true;
-                writer.bits(*set as u32, SHARED_SET_BITS as u32);
-                emit(&mut writer, &local, start, &sequences, &shared[*set]);
-            }
-        }
+        uses_dictionary |= write_block(&mut writer, &local, start, end, &sequences, shared, last);
         start = end;
         if last {
             break;
