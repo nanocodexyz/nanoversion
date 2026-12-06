@@ -1,238 +1,508 @@
-use nanoversion_core::derived::{DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
+use nanoversion_core::combine::LiveTrees;
+use nanoversion_core::derived::DERIVED_ROOT_TREE;
+use nanoversion_core::store::{KeyHashed, enter_put_batch, has_put_staged};
 use nanoversion_core::{Canary, Hash, Namespace, ObjectStore, RefStore, Repo, StoreError};
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
+
+const WRITER_STACK_BYTES: usize = 256 << 10;
+const CHUNK_ITEMS_MAX: usize = 192;
+const BUFFER_FLUSH_THRESHOLD: usize = 256;
+
+type ObjectMap = HashMap<(Namespace, Hash), Arc<[u8]>, KeyHashed>;
+type StagedItem = (Namespace, Hash, Arc<[u8]>);
+
+pub struct Writers {
+    queue: Queue,
+    threads: Vec<JoinHandle<()>>,
+}
+
+struct WorkQueue {
+    items: Mutex<WorkState>,
+    ready: Condvar,
+    space: Condvar,
+    max: usize,
+}
+
+struct WorkState {
+    chunks: VecDeque<WorkChunk>,
+    queued_items: usize,
+    closed: bool,
+}
+
+struct WorkChunk {
+    items: Vec<StagedItem>,
+    batch: Arc<Batch>,
+}
+
+#[derive(Clone)]
+enum Queue {
+    Threads(Arc<WorkQueue>),
+    Held(Arc<Mutex<VecDeque<Put>>>),
+}
 
 struct Put {
     namespace: Namespace,
     key: Hash,
     bytes: Arc<[u8]>,
-    base: Option<Hash>,
     batch: Arc<Batch>,
 }
 
 #[derive(Default)]
-struct Pending {
-    count: u64,
-    error: Option<StoreError>,
-    objects: HashMap<(Namespace, Hash), Arc<[u8]>, nanoversion_core::store::KeyHashed>,
-}
-
-#[derive(Default)]
 struct Batch {
-    pending: Mutex<Pending>,
+    inflight: AtomicU64,
+    failed: AtomicBool,
+    error: Mutex<Option<StoreError>>,
+    drained_lock: Mutex<()>,
     drained: Condvar,
+    objects: RwLock<ObjectMap>,
 }
 
 impl Batch {
-    fn finish(&self, namespace: Namespace, key: &Hash, result: Result<(), StoreError>) {
-        let mut pending = self.pending.lock().expect("write-behind lock");
-        assert!(pending.count > 0);
-        pending.count -= 1;
-        pending.objects.remove(&(namespace, *key));
-        if let Err(error) = result
-            && pending.error.is_none()
-        {
-            pending.error = Some(error);
+    fn stage_many(&self, objects: &[StagedItem]) {
+        self.inflight.fetch_add(objects.len() as u64, Ordering::AcqRel);
+        let mut map = self.objects.write().expect("write-behind objects lock");
+        map.reserve(objects.len());
+        for (namespace, key, bytes) in objects {
+            map.insert((*namespace, *key), Arc::clone(bytes));
         }
-        if pending.count == 0 {
+    }
+
+    fn finish_many(&self, count: u64, result: Result<(), StoreError>) {
+        if let Err(error) = result {
+            let mut slot = self.error.lock().expect("write-behind error lock");
+            if slot.is_none() {
+                *slot = Some(error);
+            }
+            self.failed.store(true, Ordering::Release);
+        }
+        if self.inflight.fetch_sub(count, Ordering::AcqRel) == count {
+            let _guard = self.drained_lock.lock().expect("write-behind drain lock");
             self.drained.notify_all();
         }
     }
 
-    fn drain(&self) -> Result<(), StoreError> {
-        let mut pending = self.pending.lock().expect("write-behind lock");
-        while pending.count > 0 {
-            pending = self.drained.wait(pending).expect("write-behind lock");
+    fn get(&self, namespace: Namespace, key: &Hash) -> Option<Vec<u8>> {
+        if self.inflight.load(Ordering::Acquire) == 0 {
+            return None;
         }
-        match pending.error.take() {
+        self.objects
+            .read()
+            .expect("write-behind objects lock")
+            .get(&(namespace, *key))
+            .map(|bytes| bytes.to_vec())
+    }
+
+    fn drain(&self) -> Result<(), StoreError> {
+        if self.inflight.load(Ordering::Acquire) > 0 {
+            let mut guard = self.drained_lock.lock().expect("write-behind drain lock");
+            while self.inflight.load(Ordering::Acquire) > 0 {
+                guard = self.drained.wait(guard).expect("write-behind drain lock");
+            }
+        }
+        self.objects.write().expect("write-behind objects lock").clear();
+        let error = if self.failed.swap(false, Ordering::AcqRel) {
+            self.error.lock().expect("write-behind error lock").take()
+        } else {
+            None
+        };
+        match error {
             Some(error) => Err(error),
             None => Ok(()),
         }
     }
 }
 
-type Held = Arc<Mutex<VecDeque<Put>>>;
+impl WorkQueue {
+    fn push_chunks(&self, batch: &Arc<Batch>, items: Vec<StagedItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let target_chunks = if items.len() <= 128 {
+            1
+        } else {
+            items.len().div_ceil(CHUNK_ITEMS_MAX).clamp(2, 12)
+        };
+        let chunks: Vec<WorkChunk> = if target_chunks == 1 {
+            vec![WorkChunk {
+                items,
+                batch: Arc::clone(batch),
+            }]
+        } else {
+            let mut buckets: Vec<Vec<StagedItem>> = (0..target_chunks)
+                .map(|_| Vec::with_capacity(items.len() / target_chunks + 16))
+                .collect();
+            for item in items {
+                let bucket = (usize::from(item.1.0[0]) * target_chunks) >> 8;
+                buckets[bucket].push(item);
+            }
+            buckets
+                .into_iter()
+                .filter(|bucket| !bucket.is_empty())
+                .map(|bucket| WorkChunk {
+                    items: bucket,
+                    batch: Arc::clone(batch),
+                })
+                .collect()
+        };
+        let mut state = self.items.lock().expect("land writer queue lock");
+        while state.queued_items >= self.max && !state.closed {
+            state = self.space.wait(state).expect("land writer queue lock");
+        }
+        if state.closed {
+            return;
+        }
+        let wake = chunks.len();
+        for chunk in chunks {
+            state.queued_items += chunk.items.len();
+            state.chunks.push_back(chunk);
+        }
+        if wake == 1 {
+            self.ready.notify_one();
+        } else {
+            for _ in 0..wake {
+                self.ready.notify_one();
+            }
+        }
+    }
 
-#[derive(Clone)]
-enum Queue {
-    Threads(SyncSender<Put>),
-    Held(Held),
-}
+    fn pop(&self) -> Option<WorkChunk> {
+        let mut state = self.items.lock().expect("land writer queue lock");
+        loop {
+            if let Some(chunk) = state.chunks.pop_front() {
+                let was_full = state.queued_items >= self.max;
+                state.queued_items -= chunk.items.len();
+                if was_full && state.queued_items < self.max {
+                    self.space.notify_all();
+                }
+                return Some(chunk);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).expect("land writer queue lock");
+        }
+    }
 
-pub struct Writers {
-    queue: Queue,
+    fn close(&self) {
+        let mut state = self.items.lock().expect("land writer queue lock");
+        state.closed = true;
+        self.ready.notify_all();
+        self.space.notify_all();
+    }
 }
 
 impl Writers {
-    pub fn start<S: ObjectStore + RefStore + 'static>(repo: &Arc<Repo<S>>, threads: u64, queue_puts_max: u64) -> Result<Writers, String> {
-        assert!(threads > 0 && queue_puts_max > 0);
-        let (sender, receiver) = sync_channel::<Put>(queue_puts_max as usize);
-        let receiver = Arc::new(Mutex::new(receiver));
-        for index in 0..threads {
+    pub fn start<S: ObjectStore + RefStore + 'static>(repo: &Arc<Repo<S>>, count: u64, queue_max: u64) -> Result<Writers, String> {
+        assert!(count > 0 && queue_max > 0);
+        let queue = Arc::new(WorkQueue {
+            items: Mutex::new(WorkState {
+                chunks: VecDeque::with_capacity(256),
+                queued_items: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            space: Condvar::new(),
+            max: queue_max as usize,
+        });
+        let mut threads = Vec::with_capacity(count as usize);
+        for index in 0..count {
             let repo = Arc::clone(repo);
-            let receiver = Arc::clone(&receiver);
-            std::thread::Builder::new()
+            let queue = Arc::clone(&queue);
+            let thread = std::thread::Builder::new()
                 .name(format!("land writer {index}"))
-                .spawn(move || write_loop(&repo.store, &receiver))
+                .stack_size(WRITER_STACK_BYTES)
+                .spawn(move || write_loop(&repo.store, &queue))
                 .map_err(|error| format!("spawn land writer: {error}"))?;
+            threads.push(thread);
         }
         Ok(Writers {
-            queue: Queue::Threads(sender),
+            queue: Queue::Threads(queue),
+            threads,
         })
     }
 
     pub fn held() -> Writers {
         Writers {
             queue: Queue::Held(Arc::new(Mutex::new(VecDeque::new()))),
+            threads: Vec::new(),
         }
     }
 
-    pub fn held_count(&self) -> u64 {
+    pub fn held_count(&self) -> usize {
         match &self.queue {
             Queue::Threads(_) => 0,
-            Queue::Held(held) => held.lock().expect("held puts lock").len() as u64,
+            Queue::Held(held) => held.lock().expect("held puts lock").len(),
         }
     }
 
-    pub fn run_held<S: ObjectStore>(&self, store: &S, count_max: u64) -> u64 {
-        let Queue::Held(held) = &self.queue else {
-            return 0;
+    pub fn run_one<S: ObjectStore>(&self, store: &S) -> bool {
+        let put = match &self.queue {
+            Queue::Threads(_) => return false,
+            Queue::Held(held) => held.lock().expect("held puts lock").pop_front(),
         };
-        run_held(held, store, count_max)
+        let Some(put) = put else {
+            return false;
+        };
+        run_put(store, put);
+        true
     }
+
+    pub fn run_all<S: ObjectStore>(&self, store: &S) {
+        while self.run_one(store) {}
+    }
+}
+
+impl Drop for Writers {
+    fn drop(&mut self) {
+        if let Queue::Threads(queue) = &self.queue {
+            queue.close();
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn write_loop<S: ObjectStore>(store: &S, queue: &WorkQueue) {
+    while let Some(chunk) = queue.pop() {
+        run_chunk(store, chunk);
+    }
+}
+
+fn run_chunk<S: ObjectStore>(store: &S, chunk: WorkChunk) {
+    let count = chunk.items.len() as u64;
+    if count == 0 {
+        return;
+    }
+    if chunk.batch.failed.load(Ordering::Acquire) {
+        let error = chunk.batch.error.lock().expect("write-behind error lock").clone();
+        if let Some(error) = error {
+            chunk.batch.finish_many(count, Err(error));
+            return;
+        }
+    }
+    let last_index = chunk.items.len() - 1;
+    let mut result = Ok(());
+    if last_index > 0 {
+        let guard = enter_put_batch();
+        for (namespace, key, bytes) in &chunk.items[..last_index] {
+            if let Err(error) = store.put(*namespace, key, bytes) {
+                result = Err(error);
+                break;
+            }
+        }
+        drop(guard);
+    }
+    if result.is_ok() {
+        let (namespace, key, bytes) = &chunk.items[last_index];
+        result = store.put(*namespace, key, bytes);
+    }
+    if result.is_ok() && has_put_staged() {
+        result = store.put_many(&[]);
+    }
+    chunk.batch.finish_many(count, result);
 }
 
 fn run_put<S: ObjectStore>(store: &S, put: Put) {
-    let failed = put.batch.pending.lock().expect("write-behind lock").error.clone();
-    if let Some(error) = failed {
-        return put.batch.finish(put.namespace, &put.key, Err(error));
-    }
-    let result = match &put.base {
-        Some(base) => store.put_delta(put.namespace, &put.key, &put.bytes, base),
-        None => store.put(put.namespace, &put.key, &put.bytes),
+    let result = if put.batch.failed.load(Ordering::Acquire) {
+        let error = put.batch.error.lock().expect("write-behind error lock").clone();
+        match error {
+            Some(error) => Err(error),
+            None => store.put(put.namespace, &put.key, &put.bytes),
+        }
+    } else {
+        store.put(put.namespace, &put.key, &put.bytes)
     };
-    put.batch.finish(put.namespace, &put.key, result);
-}
-
-fn run_held<S: ObjectStore>(held: &Held, store: &S, count_max: u64) -> u64 {
-    let mut ran: u64 = 0;
-    while ran < count_max {
-        let Some(put) = held.lock().expect("held puts lock").pop_front() else {
-            break;
-        };
-        run_put(store, put);
-        ran += 1;
-    }
-    ran
-}
-
-fn write_loop<S: ObjectStore>(store: &S, receiver: &Mutex<Receiver<Put>>) {
-    loop {
-        let put = match receiver.lock().expect("land writer queue lock").recv() {
-            Ok(put) => put,
-            Err(_) => return,
-        };
-        run_put(store, put);
-    }
+    put.batch.finish_many(1, result);
 }
 
 pub struct WriteBehind<S> {
     repo: Arc<Repo<S>>,
     queue: Option<Queue>,
     batch: Arc<Batch>,
+    buffered: Mutex<Vec<StagedItem>>,
+    live_trees: Option<Arc<LiveTrees>>,
 }
 
-impl<S: ObjectStore + RefStore> WriteBehind<S> {
+impl<S> WriteBehind<S> {
     pub fn new(repo: Arc<Repo<S>>, writers: Option<&Writers>) -> WriteBehind<S> {
         WriteBehind {
             repo,
             queue: writers.map(|writers| writers.queue.clone()),
             batch: Arc::new(Batch::default()),
+            buffered: Mutex::new(Vec::with_capacity(BUFFER_FLUSH_THRESHOLD)),
+            live_trees: None,
         }
+    }
+
+    pub fn with_deferred_trees(mut self, live_trees: Arc<LiveTrees>) -> WriteBehind<S> {
+        self.live_trees = Some(live_trees);
+        self
+    }
+
+    fn flush_buffer(&self) {
+        let Some(Queue::Threads(queue)) = &self.queue else {
+            return;
+        };
+        let pending = {
+            let mut buffered = self.buffered.lock().expect("write-behind buffer lock");
+            if buffered.is_empty() {
+                return;
+            }
+            self.batch.stage_many(&buffered);
+            std::mem::take(&mut *buffered)
+        };
+        queue.push_chunks(&self.batch, pending);
     }
 
     pub fn drain(&self) -> Result<(), StoreError> {
-        if let Some(Queue::Held(held)) = &self.queue {
-            run_held(held, &self.repo.store, u64::MAX);
+        self.flush_buffer();
+        match &self.queue {
+            Some(Queue::Threads(_)) => self.batch.drain(),
+            Some(Queue::Held(held)) => {
+                assert!(
+                    held.lock().expect("held puts lock").is_empty(),
+                    "held puts must be run before drain"
+                );
+                self.batch.drain()
+            }
+            None => Ok(()),
         }
-        self.batch.drain()
     }
 
     fn drain_before_publish(&self) -> Result<(), StoreError> {
-        match self.repo.config.canary {
-            Canary::WriteBehindSkipsDrain => Ok(()),
-            _ => self.drain(),
+        if self.repo.config.canary == Canary::WriteBehindSkipsDrain {
+            return Ok(());
         }
-    }
-
-    fn behind(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: Option<&Hash>) -> Result<(), StoreError> {
-        let Some(queue) = &self.queue else {
-            return match base {
-                Some(base) => self.repo.store.put_delta(namespace, key, bytes, base),
-                None => self.repo.store.put(namespace, key, bytes),
-            };
-        };
-        let pointer = matches!(namespace, Namespace::Derived(kind) if kind == DERIVED_ROOT_TREE || kind == DERIVED_HISTORY_TREE);
-        if pointer {
-            self.drain_before_publish()?;
-            return self.repo.store.put(namespace, key, bytes);
-        }
-        let bytes: Arc<[u8]> = Arc::from(bytes);
+        if let Some(Queue::Held(held)) = &self.queue
+            && !held.lock().expect("held puts lock").is_empty()
         {
-            let mut pending = self.batch.pending.lock().expect("write-behind lock");
-            if pending.objects.contains_key(&(namespace, *key)) {
-                return Ok(());
-            }
-            pending.count += 1;
-            pending.objects.insert((namespace, *key), Arc::clone(&bytes));
+            return Err(StoreError::Unavailable {
+                what: "write-behind queue has held puts".to_string(),
+            });
         }
-        let put = Put {
-            namespace,
-            key: *key,
-            bytes,
-            base: base.copied(),
-            batch: Arc::clone(&self.batch),
-        };
-        match queue {
-            Queue::Threads(sender) => {
-                if sender.send(put).is_err() {
-                    panic!("land writers exited");
-                }
-            }
-            Queue::Held(held) => held.lock().expect("held puts lock").push_back(put),
-        }
-        Ok(())
+        self.drain()
     }
 }
 
 impl<S: ObjectStore + RefStore> ObjectStore for WriteBehind<S> {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
-        self.behind(namespace, key, bytes, None)
+        if matches!(namespace, Namespace::Derived(DERIVED_ROOT_TREE)) {
+            self.drain_before_publish()?;
+            return self.repo.store.put(namespace, key, bytes);
+        }
+        match &self.queue {
+            None => self.repo.store.put(namespace, key, bytes),
+            Some(Queue::Threads(_)) => {
+                let shared: Arc<[u8]> = Arc::from(bytes);
+                let should_flush = {
+                    let mut buffered = self.buffered.lock().expect("write-behind buffer lock");
+                    buffered.push((namespace, *key, shared));
+                    buffered.len() >= BUFFER_FLUSH_THRESHOLD
+                };
+                if should_flush {
+                    self.flush_buffer();
+                }
+                Ok(())
+            }
+            Some(Queue::Held(held)) => {
+                let item = [(namespace, *key, Arc::from(bytes))];
+                self.batch.stage_many(&item);
+                let (namespace, key, bytes) = item.into_iter().next().expect("one item");
+                held.lock().expect("held puts lock").push_back(Put {
+                    namespace,
+                    key,
+                    bytes,
+                    batch: Arc::clone(&self.batch),
+                });
+                Ok(())
+            }
+        }
     }
 
-    fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
-        self.behind(namespace, key, bytes, Some(base))
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        if objects.is_empty() {
+            return Ok(());
+        }
+        if objects
+            .iter()
+            .any(|(namespace, _, _)| matches!(namespace, Namespace::Derived(DERIVED_ROOT_TREE)))
+        {
+            for (namespace, key, bytes) in objects {
+                self.put(*namespace, key, bytes)?;
+            }
+            return Ok(());
+        }
+        match &self.queue {
+            None => self.repo.store.put_many(objects),
+            Some(Queue::Threads(queue)) => {
+                self.flush_buffer();
+                let staged: Vec<StagedItem> = objects
+                    .iter()
+                    .map(|(namespace, key, bytes)| (*namespace, *key, Arc::from(*bytes)))
+                    .collect();
+                self.batch.stage_many(&staged);
+                queue.push_chunks(&self.batch, staged);
+                Ok(())
+            }
+            Some(Queue::Held(held)) => {
+                let staged: Vec<StagedItem> = objects
+                    .iter()
+                    .map(|(namespace, key, bytes)| (*namespace, *key, Arc::from(*bytes)))
+                    .collect();
+                self.batch.stage_many(&staged);
+                let mut guard = held.lock().expect("held puts lock");
+                for (namespace, key, bytes) in staged {
+                    guard.push_back(Put {
+                        namespace,
+                        key,
+                        bytes,
+                        batch: Arc::clone(&self.batch),
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        if self.queue.is_some()
-            && let Some(found) = self
-                .batch
-                .pending
-                .lock()
-                .expect("write-behind lock")
-                .objects
-                .get(&(namespace, *key))
+        if namespace == Namespace::Derived(DERIVED_ROOT_TREE)
+            && let Some(live_trees) = &self.live_trees
+            && let Some(root) = live_trees.get_root(key)
         {
-            return Ok(Some(found.to_vec()));
+            return Ok(Some(root.0.to_vec()));
+        }
+        if namespace == Namespace::Tree
+            && let Some(live_trees) = &self.live_trees
+            && let Some(bytes) = live_trees.get(key)
+        {
+            return Ok(Some(bytes));
+        }
+        {
+            let buffered = self.buffered.lock().expect("write-behind buffer lock");
+            for (ns, k, bytes) in buffered.iter().rev() {
+                if *ns == namespace && k == key {
+                    return Ok(Some(bytes.to_vec()));
+                }
+            }
+        }
+        if let Some(bytes) = self.batch.get(namespace, key) {
+            return Ok(Some(bytes));
         }
         self.repo.store.get(namespace, key)
     }
 
+    fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
+        if self.queue.is_some() {
+            return self.put(namespace, key, bytes);
+        }
+        self.repo.store.put_delta(namespace, key, bytes, base)
+    }
+
     fn get_frame(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        self.drain()?;
         self.repo.store.get_frame(namespace, key)
     }
 }

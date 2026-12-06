@@ -7,6 +7,7 @@ use crate::wire::{
     Limits, MergeRequest, WriteRequest, WriteResponse, decode_cas, encode_blame, encode_bool, encode_changes, encode_file, encode_hash,
     encode_hashes, encode_land, encode_option_hash, encode_refs,
 };
+use nanoversion_core::cache::TreeCache;
 use nanoversion_core::codec::DecodeError;
 use nanoversion_core::{Canary, Change, Changeset, Hash, LandOutcome, ObjectStore, Path, RefStore, Refusal, Repo};
 use nanoversion_http::{Handler, Reply, Request, Response};
@@ -57,6 +58,14 @@ pub fn ref_owner(name: &str, servers: u64) -> u64 {
     folded % servers
 }
 
+struct StagedWrite {
+    candidate: Hash,
+    changeset: Changeset,
+    changeset_bytes: Vec<u8>,
+    blobs: Vec<(Hash, Vec<u8>)>,
+    land: String,
+}
+
 impl<S: ObjectStore + RefStore + 'static> Handler for RepoService<S> {
     fn handle(&self, request: Request) -> Response {
         self.answer(&request).with_header(crate::ID_HEADER, Hash::SCHEME)
@@ -72,7 +81,41 @@ impl<S: ObjectStore + RefStore + 'static> Handler for RepoService<S> {
         }
         let finish = move |result: Result<Vec<u8>, Refusal>| reply.send(respond(result));
         if endpoint == "write" {
-            return match self.write_commit(&request.body) {
+            let decoded_req = match decoded(WriteRequest::decode(&request.body, &self.limits), "changes_max") {
+                Ok(decoded_req) => decoded_req,
+                Err(refusal) => return finish(Err(refusal)),
+            };
+            if let Some(combiner) = &self.combiner
+                && let Some(name) = &decoded_req.land
+                && self.owns_locally(name)
+            {
+                return match self.stage_write(decoded_req) {
+                    Err(refusal) => finish(Err(refusal)),
+                    Ok(staged) => {
+                        let candidate = staged.candidate;
+                        combiner.write_land_then(
+                            &staged.land,
+                            candidate,
+                            staged.changeset,
+                            staged.changeset_bytes,
+                            staged.blobs,
+                            Box::new(move |result| {
+                                finish(result.map(|landed| {
+                                    let changeset = match &landed {
+                                        LandOutcome::Landed { changeset, .. } => *changeset,
+                                    };
+                                    WriteResponse {
+                                        changeset,
+                                        landed: Some(landed),
+                                    }
+                                    .encode()
+                                }))
+                            }),
+                        );
+                    }
+                };
+            }
+            return match self.write_commit_request(decoded_req) {
                 Err(refusal) => finish(Err(refusal)),
                 Ok((changeset, None)) => finish(Ok(WriteResponse { changeset, landed: None }.encode())),
                 Ok((changeset, Some(name))) => self.land_then(
@@ -210,7 +253,10 @@ fn split(request: &Request) -> Result<(&str, &str), Refusal> {
 }
 
 impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
-    pub fn new(repo: Repo<S>, limits: Limits) -> Self {
+    pub fn new(mut repo: Repo<S>, limits: Limits) -> Self {
+        if repo.config.land_tree_cache_entries_max > 0 {
+            repo.tree_cache = Arc::new(TreeCache::new(repo.config.land_tree_cache_entries_max));
+        }
         Self {
             repo: Arc::new(repo),
             limits,
@@ -229,6 +275,28 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     pub fn with_combiner(mut self, config: CombinerConfig) -> Self {
         self.combiner = Some(Combiner::new(Arc::clone(&self.repo), config));
         self
+    }
+
+    fn root_tree_cached(&self, changeset: &Hash) -> Result<Hash, Refusal> {
+        if let Some(combiner) = &self.combiner
+            && let Some(root) = combiner.cached_root(changeset)
+        {
+            return Ok(root);
+        }
+        self.repo.root_tree(changeset)
+    }
+
+    fn read_file_cached(&self, changeset: &Hash, path: &Path) -> Result<Option<Vec<u8>>, Refusal> {
+        if let Some(combiner) = &self.combiner {
+            return combiner.read_file_cached(changeset, path);
+        }
+        self.repo.read_file(changeset, path)
+    }
+
+    fn owns_locally(&self, name: &str) -> bool {
+        self.peers
+            .as_ref()
+            .is_none_or(|peers| peers.owner(name, self.repo.config.canary).is_none())
     }
 
     fn land_then(&self, name: &str, changeset: &Hash, forwarded: bool, reply: Landed) {
@@ -263,7 +331,7 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
         match endpoint {
             "health" => Ok(b"ok".to_vec()),
             "changeset" => Ok(repo.changeset(&hash_arg(rest)?)?.encode()),
-            "root-tree" => Ok(encode_hash(&repo.root_tree(&hash_arg(rest)?)?)),
+            "root-tree" => Ok(encode_hash(&self.root_tree_cached(&hash_arg(rest)?)?)),
             "diff" => {
                 let (from, to) = two_hashes(rest)?;
                 Ok(encode_changes(&repo.diff(&from, &to)?))
@@ -304,7 +372,7 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
             }
             "file" => {
                 let (changeset, path) = hash_and_path(rest)?;
-                Ok(encode_file(repo.read_file(&changeset, &path)?.as_deref()))
+                Ok(encode_file(self.read_file_cached(&changeset, &path)?.as_deref()))
             }
             _ => Err(Refusal::Invalid {
                 what: format!("no endpoint GET {}", request.path()),
@@ -353,7 +421,29 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     }
 
     fn write(&self, body: &[u8]) -> Result<Vec<u8>, Refusal> {
-        let (id, land) = self.write_commit(body)?;
+        let request = decoded(WriteRequest::decode(body, &self.limits), "changes_max")?;
+        if let Some(combiner) = &self.combiner
+            && let Some(name) = &request.land
+            && self.owns_locally(name)
+        {
+            let staged = self.stage_write(request)?;
+            let landed = combiner.write_land(
+                &staged.land,
+                staged.candidate,
+                staged.changeset,
+                staged.changeset_bytes,
+                staged.blobs,
+            )?;
+            let changeset = match &landed {
+                LandOutcome::Landed { changeset, .. } => *changeset,
+            };
+            return Ok(WriteResponse {
+                changeset,
+                landed: Some(landed),
+            }
+            .encode());
+        }
+        let (id, land) = self.write_commit_request(request)?;
         let landed = match &land {
             Some(name) => Some(self.land(name, &id, false)?),
             None => None,
@@ -361,8 +451,58 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
         Ok(WriteResponse { changeset: id, landed }.encode())
     }
 
-    fn write_commit(&self, body: &[u8]) -> Result<(Hash, Option<String>), Refusal> {
-        let request = decoded(WriteRequest::decode(body, &self.limits), "changes_max")?;
+    fn stage_write(&self, request: WriteRequest) -> Result<StagedWrite, Refusal> {
+        let land = request.land.expect("staged write has land target");
+        ref_name_check(&land)?;
+        let mut changes: BTreeMap<Path, Change> = BTreeMap::new();
+        let mut blobs: Vec<(Hash, Vec<u8>)> = Vec::with_capacity(request.edits.len());
+        for edit in request.edits {
+            let change = match edit.content {
+                Some((kind, bytes)) => {
+                    if bytes.len() as u64 > self.repo.config.blob_bytes_max {
+                        return Err(Refusal::Full {
+                            bound: "blob_bytes_max",
+                            value: bytes.len() as u64,
+                        });
+                    }
+                    let blob = Hash::of(&bytes);
+                    let len = bytes.len() as u64;
+                    blobs.push((blob, bytes));
+                    Change::Put {
+                        path: edit.path.clone(),
+                        kind,
+                        blob,
+                        bytes: len,
+                    }
+                }
+                None => Change::Delete { path: edit.path.clone() },
+            };
+            if changes.insert(edit.path, change).is_some() {
+                return Err(Refusal::Invalid {
+                    what: "write names a path twice".to_string(),
+                });
+            }
+        }
+        let changeset = Changeset {
+            parents: request.parent.into_iter().collect(),
+            author: request.author,
+            message: request.message,
+            time_ms: request.time_ms,
+            changes: changes.into_values().collect(),
+        };
+        self.repo.check_limits(&changeset)?;
+        let changeset_bytes = changeset.encode();
+        let candidate = Hash::of(&changeset_bytes);
+        Ok(StagedWrite {
+            candidate,
+            changeset,
+            changeset_bytes,
+            blobs,
+            land,
+        })
+    }
+
+    fn write_commit_request(&self, request: WriteRequest) -> Result<(Hash, Option<String>), Refusal> {
         if let Some(name) = &request.land {
             ref_name_check(name)?;
         }

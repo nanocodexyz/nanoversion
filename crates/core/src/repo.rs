@@ -32,11 +32,11 @@ impl Config {
             blob_bytes_max: 64 * 1024 * 1024,
             tree_entries_max: 65_536,
             land_attempts_max: 16,
-            land_batch_max: 512,
+            land_batch_max: 1024,
             land_log_heads_max: 1024,
             land_walk_changesets_max: 256,
             land_overlay_objects_max: 1 << 16,
-            land_tree_cache_entries_max: 1 << 16,
+            land_tree_cache_entries_max: 1 << 18,
             merge_lines_max: 200_000,
             history_entries_max: 10_000,
             canary: Canary::None,
@@ -319,7 +319,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         Ok(())
     }
 
-    pub(crate) fn check_limits(&self, changeset: &Changeset) -> Result<(), Refusal> {
+    pub fn check_limits(&self, changeset: &Changeset) -> Result<(), Refusal> {
         let limits = [
             ("author_bytes_max", changeset.author.len() as u64, self.config.author_bytes_max),
             ("message_bytes_max", changeset.message.len() as u64, self.config.message_bytes_max),

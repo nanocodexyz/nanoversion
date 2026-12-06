@@ -1,20 +1,51 @@
 use crate::cache::{ObjectCache, TreeCache};
-use crate::derived::{AncestryMap, DERIVED_ANCESTRY, DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
+use crate::derived::{AncestryMap, DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
 use crate::hash::Hash;
 use crate::model::{Change, Changeset, Path};
 use crate::repo::{Canary, LandOutcome, Refusal, Repo};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::repo::{Entry, EntryKind, Tree};
 use crate::store::{Namespace, ObjectStore, RefStore, StoreError};
 use crate::tree::{Edit, Flavor, Trees};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+use std::sync::RwLock;
 
 const PATH_KEY_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const PATH_KEY_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+#[derive(Default)]
+struct U64Hasher(u64);
+
+impl Hasher for U64Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(PATH_KEY_PRIME);
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct U64Hashed;
+
+impl BuildHasher for U64Hashed {
+    type Hasher = U64Hasher;
+    fn build_hasher(&self) -> U64Hasher {
+        U64Hasher(0)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Touched {
-    files: BTreeSet<u64>,
-    directories: BTreeSet<u64>,
+    files: HashSet<u64, U64Hashed>,
+    directories: HashSet<u64, U64Hashed>,
 }
 
 fn path_key_step(state: u64, byte: u8) -> u64 {
@@ -39,6 +70,12 @@ impl Touched {
             state = path_key_step(state, byte);
         }
         self.files.insert(state);
+    }
+
+    pub fn insert_all(&mut self, changes: &[Change]) {
+        for change in changes {
+            self.insert(change.path());
+        }
     }
 
     pub fn extend(&mut self, other: &Touched) {
@@ -76,13 +113,157 @@ pub enum Prepare {
     Done(Result<LandOutcome, Refusal>),
 }
 
+#[derive(Default, Clone)]
+pub struct LandSnapshot {
+    pub trusted: bool,
+    pub heads: Vec<(Hash, Arc<Touched>)>,
+}
+
+pub fn fast_prepare(snapshot: &LandSnapshot, candidate: Hash, loaded: &Changeset, canary: Canary) -> Option<Prepared> {
+    if !snapshot.trusted || loaded.parents.len() > 1 {
+        return None;
+    }
+    match snapshot.head() {
+        None => {
+            if loaded.first_parent().is_some() {
+                return None;
+            }
+            Some(Prepared {
+                candidate,
+                changes: loaded.changes.clone(),
+                loaded: loaded.clone(),
+                onto: None,
+                attempts: 0,
+                store_error: None,
+            })
+        }
+        Some(head) => {
+            if head == candidate {
+                return None;
+            }
+            let base = loaded.first_parent()?;
+            let ok = base == head
+                || (canary == Canary::CombinerSkipsRebase && snapshot.knows(&base))
+                || snapshot.unchanged_since(&base, &loaded.changes);
+            if !ok {
+                return None;
+            }
+            Some(Prepared {
+                candidate,
+                changes: loaded.changes.clone(),
+                loaded: loaded.clone(),
+                onto: Some(head),
+                attempts: 0,
+                store_error: None,
+            })
+        }
+    }
+}
+
+impl LandSnapshot {
+    pub fn head(&self) -> Option<Hash> {
+        self.heads.last().map(|(head, _)| *head)
+    }
+
+    pub fn knows(&self, head: &Hash) -> bool {
+        self.heads.iter().rev().any(|(known, _)| known == head)
+    }
+
+    pub fn unchanged_since(&self, from: &Hash, changes: &[Change]) -> bool {
+        let Some(position) = self.heads.iter().rposition(|(head, _)| head == from) else {
+            return false;
+        };
+        !self.heads[position + 1..].iter().any(|(_, touched)| touched.overlaps(changes))
+    }
+}
+
+const LIVE_TREE_SHARDS: usize = 64;
+
+type LiveTreeMap = HashMap<Hash, Arc<[u8]>, crate::store::KeyHashed>;
+
+type LiveRootMap = HashMap<Hash, Hash, crate::store::KeyHashed>;
+
+#[derive(Default)]
+struct LiveTreeShard {
+    young: LiveTreeMap,
+    mid: LiveTreeMap,
+    old: LiveTreeMap,
+    roots_young: LiveRootMap,
+    roots_mid: LiveRootMap,
+    roots_old: LiveRootMap,
+}
+
+pub struct LiveTrees {
+    shards: Vec<RwLock<LiveTreeShard>>,
+}
+
+impl Default for LiveTrees {
+    fn default() -> LiveTrees {
+        LiveTrees::new()
+    }
+}
+
+impl LiveTrees {
+    pub fn new() -> LiveTrees {
+        LiveTrees {
+            shards: (0..LIVE_TREE_SHARDS).map(|_| RwLock::new(LiveTreeShard::default())).collect(),
+        }
+    }
+
+    fn shard(&self, key: &Hash) -> &RwLock<LiveTreeShard> {
+        &self.shards[usize::from(key.0[0]) & (LIVE_TREE_SHARDS - 1)]
+    }
+
+    pub fn insert(&self, key: Hash, bytes: &[u8]) {
+        let mut shard = self.shard(&key).write().expect("live trees lock");
+        shard.young.entry(key).or_insert_with(|| Arc::from(bytes));
+    }
+
+    pub fn insert_root(&self, changeset: Hash, root: Hash) {
+        let mut shard = self.shard(&changeset).write().expect("live trees lock");
+        shard.roots_young.insert(changeset, root);
+    }
+
+    pub fn get(&self, key: &Hash) -> Option<Vec<u8>> {
+        let shard = self.shard(key).read().expect("live trees lock");
+        shard
+            .young
+            .get(key)
+            .or_else(|| shard.mid.get(key))
+            .or_else(|| shard.old.get(key))
+            .map(|bytes| bytes.to_vec())
+    }
+
+    pub fn get_root(&self, changeset: &Hash) -> Option<Hash> {
+        let shard = self.shard(changeset).read().expect("live trees lock");
+        shard
+            .roots_young
+            .get(changeset)
+            .or_else(|| shard.roots_mid.get(changeset))
+            .or_else(|| shard.roots_old.get(changeset))
+            .copied()
+    }
+
+    pub fn rotate(&self) {
+        for lock in &self.shards {
+            let mut shard = lock.write().expect("live trees lock");
+            shard.old = std::mem::take(&mut shard.mid);
+            shard.mid = std::mem::take(&mut shard.young);
+            shard.roots_old = std::mem::take(&mut shard.roots_mid);
+            shard.roots_mid = std::mem::take(&mut shard.roots_young);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LandLog {
-    heads: VecDeque<(Hash, Touched)>,
+    heads: VecDeque<(Hash, Arc<Touched>)>,
     trees: Option<Arc<TreeCache>>,
+    live_trees: Option<Arc<LiveTrees>>,
     objects: Option<ObjectCache>,
     ancestry: AncestryMap,
     trusted: bool,
+    defer_trees: bool,
     root: Option<(Hash, Hash)>,
 }
 
@@ -95,11 +276,31 @@ impl LandLog {
         self.heads.back().map(|(head, _)| *head)
     }
 
+    pub fn trusted(&self) -> bool {
+        self.trusted
+    }
+
+    pub fn set_tree_cache(&mut self, cache: Arc<TreeCache>) {
+        self.trees = Some(cache);
+    }
+
+    pub fn set_defer_trees(&mut self, defer: bool, live_trees: Arc<LiveTrees>) {
+        self.defer_trees = defer;
+        self.live_trees = Some(live_trees);
+    }
+
+    pub fn snapshot(&self) -> LandSnapshot {
+        LandSnapshot {
+            trusted: self.trusted,
+            heads: self.heads.iter().cloned().collect(),
+        }
+    }
+
     fn reset(&mut self, head: Option<Hash>) {
         self.trusted = false;
         self.heads.clear();
         if let Some(head) = head {
-            self.heads.push_back((head, Touched::default()));
+            self.heads.push_back((head, Arc::new(Touched::default())));
         }
     }
 
@@ -108,7 +309,7 @@ impl LandLog {
         while self.heads.len() as u64 >= heads_max {
             self.heads.pop_front();
         }
-        self.heads.push_back((head, touched));
+        self.heads.push_back((head, Arc::new(touched)));
     }
 
     fn knows(&self, head: &Hash) -> bool {
@@ -122,6 +323,11 @@ impl LandLog {
             touched.extend(step);
         }
         Some(touched)
+    }
+
+    fn unchanged_since(&self, from: &Hash, changes: &[Change]) -> Option<bool> {
+        let position = self.heads.iter().rposition(|(head, _)| head == from)?;
+        Some(!self.heads.iter().skip(position + 1).any(|(_, step)| step.overlaps(changes)))
     }
 }
 
@@ -248,6 +454,71 @@ impl<S: RefStore> RefStore for Overlay<'_, S> {
     fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
         self.inner.compare_and_swap(name, expected, new)
     }
+    fn list_refs(&self, prefix: &str) -> Result<Vec<(String, Hash)>, StoreError> {
+        self.inner.list_refs(prefix)
+    }
+}
+
+struct TreeSink<'a, S> {
+    inner: &'a S,
+    live: &'a LiveTrees,
+}
+
+impl<S: ObjectStore> ObjectStore for TreeSink<'_, S> {
+    fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+        if namespace == Namespace::Tree {
+            self.live.insert(*key, bytes);
+            return Ok(());
+        }
+        self.inner.put(namespace, key, bytes)
+    }
+
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        let mut keep: Vec<(Namespace, Hash, &[u8])> = Vec::new();
+        for &(namespace, key, bytes) in objects {
+            if namespace == Namespace::Tree {
+                self.live.insert(key, bytes);
+            } else {
+                keep.push((namespace, key, bytes));
+            }
+        }
+        if keep.is_empty() {
+            return Ok(());
+        }
+        self.inner.put_many(&keep)
+    }
+
+    fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        if namespace == Namespace::Tree
+            && let Some(bytes) = self.live.get(key)
+        {
+            return Ok(Some(bytes));
+        }
+        self.inner.get(namespace, key)
+    }
+
+    fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
+        if namespace == Namespace::Tree {
+            self.live.insert(*key, bytes);
+            return Ok(());
+        }
+        self.inner.put_delta(namespace, key, bytes, base)
+    }
+
+    fn get_frame(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_frame(namespace, key)
+    }
+}
+
+impl<S: RefStore> RefStore for TreeSink<'_, S> {
+    fn get_ref(&self, name: &str) -> Result<Option<Hash>, StoreError> {
+        self.inner.get_ref(name)
+    }
+
+    fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
+        self.inner.compare_and_swap(name, expected, new)
+    }
+
     fn list_refs(&self, prefix: &str) -> Result<Vec<(String, Hash)>, StoreError> {
         self.inner.list_refs(prefix)
     }
@@ -457,10 +728,11 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         pending: &mut Pending<T>,
     ) -> (Vec<Stacked<T>>, Touched) {
         let skips = self.config.canary == Canary::CombinerSkipsRebase;
-        let mut stack: Vec<Stacked<T>> = Vec::new();
+        let mut stack: Vec<Stacked<T>> = Vec::with_capacity(items.len());
         let mut batch = Touched::default();
         let mut trees = Trees::default();
         let mut since: BTreeMap<Hash, Option<Touched>> = BTreeMap::new();
+        let mut encoded: Vec<(Hash, Vec<u8>)> = Vec::with_capacity(items.len());
         for (order, (tag, item)) in items.into_iter().enumerate() {
             if head.is_none() && !stack.is_empty() {
                 pending.deferred.push((order, tag, item));
@@ -482,16 +754,30 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 pending.deferred.push((order, tag, item));
                 continue;
             }
-            batch.extend(&Touched::of(&item.changes));
-            match self.stack_one(head, &stack, &item, known) {
-                Ok(id) => stack.push(Stacked {
-                    order,
-                    tag,
-                    prepared: item,
-                    id,
-                }),
+            batch.insert_all(&item.changes);
+            match self.stack_one_encoded(head, &stack, &item, known) {
+                Ok((id, bytes)) => {
+                    encoded.push((id, bytes));
+                    stack.push(Stacked {
+                        order,
+                        tag,
+                        prepared: item,
+                        id,
+                    });
+                }
                 Err(Refusal::Store(error)) => self.retry_later(pending, order, tag, item, Some(error)),
                 Err(refusal) => self.refuse(pending, order, tag, item, Err(refusal)),
+            }
+        }
+        if !encoded.is_empty() {
+            let refs: Vec<(Namespace, Hash, &[u8])> = encoded
+                .iter()
+                .map(|(id, bytes)| (Namespace::Changeset, *id, bytes.as_slice()))
+                .collect();
+            if let Err(error) = self.store.put_many(&refs) {
+                for stacked in stack.drain(..) {
+                    self.retry_later(pending, stacked.order, stacked.tag, stacked.prepared, Some(error.clone()));
+                }
             }
         }
         (stack, batch)
@@ -509,12 +795,12 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             return Valid::Ready(item);
         }
         let skips = self.config.canary == Canary::CombinerSkipsRebase;
+        let _ = since;
         let reusable = match (item.onto, head) {
-            (Some(from), Some(_)) => since
-                .entry(from)
-                .or_insert_with(|| log.since(&from))
-                .as_ref()
-                .is_some_and(|touched| skips || !touched.overlaps(&item.loaded.changes)),
+            (Some(from), Some(_)) => match log.unchanged_since(&from, &item.loaded.changes) {
+                Some(unchanged) => skips || unchanged,
+                None => false,
+            },
             _ => false,
         };
         if reusable {
@@ -536,10 +822,17 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         }
     }
 
-    fn stack_one<T>(&self, head: Option<Hash>, stack: &[Stacked<T>], item: &Prepared, known: &mut AncestryMap) -> Result<Hash, Refusal> {
+    fn stack_one_encoded<T>(
+        &self,
+        head: Option<Hash>,
+        stack: &[Stacked<T>],
+        item: &Prepared,
+        known: &mut AncestryMap,
+    ) -> Result<(Hash, Vec<u8>), Refusal> {
+        let _ = known;
         let mut onto = stack.last().map(|stacked| stacked.id).or(head);
         if stack.is_empty() && (head.is_none() || (item.loaded.first_parent() == onto && item.changes == item.loaded.changes)) {
-            return Ok(item.candidate);
+            return Ok((item.candidate, item.loaded.encode()));
         }
         if self.config.canary == Canary::CombinerDropsCandidate && stack.len() >= 2 {
             onto = Some(stack[stack.len() - 2].id);
@@ -554,11 +847,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         self.check_limits(&changeset)?;
         let bytes = changeset.encode();
         let id = Hash::of(&bytes);
-        self.store.put(Namespace::Changeset, &id, &bytes)?;
-        let ancestry = self.ancestry_compute(changeset.parents, known)?;
-        self.put_derived(DERIVED_ANCESTRY, &id, &ancestry.encode())?;
-        known.insert(id, ancestry);
-        Ok(id)
+        Ok((id, bytes))
     }
 
     fn stack_trees<T>(&self, head: Option<Hash>, stack: &[Stacked<T>], log: &LandLog) -> Result<Option<HistoryJob>, Refusal> {
@@ -591,13 +880,125 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 })
             })
             .collect();
-        let root = self.rewrite_root_edits(&root, &edits, Flavor::Content)?;
-        self.put_derived_hash(DERIVED_ROOT_TREE, &top, &root)?;
+        let root = if log.defer_trees
+            && self.config.canary == Canary::None
+            && let Some(live) = &log.live_trees
+        {
+            let sink_repo = Repo::sharing_cache(
+                TreeSink { inner: &self.store, live },
+                self.config.clone(),
+                Arc::clone(&self.tree_cache),
+            );
+            let root = sink_repo.rewrite_root_parallel(&root, &edits)?;
+            live.insert_root(top, root);
+            root
+        } else {
+            let root = self.rewrite_root_parallel(&root, &edits)?;
+            self.put_derived_hash(DERIVED_ROOT_TREE, &top, &root)?;
+            root
+        };
         let changes = stack
             .iter()
             .flat_map(|stacked| stacked.prepared.changes.iter().map(|change| (change.clone(), stacked.id)))
             .collect();
         Ok(Some(HistoryJob { head, top, root, changes }))
+    }
+
+    fn rewrite_root_parallel(&self, base: &Hash, edits: &[Edit]) -> Result<Hash, Refusal> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.rewrite_root_edits(base, edits, Flavor::Content)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if edits.len() < 32
+                || edits
+                    .iter()
+                    .any(|edit| edit.parts.len() < 2 || matches!(edit.change, Change::Delete { .. }))
+            {
+                return self.rewrite_root_edits(base, edits, Flavor::Content);
+            }
+            let base_tree = self.tree_shared(base)?;
+            let mut groups: BTreeMap<&str, Vec<Edit>> = BTreeMap::new();
+            for edit in edits {
+                groups.entry(edit.parts[0]).or_default().push(Edit {
+                    parts: edit.parts[1..].to_vec(),
+                    change: edit.change,
+                    changeset: edit.changeset,
+                });
+            }
+            if groups.len() < 2 {
+                return self.rewrite_root_edits(base, edits, Flavor::Content);
+            }
+            let mut targets: Vec<(usize, Hash, Vec<Edit>)> = Vec::with_capacity(groups.len());
+            for (name, sub_edits) in groups {
+                let Ok(index) = base_tree.entries.binary_search_by(|entry| entry.name.as_str().cmp(name)) else {
+                    return self.rewrite_root_edits(base, edits, Flavor::Content);
+                };
+                let entry = &base_tree.entries[index];
+                if entry.kind != EntryKind::Directory {
+                    return self.rewrite_root_edits(base, edits, Flavor::Content);
+                }
+                targets.push((index, entry.hash, sub_edits));
+            }
+            let workers = targets.len().min(32);
+            let chunk_size = targets.len().div_ceil(workers);
+            let updated: Result<Vec<(usize, Hash, u64)>, Refusal> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in targets.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || -> Result<Vec<(usize, Hash, u64)>, Refusal> {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for (index, child_hash, sub_edits) in chunk {
+                            let new_hash = self.rewrite_root_edits(child_hash, sub_edits, Flavor::Content)?;
+                            let new_tree = self.tree_shared(&new_hash)?;
+                            out.push((*index, new_hash, new_tree.bytes_total()));
+                        }
+                        Ok(out)
+                    }));
+                }
+                let mut all = Vec::with_capacity(targets.len());
+                for handle in handles {
+                    all.extend(handle.join().expect("subtree rewrite thread")?);
+                }
+                Ok(all)
+            });
+            let updated = updated?;
+            let mut entries: Vec<Entry> = base_tree.entries.clone();
+            for (index, hash, bytes) in updated {
+                entries[index].hash = hash;
+                entries[index].bytes = bytes;
+            }
+            let new_root = Tree { entries };
+            let bytes = new_root.encode();
+            let hash = Hash::of(&bytes);
+            if hash != *base {
+                self.store.put_delta(Namespace::Tree, &hash, &bytes, base)?;
+            }
+            self.tree_cache.insert(hash, Arc::new(new_root));
+            Ok(hash)
+        }
+    }
+
+    pub fn persist_trees(&self, job: &HistoryJob, base_root: Option<Hash>) -> Result<Hash, Refusal> {
+        if let Some(existing) = self.derived_hash(DERIVED_ROOT_TREE, &job.top)? {
+            return Ok(existing);
+        }
+        let base = match base_root {
+            Some(root) => root,
+            None => self.root_tree(&job.head)?,
+        };
+        let edits: Vec<Edit> = job
+            .changes
+            .iter()
+            .map(|(change, changeset)| Edit {
+                parts: change.path().components().collect(),
+                change,
+                changeset: Some(*changeset),
+            })
+            .collect();
+        let root = self.rewrite_root_parallel(&base, &edits)?;
+        self.put_derived_hash(DERIVED_ROOT_TREE, &job.top, &root)?;
+        Ok(root)
     }
 
     pub fn publish_root(&self, job: &HistoryJob) -> Result<(), Refusal> {
