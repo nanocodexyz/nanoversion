@@ -10,6 +10,7 @@ export interface Env {
   REPO_CACHE_BYTES_MAX: string;
   MIRROR_REFS?: string;
   FLUSH_DELAY_MS?: string;
+  LANES?: string;
   NV_AUTH_KEYS?: string;
 }
 

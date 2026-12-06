@@ -125,6 +125,21 @@ sparse_files=$(find "$WORK/sparse" -path "$WORK/sparse/.nv" -prune -o -type f -p
 [ "$sparse_files" -eq "$FILES" ] || fail "sparse clone has $sparse_files files, wanted $FILES"
 grep -q "fetched $((3 + FILES)) objects" "$WORK/clone-sparse.out" || fail "sparse clone fetched more than 3 trees + $FILES blobs"
 
+cd "$WORK/a"
+"$NV" sync >/dev/null 2>&1 || true
+for ref in lane-1 lane-2 lane-3 lane-4; do
+  echo "edit for $ref" >lane.txt
+  "$NV" commit -m "a: edit for $ref" >/dev/null
+  "$NV" land --ref "$ref" >"$WORK/land-$ref.out" 2>&1 || { cat "$WORK/land-$ref.out"; fail "land on $ref"; }
+done
+listed=$(curl -fs "$EDGE/v1/refs" | grep -ao 'lane-[1-4]' | sort -u | wc -l)
+[ "$listed" -eq 4 ] || fail "ref list across lanes holds $listed of 4 lane refs"
+"$NV" clone "$EDGE" "$WORK/lane" --ref lane-3 >/dev/null
+grep -q "^edit for lane-3$" "$WORK/lane/lane.txt" || fail "clone of lane-3 lacks its edit"
+[ "$(find "$WORK/lane/src" -type f | wc -l)" -ge $((DIRS * FILES)) ] || fail "clone of lane-3 lacks main's files"
+echo "4 refs across $(curl -fs "$EDGE/v1/stats" | awk '$1 == "repo_lanes" { print $2 }') lanes: listed together, a clone of one reads main's objects from another lane"
+cd "$WORK"
+
 agent() {
   for land in $(seq "$LANDS"); do
     content="agent $1 land $land"

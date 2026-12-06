@@ -7,6 +7,7 @@ The nanoversion server at the edge: the same Rust core compiled to wasm32, objec
 - `src/index.ts`: the Worker. Routes `/v1/...` (repository `default`) and `/{repo}/v1/...`. Writes commit in the isolate and land through the repository's Durable Object over RPC; ref reads and ref mutations go to the object; frames come from the Cache API, the isolate, the object's pack index or R2; everything else runs in the isolate.
 - `src/repo.ts`: `RepoObject`, the Durable Object: SQLite tables `log` (the ring of unflushed batches with the refs they move), `refs`, `packindex` (one row per flushed pack), `warm` and `meta`, and the RPC methods `land`, `call`, `objects`, `dictionary` and `stats`.
 - `src/packindex.ts`: pack index rows and the in-memory fingerprint index over them.
+- `src/lanes.ts`: which lane (Durable Object) holds a ref, and merging ref lists and stats across lanes.
 - `src/combiner.ts`: batches calls into one round step, pipelines batches, writes each batch as one pack, publishes refs in order and asks for a dictionary once it has samples.
 - `src/pack.ts`: packs in the native segment record format.
 - `src/steps.ts`: the step loop (call, fetch what it needs, call again).
@@ -21,6 +22,7 @@ The nanoversion server at the edge: the same Rust core compiled to wasm32, objec
 | `REPOS` | Durable Object class `RepoObject` (SQLite-backed, migration `v1`) | refs, the pack index and the warm set, one object per repository |
 | `CACHE_BYTES_MAX` | var | frame cache bound per Worker isolate (32 MiB) |
 | `REPO_CACHE_BYTES_MAX` | var | frame cache bound per Durable Object (64 MiB) |
+| `LANES` | var | Durable Objects per new repository, refs spread over them by name (16, at most 64) |
 | `MIRROR_REFS` | var, optional | `0` stops mirroring refs into R2 |
 | `NV_AUTH_KEYS` | secret, optional | turns on capability tokens |
 

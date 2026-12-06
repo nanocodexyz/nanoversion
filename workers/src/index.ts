@@ -5,7 +5,9 @@ import { type Env, dropEngine, engines, route, toResponse } from "./serve";
 import { type Call, type Lookaside, flush, newContext, objectKey, run, unavailable } from "./steps";
 
 import { authorize } from "./auth";
+import { laneCount, laneName, laneOf, mergeRefLists, refOfTarget, scopeOf, sumStats } from "./lanes";
 import { handleUi } from "./ui/api";
+import { writeLandRef } from "./ui/wire";
 
 export { RepoObject } from "./repo";
 export { HubObject } from "./ui/hub";
@@ -24,6 +26,7 @@ const REPO_ENDPOINTS: Record<string, Set<string>> = {
 };
 
 let cache: ObjectCache | null = null;
+const laneCounts = new Map<string, number>();
 const dictionaries = new Map<string, { hash: Uint8Array | undefined; checkedMs: number }>();
 const totals = { ...counters(), lookasides: 0, requests: 0, edgeHits: 0, isolateHits: 0, objectStoreReads: 0, durableCalls: 0, framesFast: 0, framesStepped: 0 };
 
@@ -48,16 +51,42 @@ function repoCache(env: Env, repo: string): CacheView {
   return isolateCache(env).scoped(repo + "/");
 }
 
-function repoStub(env: Env, repo: string): DurableObjectStub<import("./repo").RepoObject> {
-  return env.REPOS.get(env.REPOS.idFromName(repo));
+function laneStub(env: Env, repo: string, lane: number): DurableObjectStub<import("./repo").RepoObject> {
+  return env.REPOS.get(env.REPOS.idFromName(laneName(repo, lane)));
 }
 
-function lookaside(env: Env, repo: string, spent: Cost): Lookaside {
-  return async (ids) => {
+async function lanesOf(env: Env, repo: string, spent: Cost): Promise<number> {
+  const known = laneCounts.get(repo);
+  if (known !== undefined) return known;
+  spent.durable++;
+  totals.durableCalls++;
+  const lanes = await laneStub(env, repo, 0).lanes(repo, laneCount(env.LANES));
+  laneCounts.set(repo, lanes);
+  return lanes;
+}
+
+function lookaside(env: Env, repo: string, spent: Cost, lanes: number, preferred: number | null): Lookaside {
+  const ask = async (lane: number, ids: string[]): Promise<[string, Uint8Array][]> => {
     spent.durable++;
     totals.durableCalls++;
     totals.lookasides++;
-    return (await repoStub(env, repo).objects(repo, ids)) as [string, Uint8Array][];
+    return (await laneStub(env, repo, lane).objects(scopeOf(repo, lanes, lane), ids, true)) as [string, Uint8Array][];
+  };
+  return async (ids) => {
+    const first = preferred ?? 0;
+    const found = await ask(first, ids);
+    if (lanes === 1 || found.length === ids.length) return found;
+    const have = new Set(found.map(([id]) => id));
+    const rest = ids.filter((id) => !have.has(id));
+    const others = Array.from({ length: lanes }, (_, lane) => lane).filter((lane) => lane !== first);
+    for (const answer of await Promise.all(others.map((lane) => ask(lane, rest)))) {
+      for (const [id, bytes] of answer) {
+        if (have.has(id)) continue;
+        have.add(id);
+        found.push([id, bytes]);
+      }
+    }
+    return found;
   };
 }
 
@@ -72,7 +101,8 @@ async function dictionaryOf(env: Env, repo: string, spent: Cost): Promise<Uint8A
   if (known !== undefined && (known.hash !== undefined || Date.now() - known.checkedMs < DICTIONARY_RECHECK_MS)) return known.hash;
   spent.durable++;
   totals.durableCalls++;
-  const hash = (await repoStub(env, repo).dictionary(repo)) ?? undefined;
+  const lanes = await lanesOf(env, repo, spent);
+  const hash = (await laneStub(env, repo, 0).dictionary(scopeOf(repo, lanes, 0))) ?? undefined;
   dictionaries.set(repo, { hash, checkedMs: Date.now() });
   return hash;
 }
@@ -94,15 +124,19 @@ const worker = {
     if (refused !== null) return refused;
     const spent = cost(context);
     const target = routed.path + url.search;
+    const lanes = await lanesOf(env, routed.repo, spent);
     if (endpoint === "stats") {
-      const repoStats = await repoStub(env, routed.repo).stats(routed.repo);
-      return new Response(repoStats + edgeStats(env), { headers: { "content-type": "text/plain" } });
+      const repoStats = await Promise.all(Array.from({ length: lanes }, (_, lane) => laneStub(env, routed.repo, lane).stats(scopeOf(routed.repo, lanes, lane))));
+      return new Response(sumStats(repoStats) + "repo_lanes " + lanes + "\n" + edgeStats(env), { headers: { "content-type": "text/plain" } });
     }
     if (REPO_ENDPOINTS[request.method]?.has(endpoint)) {
+      const body = new Uint8Array(await request.arrayBuffer());
+      if (endpoint === "refs" && lanes > 1) return refsEverywhere(env, routed.repo, lanes, target, spent);
+      const ref = refOfTarget(routed.path);
+      const lane = ref === null ? 0 : laneOf(ref, lanes);
       spent.durable++;
       totals.durableCalls++;
-      const body = new Uint8Array(await request.arrayBuffer());
-      const answer = await repoStub(env, routed.repo).call(routed.repo, request.method, target, body);
+      const answer = await laneStub(env, routed.repo, lane).call(scopeOf(routed.repo, lanes, lane), request.method, target, body);
       return toResponse(answer, costHeaders(spent));
     }
     if (request.method === "GET" && (endpoint === "object" || endpoint === "frame")) {
@@ -116,12 +150,21 @@ const worker = {
   },
 };
 
+async function refsEverywhere(env: Env, repo: string, lanes: number, target: string, spent: Cost): Promise<Response> {
+  spent.durable += lanes;
+  totals.durableCalls += lanes;
+  const answers = await Promise.all(Array.from({ length: lanes }, (_, lane) => laneStub(env, repo, lane).call(scopeOf(repo, lanes, lane), "GET", target, new Uint8Array(0))));
+  const refused = answers.find((answer) => answer.status !== 200);
+  if (refused !== undefined) return toResponse(refused, costHeaders(spent));
+  return new Response(mergeRefLists(answers.map((answer) => answer.body)), { headers: { "content-type": BINARY_TYPE, ...costHeaders(spent) } });
+}
+
 export default worker;
 
 async function step(env: Env, repo: string, call: Call, spent: Cost): Promise<{ answer: Answer; context: ReturnType<typeof newContext> }> {
   const hash = call.method === "POST" ? await dictionaryOf(env, repo, spent) : dictionaries.get(repo)?.hash;
   const context = newContext(repo, repoCache(env, repo), new DictionaryRef(hash));
-  context.index = lookaside(env, repo, spent);
+  context.index = lookaside(env, repo, spent, await lanesOf(env, repo, spent), null);
   try {
     const answer = await run(engines, env.OBJECTS, context, call);
     await flush(env.OBJECTS, context);
@@ -144,8 +187,13 @@ async function stateless(env: Env, repo: string, call: Call, spent: Cost): Promi
 
 async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<Response> {
   const hash = await dictionaryOf(env, repo, spent);
+  const lanes = await lanesOf(env, repo, spent);
   const context = newContext(repo, repoCache(env, repo), new DictionaryRef(hash));
-  context.index = lookaside(env, repo, spent);
+  let landsOn: string | null = null;
+  try {
+    landsOn = writeLandRef(call.body);
+  } catch {}
+  context.index = lookaside(env, repo, spent, lanes, landsOn === null ? null : laneOf(landsOn, lanes));
   let committed: Answer;
   try {
     committed = await run(engines, env.OBJECTS, context, { method: "POST", target: COMMIT_PATH, body: call.body });
@@ -168,7 +216,8 @@ async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<R
   const seeds = handOff ? written : seed === undefined ? [] : [seed];
   spent.durable++;
   totals.durableCalls++;
-  const landed = await repoStub(env, repo).land(repo, "/v1/land/" + encodeURIComponent(changeset.ref) + "/" + changeset.hex, seeds, samples);
+  const lane = laneOf(changeset.ref, lanes);
+  const landed = await laneStub(env, repo, lane).land(scopeOf(repo, lanes, lane), "/v1/land/" + encodeURIComponent(changeset.ref) + "/" + changeset.hex, seeds, samples);
   learnDictionary(repo, landed.dictionary);
   for (const object of landed.objects) repoCache(env, repo).set(object.id, object.bytes);
   if (landed.answer.status !== 200) return toResponse(landed.answer, costHeaders(spent));
@@ -186,7 +235,7 @@ async function framesOf(env: Env, repo: string, ids: string[], spent: Cost): Pro
     else missing.push(id);
   }
   if (missing.length === 0) return found;
-  for (const [id, bytes] of await lookaside(env, repo, spent)(missing)) {
+  for (const [id, bytes] of await lookaside(env, repo, spent, await lanesOf(env, repo, spent), null)(missing)) {
     found.set(id, bytes);
     held.set(id, bytes);
   }
@@ -252,7 +301,7 @@ async function storedFrame(env: Env, repo: string, id: string, spent: Cost): Pro
     return frameIsSelfContained(held) ? held : null;
   }
   spent.cache = "store";
-  const indexed = (await lookaside(env, repo, spent)([id]))[0]?.[1];
+  const indexed = (await lookaside(env, repo, spent, await lanesOf(env, repo, spent), null)([id]))[0]?.[1];
   if (indexed !== undefined) {
     repoCache(env, repo).set(id, indexed);
     return frameIsSelfContained(indexed) ? indexed : null;

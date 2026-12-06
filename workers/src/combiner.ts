@@ -60,6 +60,7 @@ export class Combiner {
     has: (id) => this.inflight.has(id),
   };
   onPublish: ((changes: Map<string, Uint8Array>, batch: Call[], answers: Answer[]) => void) | null = null;
+  onSamples: ((samples: [string, number][]) => void) | null = null;
   private queue: Queued[] = [];
   private draining = false;
   private chain: Promise<void> = Promise.resolve();
@@ -96,8 +97,18 @@ export class Combiner {
     });
   }
 
+  adopt(dictionary: Uint8Array): void {
+    if (this.dictionary() !== null) return;
+    this.published.set(DICTIONARY_REF, dictionary);
+    this.speculative.set(DICTIONARY_REF, dictionary);
+  }
+
   sample(objects: [string, number][]): void {
     if (this.dictionary() !== null || this.samples.requested) return;
+    if (this.onSamples !== null) {
+      if (objects.length > 0) this.onSamples(objects);
+      return;
+    }
     for (const [id, bytes] of objects) {
       const kind = id.startsWith("blob/") ? CLASS_BLOB : CLASS_OTHER;
       if (this.samples.bytes[kind] >= TRAIN_CLASS_BYTES || this.samples.counts[kind] >= TRAIN_CLASS_SAMPLES_MAX) continue;

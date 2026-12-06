@@ -19,6 +19,7 @@ interface Options {
   headers: Record<string, string>;
   script: string;
   settleMs: number;
+  refs: number;
 }
 
 function options(): Options {
@@ -49,6 +50,7 @@ function options(): Options {
     headers,
     script: value("script", "nanoversion"),
     settleMs: Number(value("settle-ms", "11000")),
+    refs: Number(value("refs", "1")),
   };
 }
 
@@ -298,6 +300,7 @@ async function main(): Promise<void> {
   await Promise.all(
     Array.from({ length: opts.agents }, async (_, agent) => {
       let base = seedHead;
+      const ref = opts.refs === 1 ? opts.ref : opts.ref + "-" + (agent % opts.refs);
       for (let land = 0; land < opts.lands; land++) {
         const file = "src/d" + (agent % 50) + "/f" + (agent % opts.seedFiles) + ".txt";
         const edits: [string, string][] = [
@@ -305,7 +308,7 @@ async function main(): Promise<void> {
           ["agents/a" + agent + "/l" + (land % 8) + ".txt", "agent " + agent + " land " + land + "\n"],
         ];
         const sent = performance.now();
-        const answer = await call(opts, "POST", "/v1/write", writeRequest(base, "a" + agent + " l" + land, edits, opts.ref));
+        const answer = await call(opts, "POST", "/v1/write", writeRequest(base, "a" + agent + " l" + land, edits, ref));
         samples.push(performance.now() - sent);
         statuses.set(answer.status, (statuses.get(answer.status) ?? 0) + 1);
         if (answer.status !== 200) continue;
@@ -353,6 +356,7 @@ async function main(): Promise<void> {
     url: opts.url,
     ref: opts.ref,
     agents: opts.agents,
+    refs: opts.refs,
     lands,
     landed: ok,
     statuses: Object.fromEntries(statuses),

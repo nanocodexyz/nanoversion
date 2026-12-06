@@ -8,6 +8,7 @@ export const FLUSH_INTERVAL_MS = 250;
 export const DETAIL_LANDS_MAX = 12;
 export const FEED_LANDS_MAX = 60;
 export const PERSIST_INTERVAL_MS = 2000;
+export const RELAYED_HEADS_MAX = 4096;
 const FEED_KEY = "ui/feed";
 
 export interface LandEvent extends Summary {
@@ -73,6 +74,7 @@ export class RepoLive {
   private lastPersist = 0;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private feed: LandEvent[] | null = null;
+  private relayedHeads = new Map<string, string>();
   readonly totals = { published: 0, flushes: 0, lands: 0, detailed: 0, hubErrors: 0 };
 
   constructor(
@@ -81,6 +83,7 @@ export class RepoLive {
     private refs: Map<string, Uint8Array>,
     private hub: DurableObjectNamespace | undefined,
     private read: (call: Call) => Promise<Answer>,
+    private relay: ((item: LiveItem) => void) | null = null,
   ) {}
 
   async accept(request: Request): Promise<Response> {
@@ -99,7 +102,7 @@ export class RepoLive {
   }
 
   private heads(): Record<string, string> {
-    const out: Record<string, string> = {};
+    const out: Record<string, string> = Object.fromEntries(this.relayedHeads);
     for (const [name, hash] of this.refs) if (!name.startsWith("nv/")) out[name] = toHex(hash);
     return out;
   }
@@ -136,22 +139,29 @@ export class RepoLive {
       this.totals.lands += landed.length;
       this.totals.detailed += lands.length;
       const item: LiveItem = { repo: this.repo, heads, lands, more: landed.length - lands.length };
-      broadcast(this.state, { type: "lands", items: [item] });
-      if (this.hub) {
-        const stub = this.hub.get(this.hub.idFromName(HUB_NAME));
-        stub
-          .fetch("https://hub/hub/publish", { method: "POST", body: JSON.stringify(item) })
-          .then((response) => response.body?.cancel())
-          .catch(() => this.totals.hubErrors++);
-      }
-      const feed = await this.loadFeed();
-      feed.push(...lands);
-      if (feed.length > FEED_LANDS_MAX) feed.splice(0, feed.length - FEED_LANDS_MAX);
-      if (lands.length > 0) this.persistSoon();
+      if (this.relay !== null) this.relay(item);
+      else await this.relayed(item);
     } finally {
       this.timer = null;
       if (this.pending.length > 0) this.timer = setTimeout(() => void this.flush(), FLUSH_INTERVAL_MS);
     }
+  }
+
+  async relayed(item: LiveItem): Promise<void> {
+    if (this.relayedHeads.size > RELAYED_HEADS_MAX) this.relayedHeads.clear();
+    for (const [name, hash] of Object.entries(item.heads)) this.relayedHeads.set(name, hash);
+    broadcast(this.state, { type: "lands", items: [item] });
+    if (this.hub) {
+      const stub = this.hub.get(this.hub.idFromName(HUB_NAME));
+      stub
+        .fetch("https://hub/hub/publish", { method: "POST", body: JSON.stringify(item) })
+        .then((response) => response.body?.cancel())
+        .catch(() => this.totals.hubErrors++);
+    }
+    const feed = await this.loadFeed();
+    feed.push(...item.lands);
+    if (feed.length > FEED_LANDS_MAX) feed.splice(0, feed.length - FEED_LANDS_MAX);
+    if (item.lands.length > 0) this.persistSoon();
   }
 
   private persistSoon(): void {

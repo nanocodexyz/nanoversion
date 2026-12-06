@@ -4,7 +4,9 @@ import { Combiner, type RepoStorage, type Seed } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
 import { type PackEntry, encodePack, indexPack } from "./pack";
 import { type EncodedIndex, INDEX_CACHED_PACKS_MAX, PackIndex, encodeIndex, findIn } from "./packindex";
+import { type Scope, laneName, scopeOf } from "./lanes";
 import { type Env, engines, route } from "./serve";
+import { type LiveItem } from "./ui/live";
 import { LIVE_PATH, RepoLive } from "./ui/live";
 
 export const LEGACY_REF_PREFIX = "ref/";
@@ -19,6 +21,7 @@ export const FLUSH_BYTES_MAX = 8 * 1024 * 1024;
 export const FLUSH_INTERVAL_MS = 10_000;
 export const FLUSH_RETRY_MS = 1000;
 export const PACK_READ_GAP_BYTES_MAX = 256 * 1024;
+export const DICTIONARY_RECHECK_MS = 30_000;
 
 interface LogBatch {
   seq: number;
@@ -123,7 +126,10 @@ export class RepoObject extends DurableObject<Env> {
   private index: PackIndex | null = null;
   private packIndexes = new Map<number, { key: string; index: EncodedIndex }>();
   private legacyIndex = false;
-  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0 };
+  private scope: Scope | null = null;
+  private laneCount = 0;
+  private dictionaryCheckedMs = 0;
+  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
@@ -137,6 +143,7 @@ export class RepoObject extends DurableObject<Env> {
       sql.exec("CREATE TABLE IF NOT EXISTS packindex (seq INTEGER PRIMARY KEY, key TEXT NOT NULL, fingerprints BLOB NOT NULL, entries BLOB NOT NULL)");
       const meta = new Map(sql.exec<{ key: string; value: string }>("SELECT key, value FROM meta").toArray().map((row) => [row.key, row.value]));
       this.repo = meta.get("repo") ?? "";
+      this.laneCount = Number(meta.get("lanes") ?? 0);
       const flushed = Number(meta.get("flushed") ?? -1);
       for (const row of sql.exec<{ name: string; hash: ArrayBuffer }>("SELECT name, hash FROM refs")) this.refs.set(row.name, new Uint8Array(row.hash));
       if (this.refs.size === 0) {
@@ -166,8 +173,15 @@ export class RepoObject extends DurableObject<Env> {
     });
   }
 
-  private open(repo: string): Combiner {
+  private stub(lane: number): DurableObjectStub<RepoObject> {
+    const scope = this.scope!;
+    return this.env.REPOS.get(this.env.REPOS.idFromName(laneName(scope.repo, lane))) as DurableObjectStub<RepoObject>;
+  }
+
+  private open(scope: Scope): Combiner {
+    this.scope = scope;
     if (this.combiner !== null) return this.combiner;
+    const repo = scope.repo;
     if (this.repo !== repo) {
       this.ctx.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('repo', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", repo);
       this.counts.sqliteRows++;
@@ -178,15 +192,17 @@ export class RepoObject extends DurableObject<Env> {
     this.warmed = [];
     const combiner = new Combiner(engines, this.env.OBJECTS, this.storage(), this.refs, cache, repo);
     this.combiner = combiner;
-    this.live = new RepoLive(this.ctx, repo, this.refs, this.env.HUB, (call) => combiner.read(call));
+    const relay = scope.lane === 0 ? null : (item: LiveItem) => void this.stub(0).relay(scopeOf(repo, scope.lanes, 0), item).catch(() => {});
+    this.live = new RepoLive(this.ctx, repo, this.refs, this.env.HUB, (call) => combiner.read(call), relay);
     combiner.onPublish = (changes, batch, answers) => this.live?.published(changes, batch, answers);
+    if (scope.lane !== 0) combiner.onSamples = (samples) => void this.stub(0).sample(scopeOf(repo, scope.lanes, 0), samples).catch(() => {});
     return combiner;
   }
 
   private storage(): RepoStorage {
     return {
       writeBatch: (objects, refs, generation) => this.writeBatch(objects, refs, generation),
-      readIndexed: (ids) => this.readIndexed(ids),
+      readIndexed: (ids) => this.readEverywhere(ids),
       mirror: (changes) => {
         if (this.env.MIRROR_REFS === "0") return;
         for (const [name, hash] of changes) this.mirrorPending.set(name, hash);
@@ -210,9 +226,39 @@ export class RepoObject extends DurableObject<Env> {
     }
   }
 
-  async land(repo: string, target: string, seeds: Seed[], samples: [string, number][]): Promise<Landed> {
+  async lanes(repo: string, configured: number): Promise<number> {
     this.counts.rpc++;
-    const combiner = this.open(repo);
+    if (this.laneCount > 0) return this.laneCount;
+    const fresh = this.refs.size === 0 && this.log.size === 0 && !this.legacyIndex && this.ctx.storage.sql.exec("SELECT seq FROM packindex LIMIT 1").toArray().length === 0;
+    this.laneCount = fresh ? configured : 1;
+    this.ctx.storage.sql.exec("INSERT INTO meta (key, value) VALUES ('lanes', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", String(this.laneCount));
+    this.counts.sqliteRows++;
+    this.open(scopeOf(repo, this.laneCount, 0));
+    return this.laneCount;
+  }
+
+  async sample(scope: Scope, samples: [string, number][]): Promise<void> {
+    this.counts.rpc++;
+    this.open(scope).sample(samples);
+  }
+
+  async relay(scope: Scope, item: LiveItem): Promise<void> {
+    this.counts.rpc++;
+    this.open(scope);
+    await this.live?.relayed(item);
+  }
+
+  private async adoptDictionary(combiner: Combiner, scope: Scope): Promise<void> {
+    if (scope.lane === 0 || combiner.dictionary() !== null || Date.now() - this.dictionaryCheckedMs < DICTIONARY_RECHECK_MS) return;
+    this.dictionaryCheckedMs = Date.now();
+    const hash = await this.stub(0).dictionary(scopeOf(scope.repo, scope.lanes, 0));
+    if (hash !== null) combiner.adopt(hash);
+  }
+
+  async land(scope: Scope, target: string, seeds: Seed[], samples: [string, number][]): Promise<Landed> {
+    this.counts.rpc++;
+    const combiner = this.open(scope);
+    await this.adoptDictionary(combiner, scope);
     combiner.sample(samples);
     const answer = await combiner.submit({ method: "POST", target, body: new Uint8Array(0) }, seeds);
     const objects: Seed[] = [];
@@ -224,9 +270,10 @@ export class RepoObject extends DurableObject<Env> {
     return { answer, dictionary: combiner.dictionary(), objects };
   }
 
-  async call(repo: string, method: string, target: string, body: Uint8Array): Promise<Answer> {
+  async call(scope: Scope, method: string, target: string, body: Uint8Array): Promise<Answer> {
     this.counts.rpc++;
-    const combiner = this.open(repo);
+    const combiner = this.open(scope);
+    await this.adoptDictionary(combiner, scope);
     const call = { method, target, body };
     return method === "GET" ? combiner.read(call) : combiner.submit(call);
   }
@@ -481,10 +528,29 @@ export class RepoObject extends DurableObject<Env> {
     return found;
   }
 
-  async objects(repo: string, ids: string[]): Promise<[string, Uint8Array][]> {
+  private async readEverywhere(ids: string[]): Promise<[string, Uint8Array][]> {
+    const found = await this.readIndexed(ids);
+    const scope = this.scope;
+    if (scope === null || scope.lanes === 1 || found.length === ids.length) return found;
+    const have = new Set(found.map(([id]) => id));
+    const rest = ids.filter((id) => !have.has(id));
+    const others = Array.from({ length: scope.lanes }, (_, lane) => lane).filter((lane) => lane !== scope.lane);
+    const answers = await Promise.all(others.map((lane) => this.stub(lane).objects(scopeOf(scope.repo, scope.lanes, lane), rest, true)));
+    for (const answer of answers) {
+      for (const [id, bytes] of answer as [string, Uint8Array][]) {
+        if (have.has(id)) continue;
+        have.add(id);
+        found.push([id, bytes]);
+      }
+    }
+    this.counts.siblingReads++;
+    return found;
+  }
+
+  async objects(scope: Scope, ids: string[], local = false): Promise<[string, Uint8Array][]> {
     this.counts.rpc++;
     this.counts.lookasides++;
-    const combiner = this.open(repo);
+    const combiner = this.open(scope);
     const found: [string, Uint8Array][] = [];
     const rest: string[] = [];
     for (const id of ids) {
@@ -492,17 +558,17 @@ export class RepoObject extends DurableObject<Env> {
       if (bytes !== undefined) found.push([id, bytes]);
       else rest.push(id);
     }
-    if (rest.length > 0) found.push(...(await this.readIndexed(rest)));
+    if (rest.length > 0) found.push(...(await (local ? this.readIndexed(rest) : this.readEverywhere(rest))));
     return found.map(([id, bytes]) => [id, own(bytes)]);
   }
 
-  async dictionary(repo: string): Promise<Uint8Array | null> {
+  async dictionary(scope: Scope): Promise<Uint8Array | null> {
     this.counts.rpc++;
-    return this.open(repo).dictionary();
+    return this.open(scope).dictionary();
   }
 
-  async stats(repo: string): Promise<string> {
-    const combiner = this.open(repo);
+  async stats(scope: Scope): Promise<string> {
+    const combiner = this.open(scope);
     const lines = Object.entries(this.counts).map(([key, value]) => "repo_" + key + " " + value);
     return combiner.stats() + lines.join("\n") + "\n" + (this.live?.stats() ?? "");
   }
@@ -510,7 +576,7 @@ export class RepoObject extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const routed = route(new URL(request.url).pathname);
     if (routed === null || routed.path !== LIVE_PATH) return new Response("no route", { status: 404 });
-    this.open(routed.repo);
+    this.open(scopeOf(routed.repo, Math.max(this.laneCount, 1), 0));
     return this.live!.accept(request);
   }
 
