@@ -37,6 +37,7 @@ impl S3Store {
                 head_bytes_max: HEAD_BYTES_MAX,
                 headers_max: HEADERS_MAX,
                 body_bytes_max: config.message_bytes_max,
+                ..Limits::standard()
             },
             connect_timeout_ms: config.io_timeout_ms,
             read_timeout_ms: config.io_timeout_ms,

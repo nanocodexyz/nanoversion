@@ -1,10 +1,38 @@
 use std::io::{BufRead, ErrorKind, Read, Write};
 
+pub const BODY_RESERVE_BYTES_MAX: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpCanary {
+    None,
+    ChunkedSkipsBodyMax,
+    DeadlineIgnored,
+}
+
+impl HttpCanary {
+    pub const PLANTED: [HttpCanary; 2] = [HttpCanary::ChunkedSkipsBodyMax, HttpCanary::DeadlineIgnored];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            HttpCanary::None => "none",
+            HttpCanary::ChunkedSkipsBodyMax => "chunked-skips-body-max",
+            HttpCanary::DeadlineIgnored => "deadline-ignored",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<HttpCanary> {
+        std::iter::once(HttpCanary::None)
+            .chain(HttpCanary::PLANTED)
+            .find(|canary| canary.name() == name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub head_bytes_max: u64,
     pub headers_max: u64,
     pub body_bytes_max: u64,
+    pub canary: HttpCanary,
 }
 
 impl Limits {
@@ -13,6 +41,7 @@ impl Limits {
             head_bytes_max: 64 * 1024,
             headers_max: 128,
             body_bytes_max: 256 * 1024 * 1024,
+            canary: HttpCanary::None,
         }
     }
 }
@@ -24,6 +53,7 @@ pub enum HttpError {
     Closed { what: &'static str },
     Malformed { what: &'static str },
     Full { bound: &'static str, value: u64 },
+    Deadline { bound: &'static str, value: u64 },
     Address { what: String },
 }
 
@@ -191,8 +221,8 @@ pub fn read_body<R: BufRead>(reader: &mut R, framing: Framing, limits: &Limits) 
             if length > limits.body_bytes_max {
                 return Err(body_full(limits));
             }
-            let mut body = vec![0u8; length as usize];
-            reader.read_exact(&mut body).map_err(|error| io_error("read body", error))?;
+            let mut body = Vec::with_capacity(length.min(BODY_RESERVE_BYTES_MAX) as usize);
+            read_exactly(reader, length, &mut body, "read body")?;
             Ok(body)
         }
         Framing::Chunked => read_chunked(reader, limits),
@@ -209,6 +239,19 @@ pub fn read_body<R: BufRead>(reader: &mut R, framing: Framing, limits: &Limits) 
             Ok(body)
         }
     }
+}
+
+fn read_exactly<R: BufRead>(reader: &mut R, length: u64, body: &mut Vec<u8>, what: &'static str) -> Result<(), HttpError> {
+    let start = body.len() as u64;
+    reader
+        .by_ref()
+        .take(length)
+        .read_to_end(body)
+        .map_err(|error| io_error(what, error))?;
+    if body.len() as u64 - start != length {
+        return Err(HttpError::Closed { what });
+    }
+    Ok(())
 }
 
 fn read_chunked<R: BufRead>(reader: &mut R, limits: &Limits) -> Result<Vec<u8>, HttpError> {
@@ -232,14 +275,10 @@ fn read_chunked<R: BufRead>(reader: &mut R, limits: &Limits) -> Result<Vec<u8>, 
                 }
             }
         }
-        if body.len() as u64 + size > limits.body_bytes_max {
+        if body.len() as u64 + size > limits.body_bytes_max && limits.canary != HttpCanary::ChunkedSkipsBodyMax {
             return Err(body_full(limits));
         }
-        let start = body.len();
-        body.resize(start + size as usize, 0);
-        reader
-            .read_exact(&mut body[start..])
-            .map_err(|error| io_error("read chunk", error))?;
+        read_exactly(reader, size, &mut body, "read chunk")?;
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).map_err(|error| io_error("read chunk", error))?;
         if &crlf != b"\r\n" {

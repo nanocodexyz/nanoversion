@@ -6,6 +6,7 @@ mod edge;
 mod edit;
 mod fault;
 mod frames;
+mod http;
 mod mirror;
 mod phases;
 mod prng;
@@ -14,6 +15,7 @@ mod sim;
 mod stores;
 
 use nanoversion_core::Canary;
+use nanoversion_http::HttpCanary;
 use nanoversion_stores::StoreCanary;
 use sim::{Invariant, Sim, Stats, Violation};
 use std::process::{Command, ExitCode, Stdio};
@@ -30,6 +32,7 @@ struct Options {
     steps: u64,
     canary: Canary,
     store_canary: StoreCanary,
+    http_canary: HttpCanary,
     canaries: bool,
     verbose: bool,
 }
@@ -66,6 +69,13 @@ fn store_caught_by(canary: StoreCanary) -> Invariant {
     }
 }
 
+fn http_caught_by(canary: HttpCanary) -> Invariant {
+    match canary {
+        HttpCanary::None => unreachable!("no planted bug"),
+        HttpCanary::ChunkedSkipsBodyMax | HttpCanary::DeadlineIgnored => Invariant::Http,
+    }
+}
+
 fn parse_number(text: &str) -> Result<u64, String> {
     text.parse::<u64>().map_err(|_| format!("not a number: {text}"))
 }
@@ -76,6 +86,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         steps: STEPS_DEFAULT,
         canary: Canary::None,
         store_canary: StoreCanary::None,
+        http_canary: HttpCanary::None,
         canaries: false,
         verbose: false,
     };
@@ -105,6 +116,10 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 options.store_canary = StoreCanary::from_name(&value).ok_or_else(|| format!("unknown store canary {value}"))?;
                 index += 1;
             }
+            "--http-canary" => {
+                options.http_canary = HttpCanary::from_name(&value).ok_or_else(|| format!("unknown http canary {value}"))?;
+                index += 1;
+            }
             "--canaries" => options.canaries = true,
             "--verbose" => options.verbose = true,
             other => return Err(format!("unknown argument {other}")),
@@ -117,7 +132,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-fn replay(seed: u64, steps: u64, canary: Canary, store_canary: StoreCanary) -> String {
+fn replay(seed: u64, steps: u64, canary: Canary, store_canary: StoreCanary, http_canary: HttpCanary) -> String {
     let canary = if canary == Canary::None {
         String::new()
     } else {
@@ -128,7 +143,12 @@ fn replay(seed: u64, steps: u64, canary: Canary, store_canary: StoreCanary) -> S
     } else {
         format!(" --store-canary {}", store_canary.name())
     };
-    format!("cargo run --release -p nanoversion-sim -- --seed {seed} --steps {steps}{canary}{store_canary}")
+    let http_canary = if http_canary == HttpCanary::None {
+        String::new()
+    } else {
+        format!(" --http-canary {}", http_canary.name())
+    };
+    format!("cargo run --release -p nanoversion-sim -- --seed {seed} --steps {steps}{canary}{store_canary}{http_canary}")
 }
 
 fn twice<T: PartialEq + std::fmt::Debug>(steps: u64, run: &dyn Fn() -> Result<T, Violation>) -> Result<T, Violation> {
@@ -145,10 +165,14 @@ fn twice<T: PartialEq + std::fmt::Debug>(steps: u64, run: &dyn Fn() -> Result<T,
     Ok(first)
 }
 
-fn run_seed(seed: u64, steps: u64, canary: Canary, store_canary: StoreCanary) -> Result<Stats, Violation> {
-    *REPLAY.lock().expect("replay lock") = replay(seed, steps, canary, store_canary);
+fn run_seed(seed: u64, steps: u64, canary: Canary, store_canary: StoreCanary, http_canary: HttpCanary) -> Result<Stats, Violation> {
+    *REPLAY.lock().expect("replay lock") = replay(seed, steps, canary, store_canary, http_canary);
     twice(steps, &|| stores::run(seed, steps, store_canary))?;
     if store_canary != StoreCanary::None {
+        return Ok(Stats::default());
+    }
+    twice(steps, &|| http::run(seed, steps, http_canary))?;
+    if http_canary != HttpCanary::None {
         return Ok(Stats::default());
     }
     twice(steps, &|| auth::run(seed, steps, canary))?;
@@ -164,7 +188,7 @@ fn run_seed(seed: u64, steps: u64, canary: Canary, store_canary: StoreCanary) ->
 fn run_seeds(options: &Options) -> ExitCode {
     let mut total = Stats::default();
     for seed in options.seeds.0..options.seeds.1 {
-        match run_seed(seed, options.steps, options.canary, options.store_canary) {
+        match run_seed(seed, options.steps, options.canary, options.store_canary, options.http_canary) {
             Ok(stats) => {
                 if options.verbose {
                     println!("seed {seed}: {stats:?}");
@@ -180,7 +204,10 @@ fn run_seeds(options: &Options) -> ExitCode {
                     options.store_canary.name(),
                     violation.detail
                 );
-                println!("replay: {}", replay(seed, options.steps, options.canary, options.store_canary));
+                println!(
+                    "replay: {}",
+                    replay(seed, options.steps, options.canary, options.store_canary, options.http_canary)
+                );
                 if options.verbose {
                     println!("{}", violation.trace);
                 }
@@ -204,6 +231,11 @@ fn run_canaries() -> ExitCode {
             StoreCanary::PLANTED
                 .iter()
                 .map(|canary| ("--store-canary", canary.name(), store_caught_by(*canary))),
+        )
+        .chain(
+            HttpCanary::PLANTED
+                .iter()
+                .map(|canary| ("--http-canary", canary.name(), http_caught_by(*canary))),
         )
         .collect();
     let children: Vec<_> = planted

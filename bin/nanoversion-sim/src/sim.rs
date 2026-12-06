@@ -31,6 +31,7 @@ pub enum Invariant {
     Edge,
     Auth,
     Mirror,
+    Http,
 }
 
 #[derive(Debug)]
