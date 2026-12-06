@@ -104,6 +104,22 @@ fn parse_clone(text: &str) -> (u64, u64, u64) {
     (number_before(" files"), number_before(" objects"), bytes)
 }
 
+fn verify_clean_clone(nv: &Path, directory: &Path, expected_files: u64) -> Fallible<()> {
+    let mut command = Command::new(nv);
+    command.arg("status").current_dir(directory);
+    let output = run(&mut command, "nv status after clone")?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    if text.trim() != "clean" && !text.trim().is_empty() {
+        return Err(format!("nv status after clone reported changes: {}", text.trim()));
+    }
+    let index_text = std::fs::read_to_string(directory.join(".nv/index")).map_err(|error| format!("read .nv/index: {error}"))?;
+    let indexed = index_text.lines().filter(|line| !line.is_empty()).count() as u64;
+    if indexed != expected_files {
+        return Err(format!(".nv/index has {indexed} entries, expected {expected_files}"));
+    }
+    Ok(())
+}
+
 pub fn nv_clone(nv: &Path, tiers: &Tiers, objects_url: &str, directory: &Path, sparse: Option<&str>) -> Fallible<Fetch> {
     fresh(directory)?;
     let before: Vec<(u64, u64)> = [&tiers.server.url, &tiers.cache.url, &tiers.daemon.url]
@@ -138,7 +154,13 @@ pub fn nv_clone(nv: &Path, tiers: &Tiers, objects_url: &str, directory: &Path, s
         .map(|url| served(url))
         .collect::<Fallible<_>>()?;
     let (files, objects, bytes) = parse_clone(&String::from_utf8_lossy(&output.stdout));
+    verify_clean_clone(nv, directory, files)?;
     let delta = |index: usize| after[index].1 - before[index].1;
+    let files_per_s = if wall_ms > 0.0 {
+        (files as f64 / (wall_ms / 1000.0)).round() as u64
+    } else {
+        0
+    };
     Ok(Fetch {
         wall_ms,
         files,
@@ -148,7 +170,8 @@ pub fn nv_clone(nv: &Path, tiers: &Tiers, objects_url: &str, directory: &Path, s
         client_cpu_ms,
         peak_rss_kb: tiers.all().iter().map(|process| process.peak_rss_kb()).max().unwrap_or(0),
         upstream: format!(
-            "cache→daemon {}, server→cache {}; CPU serve {}, cache {}, daemon {}",
+            "{} files/s; cache→daemon {}, server→cache {}; CPU serve {}, cache {}, daemon {}",
+            measure::count(files_per_s),
             measure::bytes(delta(1)),
             measure::bytes(delta(0)),
             measure::ms(cpu[0] as f64),
