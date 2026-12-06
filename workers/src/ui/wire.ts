@@ -154,7 +154,10 @@ export function decodeBlame(bytes: Uint8Array): { start: number; end: number; id
   const reader = new Reader(bytes);
   const count = reader.u32();
   const out: { start: number; end: number; id: string }[] = [];
-  for (let index = 0; index < count; index++) out.push({ start: reader.u64(), end: reader.u64(), id: reader.hash() });
+  for (let index = 0; index < count; index++) {
+    const start = reader.u64();
+    out.push({ start, end: start + reader.u64(), id: reader.hash() });
+  }
   return out;
 }
 
