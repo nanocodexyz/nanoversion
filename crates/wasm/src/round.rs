@@ -3,7 +3,7 @@ use crate::shared::{EdgeService, EdgeStore, Shared};
 use crate::stack::{Moved, Stacks};
 use crate::write::commit_for_land;
 use nanoversion_core::codec::{DecodeError, Reader, Writer};
-use nanoversion_core::{Hash, LandLog, LandOutcome, Prepare, Prepared, RefStore, Refusal, Repo, Touched};
+use nanoversion_core::{Canary, Hash, LandLog, LandOutcome, Prepare, Prepared, RefStore, Refusal, Repo, Touched};
 use nanoversion_http::{Handler, Request, Response};
 use nanoversion_protocol::wire::{Limits, WriteRequest, WriteResponse, encode_land};
 use nanoversion_protocol::{BINARY_TYPE, percent_decode, ref_name_check, refusal_response};
@@ -225,7 +225,8 @@ fn unchanged_prepare<H: Host>(
         [base] => *base,
         _ => return None,
     };
-    if !stacks.unchanged_since(name, &head, &base, &loaded.changes) {
+    let skips_overlap = repo.config.canary == Canary::EdgeStackSkipsOverlap;
+    if !stacks.unchanged_since(name, &head, &base, &loaded.changes, skips_overlap) {
         return None;
     }
     Some(Prepared {

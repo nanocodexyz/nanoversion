@@ -55,7 +55,7 @@ impl Stacks {
         self.refs.contains_key(name)
     }
 
-    pub fn unchanged_since(&self, name: &str, head: &Hash, base: &Hash, proposed: &[Change]) -> bool {
+    pub fn unchanged_since(&self, name: &str, head: &Hash, base: &Hash, proposed: &[Change], skips_overlap: bool) -> bool {
         let Some(stack) = self.refs.get(name) else {
             return false;
         };
@@ -69,7 +69,10 @@ impl Stacks {
         if stack.entries.len() - start > STACK_WALK_CHANGESETS_MAX {
             return false;
         }
-        stack.entries.range(start..).all(|(_, touched)| !touched.overlaps(proposed))
+        stack
+            .entries
+            .range(start..)
+            .all(|(_, touched)| skips_overlap || !touched.overlaps(proposed))
     }
 
     pub fn advance(&mut self, moved: Moved) {

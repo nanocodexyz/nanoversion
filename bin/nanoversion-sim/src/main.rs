@@ -56,6 +56,7 @@ fn caught_by(canary: Canary) -> Invariant {
             Invariant::Frame
         }
         Canary::StepAnswersOnMiss => Invariant::Edge,
+        Canary::EdgeStackSkipsOverlap => Invariant::Model,
         Canary::TokenSkipsMac | Canary::TokenIgnoresExpiry | Canary::TokenIgnoresScope => Invariant::Auth,
         Canary::MirrorFollowsFirstParentOnly => Invariant::Mirror,
         Canary::GenerationSkipsFreshen => Invariant::Collect,

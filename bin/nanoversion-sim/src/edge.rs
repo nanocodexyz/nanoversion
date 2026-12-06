@@ -8,8 +8,8 @@ use nanoversion_http::Request;
 use nanoversion_protocol::wire::decode_land;
 use nanoversion_protocol::{decode_refusal, percent_encode};
 use nanoversion_wasm::{
-    Call, DERIVED_KEYED_BY_CHANGESET, Host, Lookup, Outcome, ROUND_PATH, StepConfig, decode_call, decode_outcome, decode_responses,
-    encode_call, encode_calls, encode_outcome, step,
+    Call, DERIVED_KEYED_BY_CHANGESET, Edge as Instance, Host, Lookup, Outcome, ROUND_PATH, StepConfig, decode_call, decode_outcome,
+    decode_responses, encode_call, encode_calls, encode_outcome,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 pub const EDGE_LAND_PER_MILLE: u64 = 250;
 pub const EDGE_CACHE_CLEAR_PER_MILLE: u64 = 100;
 pub const EDGE_ROUND_PER_MILLE: u64 = 500;
+pub const EDGE_INSTANCE_RESET_PER_MILLE: u64 = 50;
 pub const EDGE_CACHE_OBJECTS_MAX: usize = 4096;
 const EDGE_SEED_MIX: u64 = 0xed6e_0000_0000_0001;
 
@@ -36,13 +37,21 @@ impl HostState {
 }
 
 struct EdgeHost {
-    store: FaultStore,
+    store: Arc<Mutex<Option<FaultStore>>>,
     state: Arc<Mutex<HostState>>,
 }
 
 impl EdgeHost {
     fn lock(&self) -> std::sync::MutexGuard<'_, HostState> {
         self.state.lock().expect("edge host lock")
+    }
+
+    fn store(&self) -> FaultStore {
+        self.store
+            .lock()
+            .expect("edge store lock")
+            .clone()
+            .expect("a step runs with a store")
     }
 }
 
@@ -65,7 +74,8 @@ impl Host for EdgeHost {
             }
             return Ok(());
         }
-        self.store.put(namespace, key, &unframe(&self.store, namespace, key, bytes))?;
+        let store = self.store();
+        store.put(namespace, key, &unframe(&store, namespace, key, bytes))?;
         let mut state = self.lock();
         state.absent.remove(&(namespace, *key));
         state.fresh.insert((namespace, *key));
@@ -76,13 +86,13 @@ impl Host for EdgeHost {
         self.lock().fresh.contains(&(namespace, *key))
     }
     fn ref_get(&self, name: &str) -> Result<Option<Hash>, StoreError> {
-        self.store.get_ref(name)
+        self.store().get_ref(name)
     }
     fn ref_cas(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
-        self.store.compare_and_swap(name, expected, new)
+        self.store().compare_and_swap(name, expected, new)
     }
     fn ref_list(&self, prefix: &str) -> Result<Vec<(String, Hash)>, StoreError> {
-        self.store.list_refs(prefix)
+        self.store().list_refs(prefix)
     }
 }
 
@@ -90,19 +100,30 @@ pub struct Edge {
     prng: Mutex<Prng>,
     config: StepConfig,
     state: Arc<Mutex<HostState>>,
+    store: Arc<Mutex<Option<FaultStore>>>,
+    instance: Instance<EdgeHost>,
 }
 
 pub type EdgeLand = Result<Result<LandOutcome, Refusal>, String>;
 
 impl Edge {
     pub fn new(seed: u64, config: Config) -> Edge {
+        let config = StepConfig {
+            repo: config,
+            ..StepConfig::standard()
+        };
+        let state = Arc::new(Mutex::new(HostState::default()));
+        let store = Arc::new(Mutex::new(None));
+        let host = EdgeHost {
+            store: Arc::clone(&store),
+            state: Arc::clone(&state),
+        };
         Edge {
             prng: Mutex::new(Prng::new(seed ^ EDGE_SEED_MIX)),
-            config: StepConfig {
-                repo: config,
-                ..StepConfig::standard()
-            },
-            state: Arc::new(Mutex::new(HostState::default())),
+            instance: Instance::new(host, config.clone()),
+            config,
+            state,
+            store,
         }
     }
 
@@ -120,6 +141,9 @@ impl Edge {
             let mut state = self.state.lock().expect("edge host lock");
             if clear || state.cache.len() > EDGE_CACHE_OBJECTS_MAX {
                 state.cache.clear();
+            }
+            if self.chance(EDGE_INSTANCE_RESET_PER_MILLE) {
+                self.instance.reset();
             }
             state.absent.clear();
             state.fresh.clear();
@@ -162,11 +186,8 @@ impl Edge {
             };
             let call = decode_call(&encode_call(&call), &self.config.limits).map_err(|error| format!("call codec: {error:?}"))?;
             self.state.lock().expect("edge host lock").unknowns.clear();
-            let host = EdgeHost {
-                store: store.clone(),
-                state: Arc::clone(&self.state),
-            };
-            let encoded = encode_outcome(&step(host, &self.config, call));
+            *self.store.lock().expect("edge store lock") = Some(store.clone());
+            let encoded = encode_outcome(&self.instance.step(call));
             let outcome = decode_outcome(&encoded, &self.config.limits).map_err(|error| format!("outcome codec: {error:?}"))?;
             let needs = match outcome {
                 Outcome::Response(response) => {
