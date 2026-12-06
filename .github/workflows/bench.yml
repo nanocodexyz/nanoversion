@@ -1,0 +1,68 @@
+name: bench
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      args:
+        description: nanoversion-bench arguments (empty runs the nightly set)
+        required: false
+        default: ""
+
+concurrency:
+  group: bench
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  NIGHTLY_ARGS: >-
+    --markdown --sections lands,rebase,cost,checkout,scale
+    --files 20000 --history 2000 --seconds 3 --threads 1,8,32
+    --rebase-over 1,100,1000 --runs 3
+    --scale-files 100000 --scale-history 20000 --scale-checkpoints 20000
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: bench-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            bench-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            bench-${{ runner.os }}-
+      - name: Build
+        run: cargo build --release -p nanoversion-bench -p nv -p nv-server
+      - name: Raise connection limits
+        run: sudo sysctl -w net.core.somaxconn=8192 net.ipv4.tcp_max_syn_backlog=16384
+      - name: nanoversion-bench
+        env:
+          ARGS: ${{ github.event.inputs.args }}
+        run: |
+          mkdir -p output
+          ulimit -n 65536 || true
+          read -r -a args <<< "${ARGS:-$NIGHTLY_ARGS}"
+          target/release/nanoversion-bench "${args[@]}" --work "$RUNNER_TEMP/nanoversion-bench" > output/bench.md 2> output/bench.log
+          cat output/bench.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ github.sha }}
+          path: output/
+          retention-days: 90
