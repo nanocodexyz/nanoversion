@@ -1,11 +1,16 @@
+mod pack;
+mod pool;
 mod refs;
 mod scan;
 
 use crate::dir::{FILE_NAME_BYTES_MAX, escape, unescape};
 use crate::index::{Index, LENGTH_INLINE_MAX, Location, SEGMENT_OFFSET_BITS, SEGMENTS_MAX, namespace_code, namespace_from_code, tag};
 use crate::{Config, StoreCanary, crypto};
+use nanoversion_core::store::KeyHashed;
 use nanoversion_core::{Hash, Namespace, ObjectStore, StoreError};
-use std::collections::BTreeMap;
+use pack::{BlockCache, PackSegment, PendingRecord, decode_solid_block, read_passthrough_header, reconstruct_passthrough_frame};
+use pool::{HASHES_SUFFIX, OwnPool, PeerPools};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
@@ -23,12 +28,30 @@ pub const SEALED_SUFFIX: &str = ".index";
 const INSTANCE_BYTES: usize = 8;
 const CHECKSUM_SEED: u64 = 0x6E61_6E6F_7665_7273;
 
+#[derive(Clone)]
+enum Segment {
+    Log(Arc<File>),
+    Pack(Arc<PackSegment>),
+    Reserved,
+}
+
+type ActiveMap = HashMap<(Namespace, Hash), Arc<[u8]>, KeyHashed>;
+
+struct PackState {
+    own_pool: RwLock<OwnPool>,
+    peer_pools: Mutex<PeerPools>,
+    block_cache: Mutex<BlockCache>,
+    unsynced_packs: Mutex<Vec<Arc<File>>>,
+}
+
 pub struct LogStore {
     root: PathBuf,
     config: Config,
     instance: String,
     index: RwLock<Index>,
-    segments: RwLock<Vec<Arc<File>>>,
+    active: RwLock<ActiveMap>,
+    segments: RwLock<Vec<Segment>>,
+    pack: Box<PackState>,
     peers: Mutex<Peers>,
     writer: Mutex<Option<Writer>>,
     appended_bytes: AtomicU64,
@@ -50,12 +73,17 @@ struct Peer {
     sealed: bool,
 }
 
+enum WriterMode {
+    Pack(Vec<PendingRecord>),
+    Log { segment: u16, entries: Vec<(u64, u64)> },
+}
+
 struct Writer {
-    segment: u16,
     name: String,
     file: Arc<File>,
     bytes: u64,
-    entries: Vec<[u64; 2]>,
+    mode: WriterMode,
+    record_buf: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,17 +112,23 @@ pub fn checksum(parts: &[&[u8]]) -> u64 {
     state ^ total
 }
 
-pub fn encode_record(namespace: Namespace, key: &Hash, bytes: &[u8]) -> Vec<u8> {
+pub fn encode_record_into(record: &mut Vec<u8>, namespace: Namespace, key: &Hash, bytes: &[u8]) {
     let (code, kind) = namespace_code(namespace);
     let length = u32::try_from(bytes.len()).expect("object under 4 GiB");
-    let mut record = Vec::with_capacity(bytes.len() + (RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES) as usize);
+    record.clear();
+    record.reserve(bytes.len() + (RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES) as usize);
     record.push(code);
     record.push(kind);
     record.extend_from_slice(&key.0);
     record.extend_from_slice(&length.to_le_bytes());
     record.extend_from_slice(bytes);
-    let sum = checksum(&[&record]);
+    let sum = checksum(&[record]);
     record.extend_from_slice(&sum.to_le_bytes());
+}
+
+pub fn encode_record(namespace: Namespace, key: &Hash, bytes: &[u8]) -> Vec<u8> {
+    let mut record = Vec::with_capacity(bytes.len() + (RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES) as usize);
+    encode_record_into(&mut record, namespace, key, bytes);
     record
 }
 
@@ -121,14 +155,23 @@ impl LogStore {
             let path = root.join(directory);
             fs::create_dir_all(&path).map_err(|error| unavailable("create", &path, &error))?;
         }
-        let mut instance = [0u8; INSTANCE_BYTES];
-        crypto::random_bytes(&mut instance).map_err(|error| unavailable("read", Path::new("/dev/urandom"), &error))?;
+        let mut instance_bytes = [0u8; INSTANCE_BYTES];
+        crypto::random_bytes(&mut instance_bytes).map_err(|error| unavailable("read", Path::new("/dev/urandom"), &error))?;
+        let instance = crypto::hex(&instance_bytes);
+        let hashes_path = root.join("segments").join(format!("{instance}{HASHES_SUFFIX}"));
         let store = LogStore {
             root: root.to_path_buf(),
             index: RwLock::new(Index::new(config.log_index_entries_max)),
+            active: RwLock::new(ActiveMap::default()),
             config,
-            instance: crypto::hex(&instance),
+            instance,
             segments: RwLock::new(Vec::new()),
+            pack: Box::new(PackState {
+                own_pool: RwLock::new(OwnPool::new(hashes_path)),
+                peer_pools: Mutex::new(PeerPools::default()),
+                block_cache: Mutex::new(BlockCache::default()),
+                unsynced_packs: Mutex::new(Vec::new()),
+            }),
             peers: Mutex::new(Peers::default()),
             writer: Mutex::new(None),
             appended_bytes: AtomicU64::new(0),
@@ -143,8 +186,9 @@ impl LogStore {
 
     pub fn usage(&self) -> LogUsage {
         let index = self.index.read().expect("log index lock");
+        let active = self.active.read().expect("log active lock").len() as u64;
         LogUsage {
-            objects: index.entries(),
+            objects: index.entries() + active,
             index_bytes: index.bytes(),
             segments: self.segments.read().expect("log segments lock").len() as u64,
             refreshes: self.refreshes.load(Ordering::Relaxed),
@@ -155,22 +199,53 @@ impl LogStore {
         self.root.join("segments").join(format!("{name}{suffix}"))
     }
 
-    fn register(&self, file: File) -> Result<u16, StoreError> {
+    fn register(&self, segment: Segment) -> Result<u16, StoreError> {
         let mut segments = self.segments.write().expect("log segments lock");
         if segments.len() as u64 >= SEGMENTS_MAX {
             return Err(StoreError::Protocol {
                 what: format!("log segments full at SEGMENTS_MAX {SEGMENTS_MAX}"),
             });
         }
-        segments.push(Arc::new(file));
+        segments.push(segment);
         Ok((segments.len() - 1) as u16)
     }
 
-    fn segment_file(&self, segment: u16) -> Arc<File> {
-        Arc::clone(&self.segments.read().expect("log segments lock")[segment as usize])
+    fn reserve_segment(&self) -> Result<u16, StoreError> {
+        self.register(Segment::Reserved)
+    }
+
+    fn install_segment(&self, id: u16, segment: Segment) {
+        self.segments.write().expect("log segments lock")[id as usize] = segment;
+    }
+
+    fn segment_entry(&self, segment: u16) -> Segment {
+        self.segments.read().expect("log segments lock")[segment as usize].clone()
+    }
+
+    fn resolve_hash(&self, pack: &PackSegment, id: u32) -> Result<Hash, StoreError> {
+        if pack.is_own {
+            return self
+                .pack
+                .own_pool
+                .read()
+                .expect("log pool lock")
+                .get(id)
+                .ok_or_else(|| StoreError::Protocol {
+                    what: format!("hash id {id} missing from own pool"),
+                });
+        }
+        let segments_dir = self.root.join("segments");
+        self.pack
+            .peer_pools
+            .lock()
+            .expect("log peer pools lock")
+            .hash(&segments_dir, &pack.owner_instance, id)
     }
 
     fn lookup(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(bytes) = self.active.read().expect("log active lock").get(&(namespace, *key)) {
+            return Ok(Some(bytes.to_vec()));
+        }
         let mut candidates = Vec::new();
         self.index
             .read()
@@ -185,7 +260,14 @@ impl LogStore {
     }
 
     fn read_record(&self, location: Location, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        let file = self.segment_file(location.segment);
+        match self.segment_entry(location.segment) {
+            Segment::Log(file) => self.read_log_record(&file, location, namespace, key),
+            Segment::Pack(pack) => self.read_pack_record(&pack, location, namespace, key),
+            Segment::Reserved => Ok(None),
+        }
+    }
+
+    fn read_log_record(&self, file: &File, location: Location, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         let header_bytes = RECORD_HEADER_BYTES as usize;
         let mut buffer = vec![0u8; header_bytes + location.length_hint as usize];
         file.read_exact_at(&mut buffer, location.offset)
@@ -205,6 +287,82 @@ impl LogStore {
         file.read_exact_at(&mut body, location.offset + RECORD_HEADER_BYTES)
             .map_err(|error| unavailable("read", &self.root, &error))?;
         Ok(Some(body))
+    }
+
+    fn read_pack_record(
+        &self,
+        pack: &PackSegment,
+        location: Location,
+        namespace: Namespace,
+        key: &Hash,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let block_idx = location.offset as u32;
+        let slot = location.length_hint as usize;
+        let Some(&meta) = pack.blocks.get(block_idx as usize) else {
+            return Err(StoreError::Corrupt { namespace, key: *key });
+        };
+        let cache_key = (location.segment, block_idx);
+        if meta.kind == 0 {
+            if namespace != Namespace::Blob {
+                return Ok(None);
+            }
+            let cached = self.pack.block_cache.lock().expect("log cache lock").get_passthrough(cache_key);
+            let header = match cached {
+                Some(header) => header,
+                None => {
+                    let loaded = Arc::new(read_passthrough_header(&pack.file, meta, &self.root)?);
+                    self.pack
+                        .block_cache
+                        .lock()
+                        .expect("log cache lock")
+                        .insert_passthrough(cache_key, Arc::clone(&loaded));
+                    loaded
+                }
+            };
+            let Some(&entry) = header.entries.get(slot) else {
+                return Err(StoreError::Corrupt { namespace, key: *key });
+            };
+            if self.resolve_hash(pack, entry.key_id)? != *key {
+                return Ok(None);
+            }
+            return reconstruct_passthrough_frame(&pack.file, &header, entry, &self.root).map(Some);
+        }
+        let cached = self.pack.block_cache.lock().expect("log cache lock").get_solid(cache_key);
+        let decoded = match cached {
+            Some(block) => block,
+            None => {
+                let loaded = if pack.is_own {
+                    let pool = self.pack.own_pool.read().expect("log pool lock");
+                    let hashes = pool.hashes();
+                    Arc::new(decode_solid_block(&pack.file, meta, &self.root, |id| {
+                        hashes.get(id as usize).copied().ok_or_else(|| StoreError::Protocol {
+                            what: format!("hash id {id} missing from own pool"),
+                        })
+                    })?)
+                } else {
+                    let segments_dir = self.root.join("segments");
+                    let mut peer_pools = self.pack.peer_pools.lock().expect("log peer pools lock");
+                    Arc::new(decode_solid_block(&pack.file, meta, &self.root, |id| {
+                        peer_pools.hash(&segments_dir, &pack.owner_instance, id)
+                    })?)
+                };
+                self.pack
+                    .block_cache
+                    .lock()
+                    .expect("log cache lock")
+                    .insert_solid(cache_key, Arc::clone(&loaded));
+                loaded
+            }
+        };
+        let Some(&entry) = decoded.records.get(slot) else {
+            return Err(StoreError::Corrupt { namespace, key: *key });
+        };
+        if entry.namespace != namespace || self.resolve_hash(pack, entry.key_id)? != *key {
+            return Ok(None);
+        }
+        let start = entry.start as usize;
+        let end = start + entry.len as usize;
+        Ok(Some(decoded.arena[start..end].to_vec()))
     }
 }
 

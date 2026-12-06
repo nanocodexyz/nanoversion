@@ -1,58 +1,93 @@
+use super::pack::{PACK_SUFFIX, PACK_TRIGGER_BYTES, PackSegment, PendingRecord, build_pack, decode_index};
 use super::{
-    LogStore, Peer, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES, SCAN_CHUNK_BYTES, SEALED_SUFFIX, SEGMENT_SUFFIX, Writer, checksum,
-    encode_record, parse_header, unavailable,
+    LogStore, Peer, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES, SCAN_CHUNK_BYTES, SEALED_SUFFIX, SEGMENT_SUFFIX, Segment, Writer,
+    WriterMode, checksum, encode_record_into, parse_header, unavailable,
 };
 use crate::StoreCanary;
 use crate::index::{LENGTH_INLINE_MAX, Location, tag};
+use nanoversion_core::frame::parse as parse_frame;
 use nanoversion_core::{Hash, Namespace, StoreError};
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 pub const INDEX_ENTRY_BYTES: u64 = 16;
 
+fn owner_of(name: &str) -> &str {
+    name.split('-').next().unwrap_or(name)
+}
+
 impl LogStore {
     pub(super) fn append(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
-        let record = encode_record(namespace, key, bytes);
+        let record_len = bytes.len() as u64 + RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES;
         let mut slot = self.writer.lock().expect("log writer lock");
-        let writer = self.writable(&mut slot, record.len() as u64)?;
-        let location = Location {
-            segment: writer.segment,
-            offset: writer.bytes,
-            length_hint: bytes.len() as u64,
-        };
+        let writer = self.writable(&mut slot, record_len, bytes)?;
+        encode_record_into(&mut writer.record_buf, namespace, key, bytes);
         let path = self.segment_path(&writer.name, SEGMENT_SUFFIX);
-        if let Err(error) = (&*writer.file).write_all(&record) {
+        if let Err(error) = (&*writer.file).write_all(&writer.record_buf) {
             if self.config.sync_writes {
                 let _ = writer.file.sync_data();
             }
             *slot = None;
             return Err(unavailable("append", &path, &error));
         }
-        writer.bytes += record.len() as u64;
-        self.appended_bytes.fetch_add(record.len() as u64, Ordering::Relaxed);
-        let tag = tag(namespace, key);
-        writer.entries.push([tag, location.pack()]);
-        self.index.write().expect("log index lock").insert(tag, location)
+        let offset = writer.bytes;
+        writer.bytes += record_len;
+        self.appended_bytes.fetch_add(record_len, Ordering::Relaxed);
+        let should_seal = match &mut writer.mode {
+            WriterMode::Pack(pending) => {
+                let payload: Arc<[u8]> = Arc::from(bytes);
+                pending.push(PendingRecord {
+                    namespace,
+                    key: *key,
+                    payload: Arc::clone(&payload),
+                });
+                self.active.write().expect("log active lock").insert((namespace, *key), payload);
+                let pack_limit = self.config.log_segment_bytes_max.min(PACK_TRIGGER_BYTES);
+                writer.bytes >= pack_limit
+            }
+            WriterMode::Log { segment, entries } => {
+                let entry_tag = tag(namespace, key);
+                let location = Location {
+                    segment: *segment,
+                    offset,
+                    length_hint: (bytes.len() as u64).min(LENGTH_INLINE_MAX),
+                };
+                self.index.write().expect("log index lock").insert(entry_tag, location)?;
+                entries.push((entry_tag, Location { segment: 0, ..location }.pack()));
+                writer.bytes >= self.config.log_segment_bytes_max
+            }
+        };
+        if should_seal {
+            let full = slot.take().expect("writer present");
+            self.seal(full)?;
+        }
+        Ok(())
     }
 
-    fn writable<'a>(&self, slot: &'a mut Option<Writer>, record_bytes: u64) -> Result<&'a mut Writer, StoreError> {
-        if slot
-            .as_ref()
-            .is_some_and(|writer| writer.bytes + record_bytes > self.config.log_segment_bytes_max)
-        {
+    fn writable<'a>(&self, slot: &'a mut Option<Writer>, record_bytes: u64, bytes: &[u8]) -> Result<&'a mut Writer, StoreError> {
+        let must_rotate = slot.as_ref().is_some_and(|writer| {
+            let limit = match writer.mode {
+                WriterMode::Pack(_) => self.config.log_segment_bytes_max.min(PACK_TRIGGER_BYTES),
+                WriterMode::Log { .. } => self.config.log_segment_bytes_max,
+            };
+            writer.bytes > 0 && writer.bytes + record_bytes > limit
+        });
+        if must_rotate {
             let full = slot.take().expect("writer present");
             self.seal(full)?;
         }
         if slot.is_none() {
-            *slot = Some(self.create_segment()?);
+            let want_pack = self.config.log_segment_bytes_max <= PACK_TRIGGER_BYTES || parse_frame(bytes).is_ok();
+            *slot = Some(self.create_segment(want_pack)?);
         }
         Ok(slot.as_mut().expect("writer present"))
     }
 
-    fn create_segment(&self) -> Result<Writer, StoreError> {
+    fn create_segment(&self, pack: bool) -> Result<Writer, StoreError> {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         let name = format!("{}-{sequence:06}", self.instance);
         let path = self.segment_path(&name, SEGMENT_SUFFIX);
@@ -62,40 +97,111 @@ impl LogStore {
             .create_new(true)
             .open(&path)
             .map_err(|error| unavailable("create", &path, &error))?;
-        let reader = file.try_clone().map_err(|error| unavailable("clone", &path, &error))?;
-        let segment = self.register(reader)?;
+        let file = Arc::new(file);
+        let mode = if pack {
+            WriterMode::Pack(Vec::new())
+        } else {
+            let segment = self.register(Segment::Log(Arc::clone(&file)))?;
+            WriterMode::Log {
+                segment,
+                entries: Vec::new(),
+            }
+        };
         Ok(Writer {
-            segment,
             name,
-            file: Arc::new(file),
+            file,
             bytes: 0,
-            entries: Vec::new(),
+            mode,
+            record_buf: Vec::with_capacity(4096),
         })
     }
 
     fn seal(&self, writer: Writer) -> Result<(), StoreError> {
-        let path = self.segment_path(&writer.name, SEGMENT_SUFFIX);
-        if self.config.sync_writes {
-            writer.file.sync_data().map_err(|error| unavailable("sync", &path, &error))?;
+        let log_path = self.segment_path(&writer.name, SEGMENT_SUFFIX);
+        match writer.mode {
+            WriterMode::Pack(pending) => {
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                let segment = self.reserve_segment()?;
+                let packed = {
+                    let mut pool = self.pack.own_pool.write().expect("log pool lock");
+                    let packed = build_pack(&pending, segment, &mut pool, self.config.canary);
+                    pool.flush()?;
+                    packed
+                };
+                let pack_tmp = self.root.join("tmp").join(format!("{}{PACK_SUFFIX}", writer.name));
+                let pack_path = self.segment_path(&writer.name, PACK_SUFFIX);
+                self.write_atomic(&pack_tmp, &pack_path, &packed.pack_bytes)?;
+                let index_tmp = self.root.join("tmp").join(format!("{}{SEALED_SUFFIX}", writer.name));
+                self.write_atomic(&index_tmp, &self.segment_path(&writer.name, SEALED_SUFFIX), &packed.index_bytes)?;
+                let pack_file = Arc::new(File::open(&pack_path).map_err(|error| unavailable("open", &pack_path, &error))?);
+                if self.config.sync_writes {
+                    self.pack
+                        .unsynced_packs
+                        .lock()
+                        .expect("log sync packs lock")
+                        .push(Arc::clone(&pack_file));
+                }
+                let pack_segment = Arc::new(PackSegment {
+                    file: pack_file,
+                    owner_instance: self.instance.clone(),
+                    is_own: true,
+                    blocks: packed.blocks,
+                });
+                self.install_segment(segment, Segment::Pack(pack_segment));
+                {
+                    let mut index = self.index.write().expect("log index lock");
+                    for (entry_tag, location) in packed.locations {
+                        index.insert(entry_tag, location)?;
+                    }
+                }
+                self.active.write().expect("log active lock").clear();
+                drop(writer.file);
+                let _ = fs::remove_file(&log_path);
+                Ok(())
+            }
+            WriterMode::Log { entries, .. } => {
+                if entries.is_empty() {
+                    return Ok(());
+                }
+                if self.config.sync_writes {
+                    writer.file.sync_data().map_err(|error| unavailable("sync", &log_path, &error))?;
+                }
+                let kept = match self.config.canary {
+                    StoreCanary::LogSealDropsLastEntry => entries.len().saturating_sub(1),
+                    _ => entries.len(),
+                };
+                let mut body = Vec::with_capacity(kept * INDEX_ENTRY_BYTES as usize + 8);
+                for (entry_tag, packed) in &entries[..kept] {
+                    body.extend_from_slice(&entry_tag.to_le_bytes());
+                    body.extend_from_slice(&packed.to_le_bytes());
+                }
+                let sum = checksum(&[&body]);
+                body.extend_from_slice(&sum.to_le_bytes());
+                let temp = self.root.join("tmp").join(format!("{}{SEALED_SUFFIX}", writer.name));
+                let target = self.segment_path(&writer.name, SEALED_SUFFIX);
+                self.write_atomic(&temp, &target, &body)
+            }
         }
-        let mut bytes = Vec::with_capacity(writer.entries.len() * INDEX_ENTRY_BYTES as usize + 8);
-        let kept = match self.config.canary {
-            StoreCanary::LogSealDropsLastEntry => writer.entries.len().saturating_sub(1),
-            _ => writer.entries.len(),
-        };
-        for [tag, packed] in &writer.entries[..kept] {
-            bytes.extend_from_slice(&tag.to_le_bytes());
-            bytes.extend_from_slice(&(packed & ((1 << 48) - 1)).to_le_bytes());
-        }
-        let sum = checksum(&[&bytes]);
-        bytes.extend_from_slice(&sum.to_le_bytes());
-        let temp = self.root.join("tmp").join(format!("{}{SEALED_SUFFIX}", writer.name));
-        fs::write(&temp, &bytes).map_err(|error| unavailable("write", &temp, &error))?;
-        let target = self.segment_path(&writer.name, SEALED_SUFFIX);
-        fs::rename(&temp, &target).map_err(|error| unavailable("rename", &target, &error))
+    }
+
+    fn write_atomic(&self, temp: &std::path::Path, target: &std::path::Path, bytes: &[u8]) -> Result<(), StoreError> {
+        fs::write(temp, bytes).map_err(|error| unavailable("write", temp, &error))?;
+        fs::rename(temp, target).map_err(|error| unavailable("rename", target, &error))
     }
 
     pub(super) fn sync_objects(&self) -> Result<(), StoreError> {
+        {
+            let mut slot = self.writer.lock().expect("log writer lock");
+            if slot
+                .as_ref()
+                .is_some_and(|writer| matches!(writer.mode, WriterMode::Pack(_)) && writer.bytes >= 256 * 1024)
+            {
+                let full = slot.take().expect("writer present");
+                self.seal(full)?;
+            }
+        }
         if !self.config.sync_writes {
             return Ok(());
         }
@@ -104,19 +210,26 @@ impl LogStore {
         if *synced >= target {
             return Ok(());
         }
+        self.pack.own_pool.write().expect("log pool lock").sync()?;
+        let packs: Vec<Arc<File>> = {
+            let mut list = self.pack.unsynced_packs.lock().expect("log sync packs lock");
+            std::mem::take(&mut *list)
+        };
+        for pack_file in packs {
+            pack_file.sync_data().map_err(|error| unavailable("sync", &self.root, &error))?;
+        }
         let (file, name, appended) = {
             let slot = self.writer.lock().expect("log writer lock");
             let appended = self.appended_bytes.load(Ordering::Acquire);
             match slot.as_ref() {
-                Some(writer) => (Arc::clone(&writer.file), writer.name.clone(), appended),
-                None => {
-                    *synced = appended;
-                    return Ok(());
-                }
+                Some(writer) => (Some(Arc::clone(&writer.file)), writer.name.clone(), appended),
+                None => (None, String::new(), appended),
             }
         };
-        file.sync_data()
-            .map_err(|error| unavailable("sync", &self.segment_path(&name, SEGMENT_SUFFIX), &error))?;
+        if let Some(file) = file {
+            file.sync_data()
+                .map_err(|error| unavailable("sync", &self.segment_path(&name, SEGMENT_SUFFIX), &error))?;
+        }
         assert!(appended >= target);
         *synced = appended;
         Ok(())
@@ -147,34 +260,53 @@ impl LogStore {
     fn peer_names(&self, known: &std::collections::BTreeMap<String, Peer>) -> Result<Vec<String>, StoreError> {
         let directory = self.root.join("segments");
         let entries = fs::read_dir(&directory).map_err(|error| unavailable("list", &directory, &error))?;
-        let mut names = Vec::new();
+        let mut names = BTreeSet::new();
         for entry in entries {
             let entry = entry.map_err(|error| unavailable("list", &directory, &error))?;
             let file_name = entry.file_name().to_string_lossy().into_owned();
-            let Some(name) = file_name.strip_suffix(SEGMENT_SUFFIX) else {
+            let name = file_name
+                .strip_suffix(SEGMENT_SUFFIX)
+                .or_else(|| file_name.strip_suffix(SEALED_SUFFIX));
+            let Some(name) = name else {
                 continue;
             };
             if !name.starts_with(&self.instance) && !known.contains_key(name) {
-                names.push(name.to_string());
+                names.insert(name.to_string());
             }
         }
-        names.sort();
-        Ok(names)
+        Ok(names.into_iter().collect())
     }
 
     fn add_peer(&self, name: &str) -> Result<Peer, StoreError> {
-        let path = self.segment_path(name, SEGMENT_SUFFIX);
-        let file = File::open(&path).map_err(|error| unavailable("open", &path, &error))?;
-        let segment = self.register(file)?;
+        let sealed = self.segment_path(name, SEALED_SUFFIX);
+        let pack_path = self.segment_path(name, PACK_SUFFIX);
+        if sealed.exists() && pack_path.exists() {
+            return self.add_pack_peer(name, &pack_path, &sealed);
+        }
+        let log_path = self.segment_path(name, SEGMENT_SUFFIX);
+        let file = match File::open(&log_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return self.add_pack_peer(name, &pack_path, &sealed);
+            }
+            Err(error) => return Err(unavailable("open", &log_path, &error)),
+        };
+        let segment = self.register(Segment::Log(Arc::new(file)))?;
         let mut peer = Peer {
             segment,
             scanned_bytes: 0,
             sealed: false,
         };
-        let sealed = self.segment_path(name, SEALED_SUFFIX);
         match fs::read(&sealed) {
-            Ok(bytes) => self.load_sealed(&mut peer, &bytes, &path)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(bytes) => {
+                if bytes.get(..4) == Some(&super::pack::INDEX_MAGIC[..]) {
+                    self.scan_peer(name, &mut peer)?;
+                    peer.sealed = true;
+                } else {
+                    self.load_legacy_sealed(&mut peer, &bytes, &log_path)?;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 self.scan_peer(name, &mut peer)?;
             }
             Err(error) => return Err(unavailable("read", &sealed, &error)),
@@ -182,7 +314,44 @@ impl LogStore {
         Ok(peer)
     }
 
-    fn load_sealed(&self, peer: &mut Peer, bytes: &[u8], path: &std::path::Path) -> Result<(), StoreError> {
+    fn add_pack_peer(&self, name: &str, pack_path: &std::path::Path, sealed_path: &std::path::Path) -> Result<Peer, StoreError> {
+        let index_bytes = fs::read(sealed_path).map_err(|error| unavailable("read", sealed_path, &error))?;
+        let decoded = decode_index(&index_bytes, sealed_path)?;
+        let owner = owner_of(name).to_string();
+        let pack_file = File::open(pack_path).map_err(|error| unavailable("open", pack_path, &error))?;
+        let length = pack_file.metadata().map_err(|error| unavailable("stat", pack_path, &error))?.len();
+        let pack_segment = Arc::new(PackSegment {
+            file: Arc::new(pack_file),
+            owner_instance: owner.clone(),
+            is_own: false,
+            blocks: decoded.blocks,
+        });
+        let segment = self.register(Segment::Pack(pack_segment))?;
+        let segments_dir = self.root.join("segments");
+        {
+            let mut peer_pools = self.pack.peer_pools.lock().expect("log peer pools lock");
+            peer_pools.sync_instance(&segments_dir, &owner)?;
+            let mut index = self.index.write().expect("log index lock");
+            for (namespace, key_id, block_idx, slot) in decoded.entries {
+                let hash = peer_pools.hash(&segments_dir, &owner, key_id)?;
+                index.insert(
+                    tag(namespace, &hash),
+                    Location {
+                        segment,
+                        offset: u64::from(block_idx),
+                        length_hint: u64::from(slot),
+                    },
+                )?;
+            }
+        }
+        Ok(Peer {
+            segment,
+            scanned_bytes: length.max(1),
+            sealed: true,
+        })
+    }
+
+    fn load_legacy_sealed(&self, peer: &mut Peer, bytes: &[u8], path: &std::path::Path) -> Result<(), StoreError> {
         let corrupt = || StoreError::Protocol {
             what: format!("{} has a corrupt sealed index", path.display()),
         };
@@ -196,9 +365,9 @@ impl LogStore {
         }
         let mut index = self.index.write().expect("log index lock");
         for entry in entries.as_chunks::<{ INDEX_ENTRY_BYTES as usize }>().0 {
-            let tag = u64::from_le_bytes(entry[..8].try_into().expect("8 tag bytes"));
+            let entry_tag = u64::from_le_bytes(entry[..8].try_into().expect("8 tag bytes"));
             let packed = u64::from_le_bytes(entry[8..].try_into().expect("8 location bytes")) | (u64::from(peer.segment) << 48);
-            index.insert(tag, Location::unpack(packed))?;
+            index.insert(entry_tag, Location::unpack(packed))?;
         }
         let length = fs::metadata(path).map_err(|error| unavailable("stat", path, &error))?.len();
         peer.scanned_bytes = length;
@@ -208,7 +377,13 @@ impl LogStore {
 
     fn scan_peer(&self, name: &str, peer: &mut Peer) -> Result<bool, StoreError> {
         let path = self.segment_path(name, SEGMENT_SUFFIX);
-        let file = self.segment_file(peer.segment);
+        let file = match self.segment_entry(peer.segment) {
+            Segment::Log(file) => file,
+            Segment::Pack(_) | Segment::Reserved => {
+                peer.sealed = true;
+                return Ok(false);
+            }
+        };
         let length = file.metadata().map_err(|error| unavailable("stat", &path, &error))?.len();
         if length == peer.scanned_bytes {
             peer.sealed = self.segment_path(name, SEALED_SUFFIX).exists();
@@ -216,6 +391,9 @@ impl LogStore {
         }
         let before = peer.scanned_bytes;
         peer.scanned_bytes = self.scan(&file, peer.segment, before, length, &path)?;
+        if peer.scanned_bytes == length && self.segment_path(name, SEALED_SUFFIX).exists() {
+            peer.sealed = true;
+        }
         Ok(peer.scanned_bytes > before)
     }
 
