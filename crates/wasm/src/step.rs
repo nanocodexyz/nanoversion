@@ -19,6 +19,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 pub const TRAIN_PATH: &str = "/v1/edge/train";
+pub const TRAIN_BYTES_PATH: &str = "/v1/edge/train-bytes";
+pub const ADOPT_PATH: &str = "/v1/edge/adopt";
 pub const COMMITTED_HEADER: &str = "x-nv-committed";
 pub const EDGE_DECODED_CACHE_BYTES_MAX: u64 = 8 * 1024 * 1024;
 pub const EDGE_REPOS_MAX: usize = 4;
@@ -190,7 +192,14 @@ impl<H: Host> Edge<H> {
                 }),
             }
         } else if request.method == "POST" && request.path() == TRAIN_PATH {
-            train_dictionary(&store, &request.body, config)
+            train_dictionary(&store, &request.body, config, true)
+        } else if request.method == "POST" && request.path() == TRAIN_BYTES_PATH {
+            train_dictionary(&store, &request.body, config, false)
+        } else if request.method == "POST" && request.path() == ADOPT_PATH {
+            match store.put_dictionary(&request.body) {
+                Ok(dictionary) => Response::new(200, dictionary.hash.0.to_vec()).with_header("content-type", BINARY_TYPE),
+                Err(error) => refusal_response(&Refusal::Store(error)),
+            }
         } else if request.method == "GET" && request.path().starts_with(PACK_PREFIX) {
             prefetch(overlay, pack_target(request.path()).into_iter(), config);
             if overlay.needs_count() > 0 {
@@ -253,9 +262,10 @@ fn adopt_dictionary<H: Host>(store: &Store<H>) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn train_dictionary<H: Host>(store: &Store<H>, body: &[u8], config: &StepConfig) -> Response {
+fn train_dictionary<H: Host>(store: &Store<H>, body: &[u8], config: &StepConfig, put: bool) -> Response {
     if let Some(current) = store.current_dictionary() {
-        return Response::new(200, current.hash.0.to_vec()).with_header("content-type", BINARY_TYPE);
+        let body = if put { current.hash.0.to_vec() } else { Vec::new() };
+        return Response::new(200, body).with_header("content-type", BINARY_TYPE);
     }
     let wants = match decode_wants(body, TRAIN_SAMPLES_MAX) {
         Ok(wants) => wants,
@@ -276,7 +286,11 @@ fn train_dictionary<H: Host>(store: &Store<H>, body: &[u8], config: &StepConfig)
     }
     let views: Vec<(usize, &[u8])> = samples.iter().map(|(set, bytes)| (*set, bytes.as_slice())).collect();
     let content_bytes_max = config.framed.dictionary_content_bytes_max.min(DICTIONARY_CONTENT_BYTES_MAX);
-    match store.put_dictionary(&train(&views, content_bytes_max)) {
+    let trained = train(&views, content_bytes_max);
+    if !put {
+        return Response::new(200, trained).with_header("content-type", BINARY_TYPE);
+    }
+    match store.put_dictionary(&trained) {
         Ok(dictionary) => Response::new(200, dictionary.hash.0.to_vec()).with_header("content-type", BINARY_TYPE),
         Err(error) => refusal_response(&Refusal::Store(error)),
     }

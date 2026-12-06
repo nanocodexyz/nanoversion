@@ -18,5 +18,8 @@ pub use overlay::{DERIVED_KEYED_BY_CHANGESET, NOT_PREFETCHED, Overlay};
 pub use pack::{PACK_BLOB_BYTES_MAX, PACK_BYTES_MAX, PACK_INLINE_BYTES_MAX, PACK_PREFIX, pack, pack_target};
 pub use round::{ROUND_CALLS_MAX, ROUND_PATH, decode_calls, decode_responses, encode_calls, encode_responses};
 pub use shared::Shared;
-pub use step::{COMMITTED_HEADER, Call, EDGE_DECODED_CACHE_BYTES_MAX, EDGE_REPOS_MAX, Edge, Outcome, StepConfig, TRAIN_PATH, step};
+pub use step::{
+    ADOPT_PATH, COMMITTED_HEADER, Call, EDGE_DECODED_CACHE_BYTES_MAX, EDGE_REPOS_MAX, Edge, Outcome, StepConfig, TRAIN_BYTES_PATH,
+    TRAIN_PATH, step,
+};
 pub use write::{COMMIT_PATH, commit_for_land, encode_committed};

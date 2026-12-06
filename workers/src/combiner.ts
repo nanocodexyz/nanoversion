@@ -8,6 +8,9 @@ export const BATCH_CALLS_MAX = 128;
 export const PIPELINE_BATCHES_MAX = 8;
 export const ROUND_PATH = "/v1/edge/round";
 export const TRAIN_PATH = "/v1/edge/train";
+export const TRAIN_BYTES_PATH = "/v1/edge/train-bytes";
+export const ADOPT_PATH = "/v1/edge/adopt";
+export const TRAIN_RETRY_MS = 60_000;
 export const TRAIN_CLASS_BYTES = 699_050;
 export const TRAIN_CLASS_SAMPLES_MAX = 2048;
 export const CREATED_CHANGESETS_MAX = 65536;
@@ -50,6 +53,7 @@ export class Combiner {
     refWrites: 0,
     failedBatches: 0,
     computeMs: 0,
+    computeMsMax: 0,
     pipelinedMax: 0,
     trained: 0,
   };
@@ -61,13 +65,15 @@ export class Combiner {
   };
   onPublish: ((changes: Map<string, Uint8Array>, batch: Call[], answers: Answer[]) => void) | null = null;
   onSamples: ((samples: [string, number][]) => void) | null = null;
+  trainer: ((ids: string[]) => void) | null = null;
+  private trained: Uint8Array | null = null;
   private queue: Queued[] = [];
   private draining = false;
   private chain: Promise<void> = Promise.resolve();
   private commits = new Set<Promise<void>>();
   private generation = 0;
   private created = new Set<string>();
-  private samples = { bytes: [0, 0], counts: [0, 0], ids: [] as string[], requested: false };
+  private samples = { bytes: [0, 0], counts: [0, 0], ids: [] as string[], requested: false, requestedMs: 0 };
 
   constructor(
     private engines: Engines,
@@ -121,7 +127,14 @@ export class Combiner {
 
   private trainReady(): boolean {
     const full = (kind: number): boolean => this.samples.bytes[kind] >= TRAIN_CLASS_BYTES || this.samples.counts[kind] >= TRAIN_CLASS_SAMPLES_MAX;
-    return this.dictionary() === null && !this.samples.requested && full(CLASS_BLOB) && full(CLASS_OTHER);
+    const retry = this.trainer !== null && Date.now() - this.samples.requestedMs > TRAIN_RETRY_MS;
+    return this.dictionary() === null && (!this.samples.requested || retry) && full(CLASS_BLOB) && full(CLASS_OTHER);
+  }
+
+  offerTrained(dictionary: Uint8Array): void {
+    if (this.dictionary() !== null) return;
+    this.trained = dictionary;
+    if (!this.draining) void this.drain();
   }
 
   async settled(): Promise<void> {
@@ -134,10 +147,21 @@ export class Combiner {
   private async drain(): Promise<void> {
     this.draining = true;
     try {
-      while (this.queue.length > 0 || this.trainReady()) {
+      while (this.queue.length > 0 || this.trainReady() || this.trained !== null) {
         while (this.commits.size >= PIPELINE_BATCHES_MAX) await Promise.race(this.commits);
+        if (this.trained !== null) {
+          const trained = this.trained;
+          this.trained = null;
+          if (this.dictionary() === null) await this.combine([], ADOPT_PATH, trained);
+          continue;
+        }
         if (this.trainReady()) {
           this.samples.requested = true;
+          this.samples.requestedMs = Date.now();
+          if (this.trainer !== null) {
+            this.trainer([...this.samples.ids]);
+            continue;
+          }
           await this.combine([], TRAIN_PATH, encodeWants(this.samples.ids));
           continue;
         }
@@ -169,7 +193,7 @@ export class Combiner {
     let answers: Answer[];
     try {
       const answer = await run(this.engines, this.bucket, context, { method: "POST", target, body });
-      if (target === TRAIN_PATH && answer.status !== 200) throw new Error("train answered " + answer.status);
+      if ((target === TRAIN_PATH || target === ADOPT_PATH) && answer.status !== 200) throw new Error(target + " answered " + answer.status);
       answers = target !== ROUND_PATH ? [] : answer.status === 200 ? decodeAnswers(answer.body) : batch.map(() => answer);
       if (answers.length !== batch.length) throw new Error("round answered " + answers.length + " of " + batch.length + " calls");
     } catch (error) {
@@ -190,7 +214,7 @@ export class Combiner {
       if (object.id.startsWith("changeset/")) this.remember(object.id);
     }
     for (const [name, hash] of overlay.changes) this.speculative.set(name, hash);
-    if (target === TRAIN_PATH && overlay.changes.size === 0) this.samples.requested = false;
+    if ((target === TRAIN_PATH || target === ADOPT_PATH) && overlay.changes.size === 0) this.samples.requested = false;
     const flushed = this.writeBatch(objects, overlay.changes, generation);
     const previous = this.chain;
     const commit = (async () => {
@@ -260,6 +284,7 @@ export class Combiner {
 
   private account(context: Context, calls: number, started: number): void {
     this.totals.computeMs += performance.now() - started;
+    this.totals.computeMsMax = Math.max(this.totals.computeMsMax, performance.now() - started);
     this.totals.calls += calls;
     this.totals.batches++;
     this.totals.batchMax = Math.max(this.totals.batchMax, calls);

@@ -1,4 +1,5 @@
-import { type Answer, BINARY_TYPE, concat, decodeCommitted, decodeWants, encodeObjects, frameIsSelfContained, fromHex, isObjectPath } from "./codec";
+import { type Answer, BINARY_TYPE, concat, decodeCommitted, decodeWants, encodeObjects, encodeWants, frameIsSelfContained, fromHex, isObjectPath } from "./codec";
+import { TRAIN_BYTES_PATH } from "./combiner";
 import { type CacheView, ObjectCache, FETCH_PARALLEL_MAX, counters, parallel } from "./objects";
 import { DictionaryRef } from "./refs";
 import { type Env, dropEngine, engines, route, toResponse } from "./serve";
@@ -15,7 +16,7 @@ export { HubObject } from "./ui/hub";
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const COMMIT_PATH = "/v1/edge/commit";
 const COMMITTED_HEADER = "x-nv-committed";
-const DICTIONARY_RECHECK_MS = 30_000;
+const DICTIONARY_RECHECK_MS = 5_000;
 const OBJECTS_WANTS_MAX = 4096;
 const OBJECTS_RESPONSE_BYTES_MAX = 32 * 1024 * 1024;
 const FRAME_BUFFER_BYTES_MAX = 1024 * 1024;
@@ -28,7 +29,7 @@ const REPO_ENDPOINTS: Record<string, Set<string>> = {
 let cache: ObjectCache | null = null;
 const laneCounts = new Map<string, number>();
 const dictionaries = new Map<string, { hash: Uint8Array | undefined; checkedMs: number }>();
-const totals = { ...counters(), lookasides: 0, requests: 0, edgeHits: 0, isolateHits: 0, objectStoreReads: 0, durableCalls: 0, framesFast: 0, framesStepped: 0 };
+const totals = { ...counters(), lookasides: 0, requests: 0, edgeHits: 0, isolateHits: 0, objectStoreReads: 0, durableCalls: 0, framesFast: 0, framesStepped: 0, trained: 0, trainMs: 0 };
 
 interface Cost {
   durable: number;
@@ -102,9 +103,28 @@ async function dictionaryOf(env: Env, repo: string, spent: Cost): Promise<Uint8A
   spent.durable++;
   totals.durableCalls++;
   const lanes = await lanesOf(env, repo, spent);
-  const hash = (await laneStub(env, repo, 0).dictionary(scopeOf(repo, lanes, 0))) ?? undefined;
+  const answered = await laneStub(env, repo, 0).dictionaryOrTrain(scopeOf(repo, lanes, 0));
+  const hash = answered.hash ?? undefined;
+  if (answered.train !== null) spent.background(trainFor(env, repo, lanes, answered.train));
   dictionaries.set(repo, { hash, checkedMs: Date.now() });
   return hash;
+}
+
+async function trainFor(env: Env, repo: string, lanes: number, ids: string[]): Promise<void> {
+  const spent: Cost = { durable: 0, storeReads: 0, storeWrites: 0, cache: "", background: () => {} };
+  const context = newContext(repo, repoCache(env, repo), new DictionaryRef(undefined));
+  context.index = lookaside(env, repo, spent, lanes, null);
+  const started = Date.now();
+  try {
+    const answer = await run(engines, env.OBJECTS, context, { method: "POST", target: TRAIN_BYTES_PATH, body: encodeWants(ids) });
+    if (answer.status !== 200 || answer.body.length === 0) return;
+    await laneStub(env, repo, 0).adopt(scopeOf(repo, lanes, 0), answer.body);
+    totals.trained++;
+    totals.trainMs += Date.now() - started;
+  } catch (error) {
+    console.error("training a dictionary for " + repo + " failed: " + String(error));
+    dropEngine();
+  }
 }
 
 function learnDictionary(repo: string, hash: Uint8Array | null): void {

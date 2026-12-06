@@ -129,6 +129,7 @@ export class RepoObject extends DurableObject<Env> {
   private scope: Scope | null = null;
   private laneCount = 0;
   private dictionaryCheckedMs = 0;
+  private trainOffer: string[] | null = null;
   readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
@@ -196,6 +197,10 @@ export class RepoObject extends DurableObject<Env> {
     this.live = new RepoLive(this.ctx, repo, this.refs, this.env.HUB, (call) => combiner.read(call), relay);
     combiner.onPublish = (changes, batch, answers) => this.live?.published(changes, batch, answers);
     if (scope.lane !== 0) combiner.onSamples = (samples) => void this.stub(0).sample(scopeOf(repo, scope.lanes, 0), samples).catch(() => {});
+    else
+      combiner.trainer = (ids) => {
+        this.trainOffer = ids;
+      };
     return combiner;
   }
 
@@ -560,6 +565,19 @@ export class RepoObject extends DurableObject<Env> {
     }
     if (rest.length > 0) found.push(...(await (local ? this.readIndexed(rest) : this.readEverywhere(rest))));
     return found.map(([id, bytes]) => [id, own(bytes)]);
+  }
+
+  async dictionaryOrTrain(scope: Scope): Promise<{ hash: Uint8Array | null; train: string[] | null }> {
+    this.counts.rpc++;
+    const combiner = this.open(scope);
+    const train = combiner.dictionary() === null ? this.trainOffer : null;
+    this.trainOffer = null;
+    return { hash: combiner.dictionary(), train };
+  }
+
+  async adopt(scope: Scope, dictionary: Uint8Array): Promise<void> {
+    this.counts.rpc++;
+    this.open(scope).offerTrained(dictionary);
   }
 
   async dictionary(scope: Scope): Promise<Uint8Array | null> {
