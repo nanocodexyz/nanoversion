@@ -35,6 +35,27 @@ nv clone http://127.0.0.1:8787 copy
 
 `scripts/e2e-workers.sh` builds everything, starts `wrangler dev` with local R2 and Durable Object emulation, and runs clone, concurrent lands with server rebase, a same-line conflict, history and blame, a sparse clone and concurrent agents landing through `nv write`. `/v1/stats` reports the Durable Object's batches, rounds and cache and the isolate's counters.
 
+## Web UI
+
+The Worker also serves a web UI for every repository pushed to it, live as the swarm lands.
+
+- `ui/`: the frontend, its own package (`@pierre/diffs` for code and diffs, `@pierre/trees` for the file tree, `@pierre/words` for READMEs, colors from `@pierre/theme`). `ui/build.sh` bundles it with esbuild into `ui/build/`, which wrangler serves as static assets; `/assets/*` is content-hashed and cached immutable, the first paint loads about 10 KB of gzipped JS and the libraries load when a page needs them.
+- `src/ui/api.ts`: the JSON read API under `/api/`, a view over the Worker's own `/v1` protocol. Views keyed by a changeset or object id are cached immutable.
+- `src/ui/live.ts`: each repository's Durable Object pushes its lands over a hibernatable WebSocket (`/api/r/{repo}/live`), coalesced to at most one message per 250 ms with the overflow as a count.
+- `src/ui/hub.ts`: `HubObject` keeps the repository list and the feed across repositories (`/api/live`).
+
+| page | path |
+| --- | --- |
+| repositories and live feed | `/` |
+| repository home (tree, README) | `/{repo}`, `/{repo}/tree/{ref or id}/{path}` |
+| file | `/{repo}/blob/{ref or id}/{path}` |
+| blame, file history | `/{repo}/blame/...`, `/{repo}/history/...` |
+| changesets on a ref | `/{repo}/commits/{ref}` |
+| changeset and its diff | `/{repo}/changeset/{id}` |
+| live lands, refs | `/{repo}/activity`, `/{repo}/refs` |
+
+Pages that name a ref follow it: the log prepends new changesets, and an open file or tree reloads when the ref moves. The default repository is `/default`.
+
 ## Deploy
 
 ```
