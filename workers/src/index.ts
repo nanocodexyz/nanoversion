@@ -9,6 +9,7 @@ import { authorize } from "./auth";
 import { laneCount, laneName, laneOf, mergeRefLists, refOfTarget, scopeOf, sumStats } from "./lanes";
 import { handleUi } from "./ui/api";
 import { writeLandRef } from "./ui/wire";
+import { LANE_HEADER, SERVER_TIMING_HEADER, serverTiming } from "./timing";
 
 export { RepoObject } from "./repo";
 export { HubObject } from "./ui/hub";
@@ -21,6 +22,7 @@ const OBJECTS_WANTS_MAX = 4096;
 const OBJECTS_RESPONSE_BYTES_MAX = 32 * 1024 * 1024;
 const FRAME_BUFFER_BYTES_MAX = 1024 * 1024;
 const SEED_BYTES_MAX = 16 * 1024 * 1024;
+const LANE_STAT = /^repo_(land_|rpc_|calls |batches |storeReads |storeReadMs |siblingReads |lookasides |computeMs )/;
 const REPO_ENDPOINTS: Record<string, Set<string>> = {
   GET: new Set(["ref", "refs"]),
   POST: new Set(["land", "ref"]),
@@ -28,6 +30,7 @@ const REPO_ENDPOINTS: Record<string, Set<string>> = {
 
 let cache: ObjectCache | null = null;
 const laneCounts = new Map<string, number>();
+const laneAsks = new Map<string, Promise<number>>();
 const dictionaries = new Map<string, { hash: Uint8Array | undefined; checkedMs: number }>();
 const totals = { ...counters(), lookasides: 0, requests: 0, edgeHits: 0, isolateHits: 0, objectStoreReads: 0, durableCalls: 0, framesFast: 0, framesStepped: 0, trained: 0, trainMs: 0 };
 
@@ -36,11 +39,14 @@ interface Cost {
   storeReads: number;
   storeWrites: number;
   cache: string;
+  startedMs: number;
+  timing?: string;
+  lane?: number;
   background(work: Promise<unknown>): void;
 }
 
 function cost(context: ExecutionContext): Cost {
-  return { durable: 0, storeReads: 0, storeWrites: 0, cache: "", background: (work) => context.waitUntil(work) };
+  return { durable: 0, storeReads: 0, storeWrites: 0, cache: "", startedMs: performance.now(), background: (work) => context.waitUntil(work) };
 }
 
 function isolateCache(env: Env): ObjectCache {
@@ -59,11 +65,20 @@ function laneStub(env: Env, repo: string, lane: number): DurableObjectStub<impor
 async function lanesOf(env: Env, repo: string, spent: Cost): Promise<number> {
   const known = laneCounts.get(repo);
   if (known !== undefined) return known;
-  spent.durable++;
-  totals.durableCalls++;
-  const lanes = await laneStub(env, repo, 0).lanes(repo, laneCount(env.LANES));
-  laneCounts.set(repo, lanes);
-  return lanes;
+  let asked = laneAsks.get(repo);
+  if (asked === undefined) {
+    spent.durable++;
+    totals.durableCalls++;
+    asked = laneStub(env, repo, 0).lanes(repo, laneCount(env.LANES));
+    laneAsks.set(repo, asked);
+  }
+  try {
+    const lanes = await asked;
+    laneCounts.set(repo, lanes);
+    return lanes;
+  } finally {
+    laneAsks.delete(repo);
+  }
 }
 
 function lookaside(env: Env, repo: string, spent: Cost, lanes: number, preferred: number | null): Lookaside {
@@ -94,24 +109,32 @@ function lookaside(env: Env, repo: string, spent: Cost, lanes: number, preferred
 function costHeaders(spent: Cost): Record<string, string> {
   const headers: Record<string, string> = { "x-nv-cost": "do=" + spent.durable + ",r2-reads=" + spent.storeReads + ",r2-writes=" + spent.storeWrites };
   if (spent.cache !== "") headers["x-nv-cache"] = spent.cache;
+  if (spent.timing !== undefined) headers[SERVER_TIMING_HEADER] = spent.timing;
+  if (spent.lane !== undefined) headers[LANE_HEADER] = String(spent.lane);
   return headers;
 }
 
-async function dictionaryOf(env: Env, repo: string, spent: Cost): Promise<Uint8Array | undefined> {
+function dictionaryOf(env: Env, repo: string, spent: Cost): Uint8Array | undefined {
   const known = dictionaries.get(repo);
   if (known !== undefined && (known.hash !== undefined || Date.now() - known.checkedMs < DICTIONARY_RECHECK_MS)) return known.hash;
+  dictionaries.set(repo, { hash: undefined, checkedMs: Date.now() });
+  spent.background(refreshDictionary(env, repo, spent).catch((error) => console.error("dictionary check for " + repo + " failed: " + String(error))));
+  return undefined;
+}
+
+async function refreshDictionary(env: Env, repo: string, spent: Cost): Promise<void> {
   spent.durable++;
   totals.durableCalls++;
   const lanes = await lanesOf(env, repo, spent);
   const answered = await laneStub(env, repo, 0).dictionaryOrTrain(scopeOf(repo, lanes, 0));
   const hash = answered.hash ?? undefined;
   if (answered.train !== null) spent.background(trainFor(env, repo, lanes, answered.train));
-  dictionaries.set(repo, { hash, checkedMs: Date.now() });
-  return hash;
+  const learned = dictionaries.get(repo)?.hash;
+  dictionaries.set(repo, { hash: hash ?? learned, checkedMs: Date.now() });
 }
 
 async function trainFor(env: Env, repo: string, lanes: number, ids: string[]): Promise<void> {
-  const spent: Cost = { durable: 0, storeReads: 0, storeWrites: 0, cache: "", background: () => {} };
+  const spent: Cost = { durable: 0, storeReads: 0, storeWrites: 0, cache: "", startedMs: performance.now(), background: () => {} };
   const context = newContext(repo, repoCache(env, repo), new DictionaryRef(undefined));
   context.index = lookaside(env, repo, spent, lanes, null);
   const started = Date.now();
@@ -147,7 +170,7 @@ const worker = {
     const lanes = await lanesOf(env, routed.repo, spent);
     if (endpoint === "stats") {
       const repoStats = await Promise.all(Array.from({ length: lanes }, (_, lane) => laneStub(env, routed.repo, lane).stats(scopeOf(routed.repo, lanes, lane))));
-      return new Response(sumStats(repoStats) + "repo_lanes " + lanes + "\n" + edgeStats(env), { headers: { "content-type": "text/plain" } });
+      return new Response(sumStats(repoStats) + "repo_lanes " + lanes + "\n" + laneStats(repoStats) + edgeStats(env), { headers: { "content-type": "text/plain" } });
     }
     if (REPO_ENDPOINTS[request.method]?.has(endpoint)) {
       const body = new Uint8Array(await request.arrayBuffer());
@@ -183,7 +206,7 @@ async function refsEverywhere(env: Env, repo: string, lanes: number, target: str
 export default worker;
 
 async function step(env: Env, repo: string, call: Call, spent: Cost): Promise<{ answer: Answer; context: ReturnType<typeof newContext> }> {
-  const hash = call.method === "POST" ? await dictionaryOf(env, repo, spent) : dictionaries.get(repo)?.hash;
+  const hash = call.method === "POST" ? dictionaryOf(env, repo, spent) : dictionaries.get(repo)?.hash;
   const context = newContext(repo, repoCache(env, repo), new DictionaryRef(hash));
   context.index = lookaside(env, repo, spent, await lanesOf(env, repo, spent), null);
   try {
@@ -207,8 +230,10 @@ async function stateless(env: Env, repo: string, call: Call, spent: Cost): Promi
 }
 
 async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<Response> {
-  const hash = await dictionaryOf(env, repo, spent);
+  const begun = performance.now();
+  const hash = dictionaryOf(env, repo, spent);
   const lanes = await lanesOf(env, repo, spent);
+  const prepared = performance.now();
   const context = newContext(repo, repoCache(env, repo), new DictionaryRef(hash));
   let landsOn: string | null = null;
   try {
@@ -223,6 +248,7 @@ async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<R
     dropEngine();
     return toResponse(unavailable(engines, "edge: " + String(error)), costHeaders(spent));
   }
+  const commitDone = performance.now();
   const landing = committed.status === 200 && committed.headers.some(([name]) => name === COMMITTED_HEADER);
   const changeset = landing ? decodeCommitted(committed.body) : null;
   const pendingBytes = [...context.pending.values()].reduce((total, object) => total + object.bytes.length, 0);
@@ -238,7 +264,22 @@ async function write(env: Env, repo: string, call: Call, spent: Cost): Promise<R
   spent.durable++;
   totals.durableCalls++;
   const lane = laneOf(changeset.ref, lanes);
+  const handed = performance.now();
   const landed = await laneStub(env, repo, lane).land(scopeOf(repo, lanes, lane), "/v1/land/" + encodeURIComponent(changeset.ref) + "/" + changeset.hex, seeds, samples);
+  const answered = performance.now();
+  const timing = landed.timing;
+  const phases: Record<string, number> = {
+    isolate: answered - spent.startedMs,
+    admit: begun - spent.startedMs,
+    prepare: prepared - begun,
+    commit: commitDone - prepared,
+    fetch: context.counters.storeReadMs,
+    flush: handed - commitDone,
+    land: answered - handed,
+  };
+  if (timing !== null) Object.assign(phases, { queue: timing.queueMs, compute: timing.computeMs, durable: timing.durableMs, rpc: Math.max(0, answered - handed - timing.durableMs), batch: timing.batch });
+  spent.timing = serverTiming(phases);
+  spent.lane = lane;
   learnDictionary(repo, landed.dictionary);
   for (const object of landed.objects) repoCache(env, repo).set(object.id, object.bytes);
   if (landed.answer.status !== 200) return toResponse(landed.answer, costHeaders(spent));
@@ -383,6 +424,14 @@ async function immutableGet(request: Request, env: Env, context: ExecutionContex
   const response = toResponse(answer, { ...costHeaders(spent), "cache-control": IMMUTABLE });
   context.waitUntil(edge.put(key, response.clone()));
   return response;
+}
+
+function laneStats(texts: string[]): string {
+  const lines: string[] = [];
+  texts.forEach((text, lane) => {
+    for (const line of text.split("\n")) if (LANE_STAT.test(line)) lines.push("lane" + lane + "_" + line.slice("repo_".length));
+  });
+  return lines.join("\n") + "\n";
 }
 
 function edgeStats(env: Env): string {

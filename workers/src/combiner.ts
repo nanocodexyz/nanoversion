@@ -3,6 +3,7 @@ import { type Context } from "./engine";
 import { type ObjectCache, type Pending } from "./objects";
 import { DICTIONARY_REF, RefOverlay } from "./refs";
 import { type Bucket, type Call, type Engines, type Held, type Lookaside, newContext, run, unavailable } from "./steps";
+import { Histogram, type LandTiming } from "./timing";
 
 export const BATCH_CALLS_MAX = 128;
 export const PIPELINE_BATCHES_MAX = 8;
@@ -28,7 +29,8 @@ export interface Seed {
 
 interface Queued extends Call {
   seeds: Seed[];
-  resolve(answer: Answer): void;
+  queuedMs: number;
+  resolve(answer: Answer, timing: LandTiming | null): void;
 }
 
 const CLASS_BLOB = 0;
@@ -57,6 +59,7 @@ export class Combiner {
     pipelinedMax: 0,
     trained: 0,
   };
+  readonly histograms = { queue: new Histogram(), compute: new Histogram(), commit: new Histogram(), durable: new Histogram() };
   readonly speculative: Map<string, Uint8Array>;
   readonly inflight = new Map<string, Uint8Array>();
   readonly held: Held = {
@@ -97,8 +100,12 @@ export class Combiner {
   }
 
   submit(call: Call, seeds: Seed[] = []): Promise<Answer> {
-    return new Promise<Answer>((resolve) => {
-      this.queue.push({ ...call, seeds, resolve });
+    return this.submitTimed(call, seeds).then(({ answer }) => answer);
+  }
+
+  submitTimed(call: Call, seeds: Seed[] = []): Promise<{ answer: Answer; timing: LandTiming | null }> {
+    return new Promise((resolve) => {
+      this.queue.push({ ...call, seeds, queuedMs: performance.now(), resolve: (answer, timing) => resolve({ answer, timing }) });
       if (!this.draining) void this.drain();
     });
   }
@@ -123,6 +130,11 @@ export class Combiner {
       this.samples.counts[kind]++;
     }
     if (this.trainReady() && !this.draining) void this.drain();
+  }
+
+  wantsSamples(): boolean {
+    const full = (kind: number): boolean => this.samples.bytes[kind] >= TRAIN_CLASS_BYTES || this.samples.counts[kind] >= TRAIN_CLASS_SAMPLES_MAX;
+    return this.dictionary() === null && !this.samples.requested && !(full(CLASS_BLOB) && full(CLASS_OTHER));
   }
 
   private trainReady(): boolean {
@@ -203,6 +215,7 @@ export class Combiner {
       return;
     }
     this.account(context, batch.length, started);
+    const computed = performance.now();
     if (generation !== this.generation) {
       this.resolveFailed(batch, "an earlier batch failed");
       return;
@@ -238,7 +251,17 @@ export class Combiner {
     })();
     this.chain = commit.catch(() => {});
     const tracked = commit.then(
-      () => batch.forEach((call, index) => call.resolve(answers[index])),
+      () => {
+        const done = performance.now();
+        for (const [index, call] of batch.entries()) {
+          const timing = { queueMs: started - call.queuedMs, computeMs: computed - started, durableMs: done - call.queuedMs, batch: batch.length };
+          this.histograms.queue.add(timing.queueMs);
+          this.histograms.compute.add(timing.computeMs);
+          this.histograms.commit.add(done - computed);
+          this.histograms.durable.add(timing.durableMs);
+          call.resolve(answers[index], timing);
+        }
+      },
       (error) => {
         this.fail(generation);
         this.resolveFailed(batch, error);
@@ -268,7 +291,7 @@ export class Combiner {
   private resolveFailed(batch: Queued[], error: unknown): void {
     console.error("edge batch of " + batch.length + " calls failed in " + this.repo + ": " + String(error));
     const answer = unavailable(this.engines, "edge batch failed: " + String(error));
-    for (const call of batch) call.resolve(answer);
+    for (const call of batch) call.resolve(answer, null);
   }
 
   private fail(generation: number): void {
@@ -302,6 +325,7 @@ export class Combiner {
   stats(): string {
     const lines = Object.entries(this.totals).map(([key, value]) => "repo_" + key + " " + Math.round(value));
     lines.push("repo_refs " + this.published.size, "repo_cache_objects " + this.cache.size, "repo_cache_bytes " + this.cache.bytesHeld);
+    for (const [phase, histogram] of Object.entries(this.histograms)) lines.push(...histogram.lines("repo_land_" + phase + "_ms"));
     lines.push("repo_cache_hits " + this.cache.hits, "repo_cache_misses " + this.cache.misses, "repo_dictionary " + (this.dictionary() === null ? 0 : 1));
     return lines.join("\n") + "\n";
   }

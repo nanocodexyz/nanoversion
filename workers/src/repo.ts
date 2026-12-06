@@ -5,7 +5,9 @@ import { ObjectCache, type Pending } from "./objects";
 import { type PackEntry, encodePack, indexPack } from "./pack";
 import { type EncodedIndex, INDEX_CACHED_PACKS_MAX, PackIndex, encodeIndex, findIn } from "./packindex";
 import { type Scope, laneName, scopeOf } from "./lanes";
+import { DICTIONARY_REF } from "./refs";
 import { type Env, engines, route } from "./serve";
+import { type LandTiming } from "./timing";
 import { type LiveItem } from "./ui/live";
 import { LIVE_PATH, RepoLive } from "./ui/live";
 
@@ -22,6 +24,10 @@ export const FLUSH_INTERVAL_MS = 10_000;
 export const FLUSH_RETRY_MS = 1000;
 export const PACK_READ_GAP_BYTES_MAX = 256 * 1024;
 export const DICTIONARY_RECHECK_MS = 30_000;
+export const SAMPLES_FORWARD_MS = 250;
+export const SAMPLES_FORWARD_MAX = 4096;
+export const RELAY_INTERVAL_MS = 1000;
+export const RELAY_LANDS_MAX = 60;
 
 interface LogBatch {
   seq: number;
@@ -34,6 +40,7 @@ export interface Landed {
   answer: Answer;
   dictionary: Uint8Array | null;
   objects: Seed[];
+  timing: LandTiming | null;
 }
 
 const LANDED_CHANGESET_OFFSET = 1;
@@ -130,6 +137,12 @@ export class RepoObject extends DurableObject<Env> {
   private laneCount = 0;
   private dictionaryCheckedMs = 0;
   private trainOffer: string[] | null = null;
+  private samplesOut: [string, number][] = [];
+  private samplesForwarding = false;
+  private samplesUnwanted = false;
+  private relayOut: LiveItem | null = null;
+  private relayTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly rpcs = { land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
   readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
@@ -193,10 +206,14 @@ export class RepoObject extends DurableObject<Env> {
     this.warmed = [];
     const combiner = new Combiner(engines, this.env.OBJECTS, this.storage(), this.refs, cache, repo);
     this.combiner = combiner;
-    const relay = scope.lane === 0 ? null : (item: LiveItem) => void this.stub(0).relay(scopeOf(repo, scope.lanes, 0), item).catch(() => {});
+    const relay = scope.lane === 0 ? null : (item: LiveItem) => this.relaySoon(item);
     this.live = new RepoLive(this.ctx, repo, this.refs, this.env.HUB, (call) => combiner.read(call), relay);
-    combiner.onPublish = (changes, batch, answers) => this.live?.published(changes, batch, answers);
-    if (scope.lane !== 0) combiner.onSamples = (samples) => void this.stub(0).sample(scopeOf(repo, scope.lanes, 0), samples).catch(() => {});
+    combiner.onPublish = (changes, batch, answers) => {
+      this.live?.published(changes, batch, answers);
+      const dictionary = changes.get(DICTIONARY_REF);
+      if (scope.lane === 0 && dictionary !== undefined) this.teachLanes(dictionary);
+    };
+    if (scope.lane !== 0) combiner.onSamples = (samples) => this.forwardSamples(samples);
     else
       combiner.trainer = (ids) => {
         this.trainOffer = ids;
@@ -231,8 +248,75 @@ export class RepoObject extends DurableObject<Env> {
     }
   }
 
+  private forwardSamples(samples: [string, number][]): void {
+    if (this.samplesUnwanted) return;
+    for (const sample of samples) {
+      if (this.samplesOut.length >= SAMPLES_FORWARD_MAX) break;
+      this.samplesOut.push(sample);
+    }
+    if (this.samplesForwarding) return;
+    this.samplesForwarding = true;
+    void (async () => {
+      try {
+        while (this.samplesOut.length > 0 && !this.samplesUnwanted) {
+          await new Promise((resolve) => setTimeout(resolve, SAMPLES_FORWARD_MS));
+          const scope = this.scope!;
+          const taken = this.samplesOut.splice(0);
+          if (!(await this.stub(0).sample(scopeOf(scope.repo, scope.lanes, 0), taken))) this.samplesUnwanted = true;
+        }
+      } catch {
+        this.samplesOut = [];
+      } finally {
+        this.samplesForwarding = false;
+      }
+    })();
+  }
+
+  private relaySoon(item: LiveItem): void {
+    const held = this.relayOut;
+    if (held === null) this.relayOut = { ...item, heads: { ...item.heads }, lands: [...item.lands] };
+    else {
+      Object.assign(held.heads, item.heads);
+      held.lands.push(...item.lands);
+      held.more += item.more;
+      const dropped = held.lands.length - RELAY_LANDS_MAX;
+      if (dropped > 0) {
+        held.lands.splice(0, dropped);
+        held.more += dropped;
+      }
+    }
+    this.relayTimer ??= setTimeout(() => {
+      this.relayTimer = null;
+      const taken = this.relayOut;
+      this.relayOut = null;
+      const scope = this.scope;
+      if (taken === null || scope === null) return;
+      void this.stub(0)
+        .relay(scopeOf(scope.repo, scope.lanes, 0), taken)
+        .catch(() => {});
+    }, RELAY_INTERVAL_MS);
+  }
+
+  private teachLanes(dictionary: Uint8Array): void {
+    const scope = this.scope!;
+    for (let lane = 1; lane < scope.lanes; lane++) {
+      void this.stub(lane)
+        .learn(scopeOf(scope.repo, scope.lanes, lane), dictionary)
+        .catch(() => {});
+    }
+  }
+
+  async learn(scope: Scope, dictionary: Uint8Array): Promise<void> {
+    this.counts.rpc++;
+    this.rpcs.learn++;
+    this.open(scope).adopt(dictionary);
+    this.samplesUnwanted = true;
+    this.samplesOut = [];
+  }
+
   async lanes(repo: string, configured: number): Promise<number> {
     this.counts.rpc++;
+    this.rpcs.lanes++;
     if (this.laneCount > 0) return this.laneCount;
     const fresh = this.refs.size === 0 && this.log.size === 0 && !this.legacyIndex && this.ctx.storage.sql.exec("SELECT seq FROM packindex LIMIT 1").toArray().length === 0;
     this.laneCount = fresh ? configured : 1;
@@ -242,13 +326,17 @@ export class RepoObject extends DurableObject<Env> {
     return this.laneCount;
   }
 
-  async sample(scope: Scope, samples: [string, number][]): Promise<void> {
+  async sample(scope: Scope, samples: [string, number][]): Promise<boolean> {
     this.counts.rpc++;
-    this.open(scope).sample(samples);
+    this.rpcs.sample++;
+    const combiner = this.open(scope);
+    combiner.sample(samples);
+    return combiner.wantsSamples();
   }
 
   async relay(scope: Scope, item: LiveItem): Promise<void> {
     this.counts.rpc++;
+    this.rpcs.relay++;
     this.open(scope);
     await this.live?.relayed(item);
   }
@@ -257,28 +345,33 @@ export class RepoObject extends DurableObject<Env> {
     if (scope.lane === 0 || combiner.dictionary() !== null || Date.now() - this.dictionaryCheckedMs < DICTIONARY_RECHECK_MS) return;
     this.dictionaryCheckedMs = Date.now();
     const hash = await this.stub(0).dictionary(scopeOf(scope.repo, scope.lanes, 0));
-    if (hash !== null) combiner.adopt(hash);
+    if (hash !== null) {
+      combiner.adopt(hash);
+      this.samplesUnwanted = true;
+    }
   }
 
   async land(scope: Scope, target: string, seeds: Seed[], samples: [string, number][]): Promise<Landed> {
     this.counts.rpc++;
+    this.rpcs.land++;
     const combiner = this.open(scope);
-    await this.adoptDictionary(combiner, scope);
+    void this.adoptDictionary(combiner, scope).catch(() => {});
     combiner.sample(samples);
-    const answer = await combiner.submit({ method: "POST", target, body: new Uint8Array(0) }, seeds);
+    const { answer, timing } = await combiner.submitTimed({ method: "POST", target, body: new Uint8Array(0) }, seeds);
     const objects: Seed[] = [];
     if (answer.status === 200 && answer.body.length >= LANDED_CHANGESET_OFFSET + HASH_BYTES) {
       const id = "changeset/" + toHex(answer.body.subarray(LANDED_CHANGESET_OFFSET, LANDED_CHANGESET_OFFSET + HASH_BYTES));
       const bytes = combiner.object(id);
       if (bytes !== undefined) objects.push({ id, bytes: own(bytes) });
     }
-    return { answer, dictionary: combiner.dictionary(), objects };
+    return { answer, dictionary: combiner.dictionary(), objects, timing };
   }
 
   async call(scope: Scope, method: string, target: string, body: Uint8Array): Promise<Answer> {
     this.counts.rpc++;
+    this.rpcs.call++;
     const combiner = this.open(scope);
-    await this.adoptDictionary(combiner, scope);
+    void this.adoptDictionary(combiner, scope).catch(() => {});
     const call = { method, target, body };
     return method === "GET" ? combiner.read(call) : combiner.submit(call);
   }
@@ -554,6 +647,7 @@ export class RepoObject extends DurableObject<Env> {
 
   async objects(scope: Scope, ids: string[], local = false): Promise<[string, Uint8Array][]> {
     this.counts.rpc++;
+    this.rpcs.objects++;
     this.counts.lookasides++;
     const combiner = this.open(scope);
     const found: [string, Uint8Array][] = [];
@@ -569,6 +663,7 @@ export class RepoObject extends DurableObject<Env> {
 
   async dictionaryOrTrain(scope: Scope): Promise<{ hash: Uint8Array | null; train: string[] | null }> {
     this.counts.rpc++;
+    this.rpcs.dictionaryOrTrain++;
     const combiner = this.open(scope);
     const train = combiner.dictionary() === null ? this.trainOffer : null;
     this.trainOffer = null;
@@ -577,17 +672,20 @@ export class RepoObject extends DurableObject<Env> {
 
   async adopt(scope: Scope, dictionary: Uint8Array): Promise<void> {
     this.counts.rpc++;
+    this.rpcs.adopt++;
     this.open(scope).offerTrained(dictionary);
   }
 
   async dictionary(scope: Scope): Promise<Uint8Array | null> {
     this.counts.rpc++;
+    this.rpcs.dictionary++;
     return this.open(scope).dictionary();
   }
 
   async stats(scope: Scope): Promise<string> {
     const combiner = this.open(scope);
     const lines = Object.entries(this.counts).map(([key, value]) => "repo_" + key + " " + value);
+    for (const [method, count] of Object.entries(this.rpcs)) lines.push("repo_rpc_" + method + " " + count);
     return combiner.stats() + lines.join("\n") + "\n" + (this.live?.stats() ?? "");
   }
 

@@ -140,7 +140,69 @@ function latency(samples: number[]): Record<string, number> {
 const cost = { durable: 0, r2Reads: 0, r2Writes: 0, requests: 0, bytesIn: 0, bytesOut: 0 };
 const cacheTiers = new Map<string, number>();
 
-async function call(opts: Options, method: string, path: string, body?: Uint8Array): Promise<{ status: number; body: Uint8Array }> {
+const phaseSamples = new Map<string, number[]>();
+const laneSamples = new Map<number, number[]>();
+
+function recordTiming(header: string | null, lane: string | null, elapsedMs: number): void {
+  for (const part of (header ?? "").split(",")) {
+    const [name, ...params] = part.trim().split(";");
+    const duration = params.find((param) => param.startsWith("dur="));
+    if (!name || duration === undefined) continue;
+    const samples = phaseSamples.get(name) ?? [];
+    samples.push(Number(duration.slice("dur=".length)));
+    phaseSamples.set(name, samples);
+  }
+  if (lane === null) return;
+  const samples = laneSamples.get(Number(lane)) ?? [];
+  samples.push(elapsedMs);
+  laneSamples.set(Number(lane), samples);
+}
+
+function laneHistograms(before: Map<string, number>, after: Map<string, number>, lanes: number): Record<string, unknown>[] {
+  const rows: Record<string, unknown>[] = [];
+  for (let lane = 0; lane < lanes; lane++) {
+    const delta = (name: string): number => (after.get("lane" + lane + "_" + name) ?? 0) - (before.get("lane" + lane + "_" + name) ?? 0);
+    const quantiles = (phase: string): Record<string, number | string> => {
+      const prefix = "land_" + phase + "_ms_le_";
+      const buckets = [...after.keys()]
+        .filter((name) => name.startsWith("lane" + lane + "_" + prefix))
+        .map((name) => name.slice(("lane" + lane + "_" + prefix).length))
+        .map((bound) => ({ bound, count: delta(prefix + bound) }))
+        .sort((left, right) => (left.bound === "inf" ? Infinity : Number(left.bound)) - (right.bound === "inf" ? Infinity : Number(right.bound)));
+      const total = buckets.reduce((sum, bucket) => sum + bucket.count, 0);
+      const at = (p: number): number | string => {
+        let seen = 0;
+        for (const bucket of buckets) {
+          seen += bucket.count;
+          if (seen >= (total * p) / 100) return bucket.bound === "inf" ? "inf" : Number(bucket.bound);
+        }
+        return 0;
+      };
+      return { p50: at(50), p90: at(90), p99: at(99) };
+    };
+    const rpcs: Record<string, number> = {};
+    for (const name of after.keys()) {
+      const prefix = "lane" + lane + "_rpc_";
+      if (name.startsWith(prefix) && delta(name.slice(("lane" + lane + "_").length)) > 0) rpcs[name.slice(prefix.length)] = delta(name.slice(("lane" + lane + "_").length));
+    }
+    const client = latency(laneSamples.get(lane) ?? []);
+    rows.push({
+      lane,
+      lands: (laneSamples.get(lane) ?? []).length,
+      clientMs: client,
+      batches: delta("batches"),
+      callsPerBatch: Number((delta("calls") / Math.max(delta("batches"), 1)).toFixed(1)),
+      storeReads: delta("storeReads"),
+      siblingReads: delta("siblingReads"),
+      queueMsBucket: quantiles("queue"),
+      durableMsBucket: quantiles("durable"),
+      rpcs,
+    });
+  }
+  return rows;
+}
+
+async function call(opts: Options, method: string, path: string, body?: Uint8Array): Promise<{ status: number; body: Uint8Array; timing: string | null; lane: string | null }> {
   const response = await fetch(opts.url + path, {
     method,
     headers: { ...opts.headers, ...(body ? { "content-type": "application/octet-stream" } : {}) },
@@ -158,7 +220,7 @@ async function call(opts: Options, method: string, path: string, body?: Uint8Arr
   }
   const tier = response.headers.get("x-nv-cache");
   if (tier !== null) cacheTiers.set(tier, (cacheTiers.get(tier) ?? 0) + 1);
-  return { status: response.status, body: bytes };
+  return { status: response.status, body: bytes, timing: response.headers.get("server-timing"), lane: response.headers.get("x-nv-lane") };
 }
 
 async function stats(opts: Options): Promise<Map<string, number>> {
@@ -363,6 +425,7 @@ async function main(): Promise<void> {
         const sent = performance.now();
         const answer = await call(opts, "POST", "/v1/write", writeRequest(base, "a" + agent + " l" + land, edits, ref));
         samples.push(performance.now() - sent);
+        recordTiming(answer.timing, answer.lane, performance.now() - sent);
         statuses.set(answer.status, (statuses.get(answer.status) ?? 0) + 1);
         if (answer.status !== 200) continue;
         const landed = landedHead(answer.body);
@@ -416,6 +479,8 @@ async function main(): Promise<void> {
     rebased,
     landsPerSecond: Math.round((ok * 1000) / elapsed),
     writeLatencyMs: latency(samples),
+    writePhasesMs: Object.fromEntries([...phaseSamples].sort(([left], [right]) => (left < right ? -1 : 1)).map(([name, values]) => [name, latency(values)])),
+    lanes: laneHistograms(before, after, after.get("repo_lanes") ?? 1),
     durableObject: {
       batches: delta("repo_batches"),
       callsPerBatch: Number((delta("repo_calls") / Math.max(delta("repo_batches"), 1)).toFixed(1)),
