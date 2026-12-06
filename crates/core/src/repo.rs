@@ -151,7 +151,7 @@ pub enum EntryKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    pub name: String,
+    pub name: crate::name::Name,
     pub kind: EntryKind,
     pub hash: Hash,
     pub bytes: u64,

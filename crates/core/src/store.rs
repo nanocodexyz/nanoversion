@@ -57,7 +57,7 @@ pub struct MemoryStore {
 }
 
 #[derive(Default)]
-struct KeyHasher {
+pub struct KeyHasher {
     state: u64,
 }
 
@@ -76,7 +76,9 @@ impl Hasher for KeyHasher {
     }
 }
 
-type ObjectMap = HashMap<(Namespace, Hash), Arc<[u8]>, BuildHasherDefault<KeyHasher>>;
+pub type KeyHashed = BuildHasherDefault<KeyHasher>;
+
+type ObjectMap = HashMap<(Namespace, Hash), Arc<[u8]>, KeyHashed>;
 
 struct MemoryInner {
     shards: Vec<RwLock<ObjectMap>>,

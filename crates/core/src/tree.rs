@@ -1,6 +1,7 @@
 use crate::codec::{Reader, Writer};
 use crate::hash::Hash;
 use crate::model::{Change, Kind, PATH_COMPONENT_BYTES_MAX, Path};
+use crate::name::Name;
 use crate::repo::{Canary, Entry, EntryKind, Refusal, Repo, Tree};
 use crate::store::{Namespace, ObjectStore, RefStore};
 use std::collections::BTreeMap;
@@ -63,7 +64,7 @@ impl Tree {
                 return None;
             }
             entries.push(Entry {
-                name: name.to_string(),
+                name: Name::new(name),
                 kind,
                 hash,
                 bytes,
@@ -280,7 +281,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                     Flavor::History { changeset } => leaf_edit.and_then(|edit| edit.changeset).unwrap_or(changeset),
                 };
                 Ok(Some(Entry {
-                    name: name.to_string(),
+                    name: Name::new(name),
                     kind: EntryKind::File(*kind),
                     hash,
                     bytes: *bytes,
@@ -336,7 +337,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         let bytes = tree.bytes_total();
         let hash = self.put_tree_unless(tree, base)?;
         Ok(Some(Entry {
-            name: name.to_string(),
+            name: Name::new(name),
             kind: EntryKind::Directory,
             hash,
             bytes,

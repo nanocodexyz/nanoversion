@@ -1,5 +1,5 @@
 use crate::cache::{ObjectCache, TreeCache};
-use crate::derived::{Ancestry, DERIVED_ANCESTRY, DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
+use crate::derived::{AncestryMap, DERIVED_ANCESTRY, DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
 use crate::hash::Hash;
 use crate::model::{Change, Changeset, Path};
 use crate::repo::{Canary, LandOutcome, Refusal, Repo};
@@ -8,10 +8,17 @@ use crate::tree::{Edit, Flavor, Trees};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+const PATH_KEY_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const PATH_KEY_PRIME: u64 = 0x0000_0100_0000_01b3;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Touched {
-    files: BTreeSet<String>,
-    directories: BTreeSet<String>,
+    files: BTreeSet<u64>,
+    directories: BTreeSet<u64>,
+}
+
+fn path_key_step(state: u64, byte: u8) -> u64 {
+    (state ^ u64::from(byte)).wrapping_mul(PATH_KEY_PRIME)
 }
 
 impl Touched {
@@ -24,29 +31,31 @@ impl Touched {
     }
 
     pub fn insert(&mut self, path: &Path) {
-        let text = path.as_str();
-        for (index, byte) in text.bytes().enumerate() {
-            if byte == b'/' && !self.directories.contains(&text[..index]) {
-                self.directories.insert(text[..index].to_string());
+        let mut state = PATH_KEY_OFFSET;
+        for byte in path.as_str().bytes() {
+            if byte == b'/' {
+                self.directories.insert(state);
             }
+            state = path_key_step(state, byte);
         }
-        self.files.insert(text.to_string());
+        self.files.insert(state);
     }
 
     pub fn extend(&mut self, other: &Touched) {
-        self.files.extend(other.files.iter().cloned());
-        self.directories.extend(other.directories.iter().cloned());
+        self.files.extend(other.files.iter().copied());
+        self.directories.extend(other.directories.iter().copied());
     }
 
     pub fn overlaps(&self, changes: &[Change]) -> bool {
         changes.iter().any(|change| {
-            let text = change.path().as_str();
-            self.files.contains(text)
-                || self.directories.contains(text)
-                || text
-                    .bytes()
-                    .enumerate()
-                    .any(|(index, byte)| byte == b'/' && self.files.contains(&text[..index]))
+            let mut state = PATH_KEY_OFFSET;
+            for byte in change.path().as_str().bytes() {
+                if byte == b'/' && self.files.contains(&state) {
+                    return true;
+                }
+                state = path_key_step(state, byte);
+            }
+            self.files.contains(&state) || self.directories.contains(&state)
         })
     }
 }
@@ -72,7 +81,7 @@ pub struct LandLog {
     heads: VecDeque<(Hash, Touched)>,
     trees: Option<Arc<TreeCache>>,
     objects: Option<ObjectCache>,
-    ancestry: BTreeMap<Hash, Ancestry>,
+    ancestry: AncestryMap,
 }
 
 impl LandLog {
@@ -378,7 +387,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         head: Option<Hash>,
         items: Vec<(T, Prepared)>,
         log: &LandLog,
-        known: &mut BTreeMap<Hash, Ancestry>,
+        known: &mut AncestryMap,
         pending: &mut Pending<T>,
     ) -> (Vec<Stacked<T>>, Touched) {
         let skips = self.config.canary == Canary::CombinerSkipsRebase;
@@ -461,13 +470,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         }
     }
 
-    fn stack_one<T>(
-        &self,
-        head: Option<Hash>,
-        stack: &[Stacked<T>],
-        item: &Prepared,
-        known: &mut BTreeMap<Hash, Ancestry>,
-    ) -> Result<Hash, Refusal> {
+    fn stack_one<T>(&self, head: Option<Hash>, stack: &[Stacked<T>], item: &Prepared, known: &mut AncestryMap) -> Result<Hash, Refusal> {
         let mut onto = stack.last().map(|stacked| stacked.id).or(head);
         if stack.is_empty() && (head.is_none() || (item.loaded.first_parent() == onto && item.changes == item.loaded.changes)) {
             return Ok(item.candidate);

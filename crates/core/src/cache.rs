@@ -1,12 +1,12 @@
 use crate::hash::Hash;
 use crate::repo::Tree;
-use crate::store::Namespace;
+use crate::store::{KeyHashed, Namespace};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 struct Generations<K, V> {
-    young: HashMap<K, V>,
-    old: HashMap<K, V>,
+    young: HashMap<K, V, KeyHashed>,
+    old: HashMap<K, V, KeyHashed>,
 }
 
 pub struct Cache<K, V> {
@@ -21,8 +21,8 @@ impl<K: Eq + std::hash::Hash + Copy, V: Clone> Cache<K, V> {
     pub fn new(entries_max: u64) -> Cache<K, V> {
         Cache {
             generations: Mutex::new(Generations {
-                young: HashMap::new(),
-                old: HashMap::new(),
+                young: HashMap::default(),
+                old: HashMap::default(),
             }),
             generation_entries_max: (entries_max / 2) as usize,
         }

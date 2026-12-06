@@ -90,7 +90,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             let parent = self.slot(sides.parent, path, trees)?;
             let proposal = match change {
                 Change::Put { path, kind, blob, bytes } => Slot::Present(Entry {
-                    name: path.components().last().expect("path has a component").to_string(),
+                    name: crate::name::Name::new(path.components().last().expect("path has a component")),
                     kind: EntryKind::File(*kind),
                     hash: *blob,
                     bytes: *bytes,

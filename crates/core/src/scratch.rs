@@ -85,7 +85,7 @@ fn tree_of_nodes(nodes: &BTreeMap<String, Node>) -> Tree {
         .iter()
         .map(|(name, node)| match node {
             Node::File(state) => Entry {
-                name: name.clone(),
+                name: crate::name::Name::new(name),
                 kind: EntryKind::File(state.kind),
                 hash: state.blob,
                 bytes: state.bytes,
@@ -93,7 +93,7 @@ fn tree_of_nodes(nodes: &BTreeMap<String, Node>) -> Tree {
             Node::Directory(children) => {
                 let tree = tree_of_nodes(children);
                 Entry {
-                    name: name.clone(),
+                    name: crate::name::Name::new(name),
                     kind: EntryKind::Directory,
                     hash: tree.hash(),
                     bytes: tree.bytes_total(),

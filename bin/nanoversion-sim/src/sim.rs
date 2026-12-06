@@ -612,7 +612,7 @@ impl Sim {
             let tree = self.expect(self.repo.tree(&hash), invariant, "tree")?;
             for entry in tree.entries {
                 let name = if prefix.is_empty() {
-                    entry.name.clone()
+                    entry.name.to_string()
                 } else {
                     format!("{prefix}/{}", entry.name)
                 };

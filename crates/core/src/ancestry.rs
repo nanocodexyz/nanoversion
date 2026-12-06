@@ -1,4 +1,4 @@
-use crate::derived::Ancestry;
+use crate::derived::{Ancestry, AncestryMap};
 use crate::hash::Hash;
 use crate::repo::{Refusal, Repo};
 use crate::store::{ObjectStore, RefStore};
@@ -28,7 +28,7 @@ impl Visits {
 
 impl<S: ObjectStore + RefStore> Repo<S> {
     pub fn is_ancestor(&self, ancestor: &Hash, descendant: &Hash) -> Result<bool, Refusal> {
-        let mut known: BTreeMap<Hash, Ancestry> = BTreeMap::new();
+        let mut known = AncestryMap::default();
         let target = self.ancestry_known(ancestor, &mut known)?.generation;
         let mut stack: Vec<Hash> = vec![*descendant];
         let mut seen: BTreeSet<Hash> = BTreeSet::new();
@@ -54,14 +54,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         Ok(false)
     }
 
-    fn lift(
-        &self,
-        node: &Hash,
-        record: &Ancestry,
-        target: u64,
-        known: &mut BTreeMap<Hash, Ancestry>,
-        visits: &mut Visits,
-    ) -> Result<Hash, Refusal> {
+    fn lift(&self, node: &Hash, record: &Ancestry, target: u64, known: &mut AncestryMap, visits: &mut Visits) -> Result<Hash, Refusal> {
         let merges_below = record.merges - u64::from(record.is_merge());
         let mut current = *node;
         let mut current_record = record.clone();
@@ -80,7 +73,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     }
 
     pub fn merge_base(&self, a: &Hash, b: &Hash) -> Result<Option<Hash>, Refusal> {
-        let mut known: BTreeMap<Hash, Ancestry> = BTreeMap::new();
+        let mut known = AncestryMap::default();
         let record_a = self.ancestry_known(a, &mut known)?;
         let record_b = self.ancestry_known(b, &mut known)?;
         if a == b {
@@ -111,7 +104,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         record_a: Ancestry,
         b: Hash,
         record_b: Ancestry,
-        known: &mut BTreeMap<Hash, Ancestry>,
+        known: &mut AncestryMap,
         visits: &mut Visits,
     ) -> Result<Option<Hash>, Refusal> {
         let (mut x, mut record_x, mut y, mut record_y) = (a, record_a, b, record_b);
@@ -147,7 +140,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         }
     }
 
-    fn paint(&self, a: &Hash, b: &Hash, known: &mut BTreeMap<Hash, Ancestry>, visits: &mut Visits) -> Result<Option<Hash>, Refusal> {
+    fn paint(&self, a: &Hash, b: &Hash, known: &mut AncestryMap, visits: &mut Visits) -> Result<Option<Hash>, Refusal> {
         let mut queue: BTreeSet<(u64, Hash)> = BTreeSet::new();
         let mut flags: BTreeMap<Hash, u8> = BTreeMap::new();
         let mut pending = [0u64; 2];

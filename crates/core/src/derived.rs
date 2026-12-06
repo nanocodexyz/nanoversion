@@ -4,7 +4,6 @@ use crate::model::{Changeset, PARENTS_MAX, Path};
 use crate::repo::{Canary, Entry, EntryKind, Refusal, Repo};
 use crate::store::{Namespace, ObjectStore, RefStore};
 use crate::tree::{Flavor, Slot, Trees};
-use std::collections::BTreeMap;
 
 pub const DERIVED_ROOT_TREE: u8 = 1;
 pub const DERIVED_HISTORY_TREE: u8 = 2;
@@ -12,6 +11,8 @@ pub const DERIVED_ANCESTRY: u8 = 3;
 pub const DERIVED_BLAME: u8 = 4;
 pub const DERIVE_CHANGESETS_MAX: u64 = 1 << 22;
 pub const SKIPS_MAX: usize = 64;
+
+pub type AncestryMap = std::collections::HashMap<Hash, Ancestry, crate::store::KeyHashed>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ancestry {
@@ -179,7 +180,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         if let Some(found) = self.ancestry_stored(changeset)? {
             return Ok(found);
         }
-        let mut known: BTreeMap<Hash, Ancestry> = BTreeMap::new();
+        let mut known = AncestryMap::default();
         let mut stack: Vec<Hash> = vec![*changeset];
         let mut visits: u64 = 0;
         while let Some(&top) = stack.last() {
@@ -229,16 +230,19 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         }
     }
 
-    pub(crate) fn ancestry_known(&self, changeset: &Hash, known: &mut BTreeMap<Hash, Ancestry>) -> Result<Ancestry, Refusal> {
-        if let Some(found) = known.get(changeset) {
-            return Ok(found.clone());
-        }
-        let found = self.ancestry(changeset)?;
-        known.insert(*changeset, found.clone());
-        Ok(found)
+    pub(crate) fn ancestry_known(&self, changeset: &Hash, known: &mut AncestryMap) -> Result<Ancestry, Refusal> {
+        self.ancestry_ref(changeset, known).cloned()
     }
 
-    pub(crate) fn ancestry_compute(&self, parents: Vec<Hash>, known: &mut BTreeMap<Hash, Ancestry>) -> Result<Ancestry, Refusal> {
+    fn ancestry_ref<'a>(&self, changeset: &Hash, known: &'a mut AncestryMap) -> Result<&'a Ancestry, Refusal> {
+        if !known.contains_key(changeset) {
+            let found = self.ancestry(changeset)?;
+            known.insert(*changeset, found);
+        }
+        Ok(known.get(changeset).expect("ancestry known"))
+    }
+
+    pub(crate) fn ancestry_compute(&self, parents: Vec<Hash>, known: &mut AncestryMap) -> Result<Ancestry, Refusal> {
         let Some(&first) = parents.first() else {
             return Ok(Ancestry {
                 generation: 1,
@@ -248,28 +252,29 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 skips: Vec::new(),
             });
         };
-        let first_record = self.ancestry_known(&first, known)?;
-        let mut generation = first_record.generation;
+        let mut generation = self.ancestry_ref(&first, known)?.generation;
         if self.config.canary != Canary::GenerationIgnoresSecondParent {
             for parent in &parents[1..] {
-                generation = generation.max(self.ancestry_known(parent, known)?.generation);
+                generation = generation.max(self.ancestry_ref(parent, known)?.generation);
             }
         }
-        let mut skips = vec![first];
-        let mut previous = first_record;
+        let mut skips = Vec::with_capacity(SKIPS_MAX);
+        skips.push(first);
+        let mut previous = first;
         while skips.len() < SKIPS_MAX {
             let level = skips.len();
             let wrong = self.config.canary == Canary::SkipListWrongJump && level >= 2;
+            let record = self.ancestry_ref(&previous, known)?;
             let next = if wrong {
-                previous.skips.get(level).or(previous.skips.get(level - 1))
+                record.skips.get(level).or(record.skips.get(level - 1))
             } else {
-                previous.skips.get(level - 1)
+                record.skips.get(level - 1)
             };
             let Some(&next) = next else {
                 break;
             };
             skips.push(next);
-            previous = self.ancestry_known(&next, known)?;
+            previous = next;
         }
         Ok(Ancestry {
             generation: generation + 1,
