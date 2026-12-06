@@ -17,7 +17,7 @@ use tier::{Cache, Counters, MemoryCache, Tier};
 
 const USAGE: &str = "usage:
   nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
-    [--workers N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N]
+    [--workers N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
   nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--workers N]
   nv-server keygen [--id ID]
@@ -236,6 +236,8 @@ fn serve(args: &[String]) -> Result<(), String> {
     if combiner.mailbox_lands_max == 0 {
         return Err("--land-mailbox must be at least 1".to_string());
     }
+    let cores = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
+    combiner.writers_count = number(&flags, "land-writers", cores)?;
     match flags.get("land-combiner").map(String::as_str) {
         None | Some("on") => service = service.with_combiner(combiner),
         Some("off") => {}
