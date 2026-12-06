@@ -6,6 +6,7 @@ mod host;
 mod overlay;
 mod round;
 mod shared;
+mod stack;
 mod step;
 mod write;
 

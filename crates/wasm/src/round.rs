@@ -1,8 +1,9 @@
 use crate::host::Host;
 use crate::shared::{EdgeService, EdgeStore, Shared};
+use crate::stack::{Moved, Stacks};
 use crate::write::commit_for_land;
 use nanoversion_core::codec::{DecodeError, Reader, Writer};
-use nanoversion_core::{Hash, LandLog, LandOutcome, Prepare, Prepared, RefStore, Refusal, Repo};
+use nanoversion_core::{Hash, LandLog, LandOutcome, Prepare, Prepared, RefStore, Refusal, Repo, Touched};
 use nanoversion_http::{Handler, Request, Response};
 use nanoversion_protocol::wire::{Limits, WriteRequest, WriteResponse, encode_land};
 use nanoversion_protocol::{BINARY_TYPE, percent_decode, ref_name_check, refusal_response};
@@ -84,7 +85,7 @@ pub fn decode_responses(bytes: &[u8], limits: &Limits) -> Result<Vec<Response>, 
     Ok(responses)
 }
 
-pub fn round<H: Host>(service: &EdgeService<H>, calls: Vec<Request>) -> Vec<Response> {
+pub fn round<H: Host>(service: &EdgeService<H>, calls: Vec<Request>, stacks: &Stacks, moved: &mut Vec<Moved>) -> Vec<Response> {
     let mut responses: Vec<Option<Response>> = vec![None; calls.len()];
     let mut lands: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
     for (index, call) in calls.into_iter().enumerate() {
@@ -97,11 +98,24 @@ pub fn round<H: Host>(service: &EdgeService<H>, calls: Vec<Request>) -> Vec<Resp
         if service.repo.store.0.inner.needs_count() > 0 {
             break;
         }
-        for ((index, id, write), result) in land_all(&service.repo, &name, candidates) {
+        let before = match stacks.knows(&name) {
+            true => service.repo.store.get_ref(&name).ok().flatten(),
+            false => None,
+        };
+        let mut landed: Vec<(Option<Hash>, Hash, Touched)> = Vec::new();
+        for ((index, id, write), result) in land_all(&service.repo, &name, before, candidates, stacks, &mut landed) {
             responses[index] = Some(land_response(id, write, result));
         }
-        if let Ok(Some(head)) = service.repo.store.get_ref(&name) {
-            let _ = service.repo.root_tree(&head);
+        if let Ok(after) = service.repo.store.get_ref(&name) {
+            if let Some(head) = after {
+                let _ = service.repo.root_tree(&head);
+            }
+            moved.push(Moved {
+                name,
+                before,
+                after,
+                landed,
+            });
         }
     }
     let unanswered = || {
@@ -142,12 +156,27 @@ fn land_target(path: &str) -> Option<(String, Hash)> {
     Some((name, Hash::from_hex(hex).ok()?))
 }
 
-fn land_all<H: Host>(repo: &Repo<Shared<EdgeStore<H>>>, name: &str, candidates: Vec<Candidate>) -> Vec<Landed> {
+fn land_all<H: Host>(
+    repo: &Repo<Shared<EdgeStore<H>>>,
+    name: &str,
+    head: Option<Hash>,
+    candidates: Vec<Candidate>,
+    stacks: &Stacks,
+    landed: &mut Vec<(Option<Hash>, Hash, Touched)>,
+) -> Vec<Landed> {
     let mut done: Vec<Landed> = Vec::new();
     let mut ready: Vec<(Candidate, Prepared)> = Vec::new();
+    let mut proposed: BTreeMap<usize, Touched> = BTreeMap::new();
     for candidate in candidates {
-        match repo.land_prepare(name, &candidate.1) {
-            Prepare::Ready(prepared) => ready.push((candidate, prepared)),
+        let prepared = match unchanged_prepare(repo, name, head, &candidate.1, stacks) {
+            Some(prepared) => Prepare::Ready(prepared),
+            None => repo.land_prepare(name, &candidate.1),
+        };
+        match prepared {
+            Prepare::Ready(prepared) => {
+                proposed.insert(candidate.0, Touched::of(&prepared.loaded.changes));
+                ready.push((candidate, prepared));
+            }
             Prepare::Done(result) => done.push((candidate, result)),
         }
     }
@@ -162,6 +191,11 @@ fn land_all<H: Host>(repo: &Repo<Shared<EdgeStore<H>>>, name: &str, candidates: 
         if let Some(job) = &round.history {
             let _ = repo.derive_history(job);
         }
+        for ((index, _, _), result) in &round.finished {
+            if let (Ok(LandOutcome::Landed { changeset, previous, .. }), Some(touched)) = (result, proposed.get(index)) {
+                landed.push((*previous, *changeset, touched.clone()));
+            }
+        }
         done.extend(round.finished);
         ready = round.deferred;
         ready.extend(rest);
@@ -173,6 +207,35 @@ fn land_all<H: Host>(repo: &Repo<Shared<EdgeStore<H>>>, name: &str, candidates: 
             .map(|(candidate, _)| (candidate, Err(Refusal::Contended { attempts }))),
     );
     done
+}
+
+fn unchanged_prepare<H: Host>(
+    repo: &Repo<Shared<EdgeStore<H>>>,
+    name: &str,
+    head: Option<Hash>,
+    candidate: &Hash,
+    stacks: &Stacks,
+) -> Option<Prepared> {
+    let head = head?;
+    if head == *candidate {
+        return None;
+    }
+    let loaded = repo.changeset(candidate).ok()?;
+    let base = match loaded.parents.as_slice() {
+        [base] => *base,
+        _ => return None,
+    };
+    if !stacks.unchanged_since(name, &head, &base, &loaded.changes) {
+        return None;
+    }
+    Some(Prepared {
+        candidate: *candidate,
+        changes: loaded.changes.clone(),
+        loaded,
+        onto: Some(head),
+        attempts: 0,
+        store_error: None,
+    })
 }
 
 fn land_response(id: Hash, write: bool, result: Result<LandOutcome, Refusal>) -> Response {

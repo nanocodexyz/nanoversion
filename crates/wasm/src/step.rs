@@ -2,6 +2,7 @@ use crate::host::Host;
 use crate::overlay::{NOT_PREFETCHED, Needs, Overlay};
 use crate::round::{ROUND_PATH, decode_calls, encode_responses, round};
 use crate::shared::Shared;
+use crate::stack::Stacks;
 use crate::write::{COMMIT_PATH, commit_for_land, encode_committed};
 use nanoversion_core::codec::DecodeError;
 use nanoversion_core::dictionary::{DICTIONARY_CONTENT_BYTES_MAX, Dictionary, train};
@@ -23,6 +24,7 @@ pub const EDGE_REPOS_MAX: usize = 4;
 pub const TRAIN_SAMPLES_MAX: u64 = 4096;
 
 type Store<H> = FramedStore<Overlay<Arc<H>>>;
+type Opened<H> = (Arc<Store<H>>, Arc<Mutex<Stacks>>);
 
 #[derive(Debug, Clone)]
 pub struct StepConfig {
@@ -72,7 +74,7 @@ pub struct Edge<H: Host> {
     pub config: StepConfig,
     host: Arc<H>,
     needs: Needs,
-    stores: Mutex<Vec<(String, Arc<Store<H>>)>>,
+    stores: Mutex<Vec<(String, Opened<H>)>>,
     selected: Mutex<String>,
 }
 
@@ -104,19 +106,20 @@ impl<H: Host> Edge<H> {
         self.stores.lock().expect("edge stores lock").clear();
     }
 
-    fn open(&self) -> Result<Arc<Store<H>>, StoreError> {
+    fn open(&self) -> Result<Opened<H>, StoreError> {
         let repo = self.selected.lock().expect("edge selected lock").clone();
         let mut stores = self.stores.lock().expect("edge stores lock");
         if let Some(position) = stores.iter().position(|(name, _)| *name == repo) {
             let entry = stores.remove(position);
-            let store = Arc::clone(&entry.1);
+            let store = Arc::clone(&entry.1.0);
+            let stacks = Arc::clone(&entry.1.1);
             stores.push(entry);
             drop(stores);
             store.inner.begin();
             if store.current_dictionary().is_none() {
                 adopt_dictionary(&store)?;
             }
-            return Ok(store);
+            return Ok((store, stacks));
         }
         self.needs.lock().expect("needs lock").clear();
         let overlay = Overlay::with_needs(Arc::clone(&self.host), Arc::clone(&self.needs));
@@ -124,9 +127,10 @@ impl<H: Host> Edge<H> {
         if stores.len() >= EDGE_REPOS_MAX {
             stores.remove(0);
         }
-        stores.push((repo, Arc::clone(&store)));
+        let stacks = Arc::new(Mutex::new(Stacks::default()));
+        stores.push((repo, (Arc::clone(&store), Arc::clone(&stacks))));
         assert!(stores.len() <= EDGE_REPOS_MAX);
-        Ok(store)
+        Ok((store, stacks))
     }
 
     pub fn step(&self, call: Call) -> Outcome {
@@ -142,8 +146,8 @@ impl<H: Host> Edge<H> {
                 value: u64::from(rounds_max),
             }));
         }
-        let store = match self.open() {
-            Ok(store) => store,
+        let (store, stacks) = match self.open() {
+            Ok(opened) => opened,
             Err(error) => {
                 let needs: Vec<(Namespace, Hash)> = self.needs.lock().expect("needs lock").iter().copied().collect();
                 return match needs.is_empty() {
@@ -160,6 +164,7 @@ impl<H: Host> Edge<H> {
         };
         let service = RepoService::new(Repo::new(Shared(Arc::clone(&store)), config.repo.clone()), config.limits);
         let overlay = &store.inner;
+        let mut moved = Vec::new();
         let batch = match request.path() {
             "/v1/objects" => Some(false),
             "/v1/frames" => Some(true),
@@ -176,7 +181,8 @@ impl<H: Host> Edge<H> {
                     if overlay.needs_count() > 0 {
                         return Outcome::Need(overlay.needs());
                     }
-                    Response::new(200, encode_responses(&round(&service, calls))).with_header("content-type", BINARY_TYPE)
+                    let answered = round(&service, calls, &stacks.lock().expect("edge stacks lock"), &mut moved);
+                    Response::new(200, encode_responses(&answered)).with_header("content-type", BINARY_TYPE)
                 }
                 Err(error) => refusal_response(&Refusal::Invalid {
                     what: format!("round calls: {error:?}"),
@@ -211,8 +217,17 @@ impl<H: Host> Edge<H> {
             return Outcome::Need(needs.into_iter().take(config.needs_max as usize).collect());
         }
         match overlay.publish() {
-            Ok(_) => Outcome::Response(response),
-            Err(error) => Outcome::Response(refusal_response(&Refusal::Store(error))),
+            Ok(_) => {
+                let mut stacks = stacks.lock().expect("edge stacks lock");
+                for one in moved {
+                    stacks.advance(one);
+                }
+                Outcome::Response(response)
+            }
+            Err(error) => {
+                stacks.lock().expect("edge stacks lock").clear();
+                Outcome::Response(refusal_response(&Refusal::Store(error)))
+            }
         }
     }
 }
