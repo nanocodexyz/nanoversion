@@ -30,10 +30,10 @@ impl CombinerConfig {
     }
 }
 
-type Reply = SyncSender<Result<LandOutcome, Refusal>>;
+pub type Landed = Box<dyn FnOnce(Result<LandOutcome, Refusal>) + Send>;
 
 struct Job {
-    reply: Reply,
+    reply: Landed,
     prepared: Prepared,
 }
 
@@ -57,23 +57,34 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
     }
 
     pub fn land(&self, ref_name: &str, changeset: &Hash) -> Result<LandOutcome, Refusal> {
+        let (reply, answer) = sync_channel(1);
+        self.land_then(
+            ref_name,
+            changeset,
+            Box::new(move |result| {
+                let _ = reply.send(result);
+            }),
+        );
+        answer.recv().expect("a land lane answers every job it takes")
+    }
+
+    pub fn land_then(&self, ref_name: &str, changeset: &Hash, reply: Landed) {
         let prepared = match self.repo.land_prepare(ref_name, changeset) {
-            Prepare::Done(result) => return result,
+            Prepare::Done(result) => return reply(result),
             Prepare::Ready(prepared) => prepared,
         };
-        let lane = self.lane(ref_name)?;
-        let (reply, answer) = sync_channel(1);
+        let lane = match self.lane(ref_name) {
+            Ok(lane) => lane,
+            Err(refusal) => return reply(Err(refusal)),
+        };
         match lane.try_send(Job { reply, prepared }) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                return Err(Refusal::Full {
-                    bound: "mailbox_lands_max",
-                    value: self.config.mailbox_lands_max,
-                });
-            }
+            Err(TrySendError::Full(job)) => (job.reply)(Err(Refusal::Full {
+                bound: "mailbox_lands_max",
+                value: self.config.mailbox_lands_max,
+            })),
             Err(TrySendError::Disconnected(_)) => panic!("land lane for {ref_name} exited"),
         }
-        answer.recv().expect("a land lane answers every job it takes")
     }
 
     fn lane(&self, ref_name: &str) -> Result<SyncSender<Job>, Refusal> {
@@ -155,7 +166,7 @@ fn run_lane<S: ObjectStore + RefStore>(repo: &Repo<S>, ref_name: &str, receiver:
     let batch_max = repo.config.land_batch_max as usize;
     assert!(batch_max > 0);
     let mut log = LandLog::new();
-    let mut waiting: Vec<(Reply, Prepared)> = Vec::new();
+    let mut waiting: Vec<(Landed, Prepared)> = Vec::new();
     loop {
         if waiting.is_empty() {
             match receiver.recv() {
@@ -171,7 +182,7 @@ fn run_lane<S: ObjectStore + RefStore>(repo: &Repo<S>, ref_name: &str, receiver:
         }
         let round = repo.land_round(ref_name, std::mem::take(&mut waiting), &mut log);
         for (reply, result) in round.finished {
-            let _ = reply.send(result);
+            reply(result);
         }
         if let Some(job) = round.history {
             history.send(job).expect("the history thread outlives its lane");

@@ -1,6 +1,6 @@
 use crate::prng::Prng;
 use crate::sim::{Checked, Invariant, Violation};
-use nanoversion_http::{Clock, Handler, HttpCanary, Limits, Request, Response, ServerConfig, Timed, Transport, serve_connection};
+use nanoversion_http::{Clock, Conn, Handler, HttpCanary, Limits, Request, Response, ServerConfig, Timed, Transport, serve_connection};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,7 @@ pub const HTTP_HEADERS_MAX: u64 = 8;
 pub const HTTP_BODY_BYTES_MAX: u64 = 2048;
 pub const HTTP_VALID_REQUESTS_MAX: u64 = 5;
 pub const HTTP_PIECE_DELAY_MS_MAX: u64 = 20;
+pub const HTTP_REPLY_DELAY_MS_MAX: u64 = 40;
 const STALL_MS: u64 = u64::MAX;
 
 #[derive(Default)]
@@ -163,6 +164,14 @@ fn config(rng: &mut Prng, canary: HttpCanary) -> ServerConfig {
             canary,
         },
         workers_count: 1,
+        threads_per_connection: false,
+        connections_max: 1,
+        accept_queue_max: 1,
+        input_ahead_bytes_max: if rng.chance(300) {
+            0
+        } else {
+            rng.between(1, 2 * HTTP_HEAD_BYTES_MAX)
+        },
         connections_pending_max: 1,
         requests_per_connection_max: rng.between(2, 6),
         read_timeout_ms: 500,
@@ -381,7 +390,7 @@ fn one(rng: &mut Prng, canary: HttpCanary, connection: u64) -> Checked<u64> {
     let consumed = Arc::new(AtomicU64::new(0));
     let out = Arc::new(Mutex::new(Vec::new()));
     let script = Script {
-        pieces,
+        pieces: pieces.clone(),
         clock: Arc::clone(&clock),
         wait_ms: config.read_timeout_ms,
         consumed: Arc::clone(&consumed),
@@ -391,40 +400,166 @@ fn one(rng: &mut Prng, canary: HttpCanary, connection: u64) -> Checked<u64> {
     let session = Timed::new(script, clock.clone(), config.read_timeout_ms, config.write_timeout_ms, canary);
     serve_connection(session, &recorder, &config);
     let out = out.lock().expect("sim out").clone();
-    let fail = |detail: String| Violation {
-        invariant: Invariant::Http,
-        step: connection,
-        detail: format!("connection {connection} ending {terminal:?}: {detail}"),
-        trace: String::new(),
+    let seen = recorder.seen.lock().expect("sim seen").clone();
+    let outcome = Outcome {
+        out,
+        seen,
+        consumed: consumed.load(Ordering::Relaxed),
+        held_ms: clock.now_ms(),
+        pipelined: false,
     };
-    let responses = parse_responses(&out).map_err(|error| fail(format!("unparseable responses: {error}")))?;
-    let statuses: Vec<u16> = responses.iter().map(|response| response.status).collect();
-    let wanted: Vec<u16> = expected.iter().map(|(status, _)| *status).collect();
-    if statuses != wanted {
-        return Err(fail(format!("statuses {statuses:?}, wanted {wanted:?}")));
-    }
-    for (response, (_, line)) in responses.iter().zip(&expected) {
-        if let Some(line) = line
-            && response.body != line.as_bytes()
+    let check = Expected {
+        connection,
+        terminal,
+        expected: &expected,
+        handled: &handled,
+        open,
+        total,
+        config: &config,
+    };
+    let reply_delay_ms = if rng.chance(500) {
+        0
+    } else {
+        rng.between(1, HTTP_REPLY_DELAY_MS_MAX)
+    };
+    let events = check.verify("event loop", &drive_conn(pieces, &config, reply_delay_ms))?;
+    let threads = check.verify("thread per connection", &outcome)?;
+    Ok(threads.rotate_left(17) ^ events)
+}
+
+struct Outcome {
+    out: Vec<u8>,
+    seen: Vec<String>,
+    consumed: u64,
+    held_ms: u64,
+    pipelined: bool,
+}
+
+fn drive_conn(mut pieces: VecDeque<(u64, Vec<u8>)>, config: &ServerConfig, reply_delay_ms: u64) -> Outcome {
+    let recorder = Recorder::default();
+    let mut now_ms: u64 = 0;
+    let mut conn = Conn::new(*config, now_ms);
+    let mut out = Vec::new();
+    let mut consumed: u64 = 0;
+    let mut reply: Option<(u64, Response)> = None;
+    let mut ended = false;
+    loop {
+        while reply.is_none()
+            && let Some(request) = conn.next_request(&recorder, now_ms)
         {
-            return Err(fail(format!("response {:?} for {line}", String::from_utf8_lossy(&response.body))));
+            let response = recorder.handle(request);
+            match reply_delay_ms {
+                0 => conn.respond(response, now_ms),
+                delay_ms => reply = Some((now_ms + delay_ms, response)),
+            }
         }
+        let pending = conn.output().len();
+        out.extend_from_slice(conn.output());
+        conn.wrote(pending, now_ms);
+        if conn.finished() {
+            break;
+        }
+        let reply_ms = reply.as_ref().map_or(u64::MAX, |(due_ms, _)| *due_ms);
+        let deadline_ms = conn.deadline_ms().unwrap_or(u64::MAX);
+        let arrive_ms = match pieces.front() {
+            Some((delay_ms, _)) if conn.wants_input() => now_ms.saturating_add(*delay_ms),
+            _ => u64::MAX,
+        };
+        if reply_ms <= deadline_ms.min(arrive_ms) && reply_ms != u64::MAX {
+            now_ms = reply_ms;
+            let (_, response) = reply.take().expect("reply due");
+            conn.respond(response, now_ms);
+            continue;
+        }
+        if pieces.is_empty() && conn.wants_input() && !ended {
+            ended = true;
+            conn.end_of_input(now_ms);
+            continue;
+        }
+        assert!(
+            deadline_ms != u64::MAX || arrive_ms != u64::MAX,
+            "a sim connection always waits on something"
+        );
+        if deadline_ms <= arrive_ms {
+            now_ms = now_ms.max(deadline_ms);
+            conn.tick(now_ms);
+            continue;
+        }
+        now_ms = arrive_ms;
+        let (_, bytes) = pieces.pop_front().expect("front piece");
+        consumed += bytes.len() as u64;
+        conn.receive(&bytes, now_ms);
     }
     let seen = recorder.seen.lock().expect("sim seen").clone();
-    if seen != handled {
-        return Err(fail(format!("handler saw {} requests, wanted {}", seen.len(), handled.len())));
+    Outcome {
+        out,
+        seen,
+        consumed,
+        held_ms: now_ms,
+        pipelined: reply_delay_ms > 0 && config.input_ahead_bytes_max > 0,
     }
-    if open && terminal == Terminal::Deny && consumed.load(Ordering::Relaxed) > total - HTTP_BODY_BYTES_MAX {
-        return Err(fail(format!(
-            "a refused request's body was read: {} of {total} bytes",
-            consumed.load(Ordering::Relaxed)
-        )));
+}
+
+struct Expected<'a> {
+    connection: u64,
+    terminal: Terminal,
+    expected: &'a [(u16, Option<String>)],
+    handled: &'a [String],
+    open: bool,
+    total: u64,
+    config: &'a ServerConfig,
+}
+
+impl Expected<'_> {
+    fn verify(&self, server: &str, outcome: &Outcome) -> Checked<u64> {
+        let (connection, terminal, expected, handled, open, total, config) = (
+            self.connection,
+            self.terminal,
+            self.expected,
+            self.handled,
+            self.open,
+            self.total,
+            self.config,
+        );
+        let out = &outcome.out;
+        let fail = |detail: String| Violation {
+            invariant: Invariant::Http,
+            step: connection,
+            detail: format!("{server}: connection {connection} ending {terminal:?}: {detail}"),
+            trace: String::new(),
+        };
+        let responses = parse_responses(out).map_err(|error| fail(format!("unparseable responses: {error}")))?;
+        let statuses: Vec<u16> = responses.iter().map(|response| response.status).collect();
+        let wanted: Vec<u16> = expected.iter().map(|(status, _)| *status).collect();
+        if statuses != wanted {
+            return Err(fail(format!("statuses {statuses:?}, wanted {wanted:?}")));
+        }
+        for (response, (_, line)) in responses.iter().zip(expected) {
+            if let Some(line) = line
+                && response.body != line.as_bytes()
+            {
+                return Err(fail(format!("response {:?} for {line}", String::from_utf8_lossy(&response.body))));
+            }
+        }
+        if outcome.seen != handled {
+            return Err(fail(format!(
+                "handler saw {} requests, wanted {}",
+                outcome.seen.len(),
+                handled.len()
+            )));
+        }
+        if open && terminal == Terminal::Deny && !outcome.pipelined && outcome.consumed > total - HTTP_BODY_BYTES_MAX {
+            return Err(fail(format!(
+                "a refused request's body was read: {} of {total} bytes",
+                outcome.consumed
+            )));
+        }
+        let allowed_ms = total * (HTTP_PIECE_DELAY_MS_MAX + 400) + config.idle_timeout_ms + config.head_deadline_ms + config.body_grace_ms;
+        if outcome.held_ms > allowed_ms {
+            return Err(fail(format!("held the connection {} ms, bound {allowed_ms}", outcome.held_ms)));
+        }
+        Ok(out
+            .iter()
+            .fold(outcome.held_ms, |sum, byte| sum.wrapping_mul(131).wrapping_add(u64::from(*byte))))
     }
-    let allowed_ms = total * (HTTP_PIECE_DELAY_MS_MAX + 400) + config.idle_timeout_ms + config.head_deadline_ms + config.body_grace_ms;
-    if clock.now_ms() > allowed_ms {
-        return Err(fail(format!("held the connection {} ms, bound {allowed_ms}", clock.now_ms())));
-    }
-    Ok(out
-        .iter()
-        .fold(clock.now_ms(), |sum, byte| sum.wrapping_mul(131).wrapping_add(u64::from(*byte))))
 }

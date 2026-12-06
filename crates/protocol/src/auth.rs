@@ -3,7 +3,7 @@ use crate::url::percent_decode;
 use crate::wire::{Limits, WriteRequest};
 use nanoversion_auth::{Claims, Denial, Keyring, Scope, authorize, bearer, scope_for};
 use nanoversion_core::{Canary, Refusal};
-use nanoversion_http::{Handler, Request, Response};
+use nanoversion_http::{Handler, Reply, Request, Response};
 
 #[derive(Debug, Clone)]
 pub struct Auth {
@@ -126,5 +126,14 @@ impl<H: Handler> Handler for Gate<H> {
             return refusal_response(&refusal);
         }
         self.inner.handle(request)
+    }
+
+    fn handle_async(&self, request: Request, reply: Reply) {
+        if let Some(auth) = &self.auth
+            && let Err(refusal) = authorize_request(auth, &request, &self.limits, (self.clock)())
+        {
+            return reply.send(refusal_response(&refusal));
+        }
+        self.inner.handle_async(request, reply)
     }
 }

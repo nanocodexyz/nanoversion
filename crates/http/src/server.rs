@@ -11,12 +11,51 @@ pub trait Handler: Send + Sync + 'static {
         None
     }
     fn handle(&self, request: Request) -> Response;
+    fn handle_async(&self, request: Request, reply: Reply) {
+        reply.send(self.handle(request));
+    }
+}
+
+type Send1 = Box<dyn FnOnce(Response) + Send>;
+
+pub struct Reply {
+    send: Option<Send1>,
+}
+
+impl Reply {
+    pub fn new(send: impl FnOnce(Response) + Send + 'static) -> Reply {
+        Reply {
+            send: Some(Box::new(send)),
+        }
+    }
+
+    pub fn send(mut self, response: Response) {
+        let send = self.send.take().expect("a reply is sent once");
+        send(response);
+    }
+
+    pub fn map(mut self, wrap: impl FnOnce(Response) -> Response + Send + 'static) -> Reply {
+        let send = self.send.take().expect("a reply is sent once");
+        Reply::new(move |response| send(wrap(response)))
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(send) = self.send.take() {
+            send(Response::text(500, "the handler dropped its reply"));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ServerConfig {
     pub limits: Limits,
     pub workers_count: u64,
+    pub threads_per_connection: bool,
+    pub connections_max: u64,
+    pub input_ahead_bytes_max: u64,
+    pub accept_queue_max: u64,
     pub connections_pending_max: u64,
     pub requests_per_connection_max: u64,
     pub read_timeout_ms: u64,
@@ -34,6 +73,10 @@ impl ServerConfig {
         ServerConfig {
             limits: Limits::standard(),
             workers_count: 64,
+            threads_per_connection: false,
+            connections_max: 1 << 17,
+            input_ahead_bytes_max: 64 * 1024,
+            accept_queue_max: 65_535,
             connections_pending_max: 1024,
             requests_per_connection_max: 100_000,
             read_timeout_ms: 10_000,
@@ -49,11 +92,12 @@ impl ServerConfig {
 
     pub fn check(&self) {
         assert!(self.workers_count > 0 && self.connections_pending_max > 0 && self.requests_per_connection_max > 0);
+        assert!(self.connections_max > 0 && self.accept_queue_max > 0);
         assert!(self.read_timeout_ms > 0 && self.write_timeout_ms > 0);
         assert!(self.idle_timeout_ms > 0 && self.head_deadline_ms > 0 && self.body_grace_ms > 0 && self.response_grace_ms > 0);
     }
 
-    fn bound_value(&self, bound: &'static str) -> u64 {
+    pub(crate) fn bound_value(&self, bound: &'static str) -> u64 {
         match bound {
             "idle_timeout_ms" => self.idle_timeout_ms,
             "head_deadline_ms" => self.head_deadline_ms,
@@ -101,6 +145,10 @@ impl Server {
     }
 
     pub fn serve<H: Handler>(self, handler: Arc<H>) -> Result<(), HttpError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !self.config.threads_per_connection {
+            return crate::event::serve(self.listener, self.config, handler);
+        }
         self.serve_with(handler, |stream, clock, config| {
             Some(Timed::new(
                 stream,
@@ -157,7 +205,7 @@ impl Server {
             let Ok(stream) = stream else { continue };
             match sender.try_send(stream) {
                 Ok(()) => {}
-                Err(TrySendError::Full(stream)) => refuse(stream, &self.config),
+                Err(TrySendError::Full(stream)) => refuse(stream, "connections_pending_max", self.config.connections_pending_max),
                 Err(TrySendError::Disconnected(_)) => panic!("every worker exited"),
             }
         }
@@ -165,11 +213,11 @@ impl Server {
     }
 }
 
-fn refuse(mut stream: TcpStream, config: &ServerConfig) {
+pub(crate) fn refuse(mut stream: TcpStream, bound: &'static str, value: u64) {
     if stream.set_nonblocking(true).is_err() {
         return;
     }
-    let body = format!("full connections_pending_max {}", config.connections_pending_max);
+    let body = format!("full {bound} {value}");
     let headers = vec![("connection".to_string(), "close".to_string())];
     let _ = write_message(&mut stream, "HTTP/1.1 503 Service Unavailable", &headers, body.as_bytes(), true);
 }
@@ -210,18 +258,25 @@ pub fn serve_connection<S: Session, H: Handler>(session: S, handler: &H, config:
     }
 }
 
-fn respond<S: Session>(reader: &mut BufReader<S>, config: &ServerConfig, mut response: Response, close: bool) -> Result<(), HttpError> {
-    if close {
-        response.headers.push(("connection".to_string(), "close".to_string()));
-    }
-    let start = format!("HTTP/1.1 {} {}", response.status, reason(response.status));
+fn respond<S: Session>(reader: &mut BufReader<S>, config: &ServerConfig, response: Response, close: bool) -> Result<(), HttpError> {
+    let mut out = Vec::with_capacity(256 + response.body.len());
+    encode_response(&mut out, response, close);
     let session = reader.get_mut();
     session.pace_write(
         "response_bytes_per_s_min",
         config.response_grace_ms,
         config.response_bytes_per_s_min,
     );
-    write_message(session, &start, &response.headers, &response.body, true)
+    session.write_all(&out).map_err(|error| io_error("write", error))?;
+    session.flush().map_err(|error| io_error("flush", error))
+}
+
+pub(crate) fn encode_response(out: &mut Vec<u8>, mut response: Response, close: bool) {
+    if close {
+        response.headers.push(("connection".to_string(), "close".to_string()));
+    }
+    let start = format!("HTTP/1.1 {} {}", response.status, reason(response.status));
+    write_message(out, &start, &response.headers, &response.body, true).expect("writes to memory");
 }
 
 enum Incoming {
@@ -272,7 +327,7 @@ fn read_request<S: Session, H: Handler>(reader: &mut BufReader<S>, config: &Serv
     Ok(Incoming::Request(request))
 }
 
-fn error_response(error: &HttpError) -> Option<Response> {
+pub(crate) fn error_response(error: &HttpError) -> Option<Response> {
     match error {
         HttpError::Full { bound, value } => Some(Response::text(413, &format!("full {bound} {value}"))),
         HttpError::Malformed { what } => Some(Response::text(400, &format!("malformed {what}"))),

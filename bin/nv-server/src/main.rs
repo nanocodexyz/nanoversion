@@ -6,7 +6,7 @@ mod tier;
 use nanoversion_auth::{Claims, Keyring, Scope, hex_encode};
 use nanoversion_core::generation::Generations;
 use nanoversion_core::{Canary, Config, FramedConfig, FramedStore, Hash, Namespace, Refusal, Repo, StoreError};
-use nanoversion_http::{Handler, Request, Response, Server, ServerConfig};
+use nanoversion_http::{Handler, Reply, Request, Response, Server, ServerConfig};
 use nanoversion_protocol::{
     Auth, CombinerConfig, Gate, Limits, ObjectSource, Peers, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects,
 };
@@ -19,7 +19,7 @@ use tier::{Cache, Counters, MemoryCache, Tier};
 
 const USAGE: &str = "usage:
   nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
-    [--workers N] [--connections-pending N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
+    [--workers N] [--server-mode events|threads] [--connections-max N] [--connections-pending N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
     [--peers URL,URL,... --peer-index I: every serve process lists all of them in one order; a land for a ref
      another one owns (FNV-1a of the ref name mod N) is forwarded to it, with NV_PEER_TOKEN] [--pool-connections N] [--store-cache-bytes N (default 1 GiB over postgres, s3 and shards, else 0)]
   nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
@@ -85,6 +85,15 @@ fn server_config(flags: &BTreeMap<String, String>) -> Result<ServerConfig, Strin
     let mut config = ServerConfig::standard();
     config.workers_count = number(flags, "workers", config.workers_count)?;
     config.connections_pending_max = number(flags, "connections-pending", config.connections_pending_max)?;
+    config.connections_max = number(flags, "connections-max", config.connections_max)?;
+    config.threads_per_connection = match flags.get("server-mode").map(String::as_str) {
+        None | Some("events") => false,
+        Some("threads") => true,
+        Some(other) => return Err(format!("--server-mode {other:?} is not events or threads")),
+    };
+    if config.connections_max == 0 {
+        return Err("--connections-max must be at least 1".to_string());
+    }
     if config.connections_pending_max == 0 {
         return Err("--connections-pending must be at least 1".to_string());
     }
@@ -467,6 +476,14 @@ process_rss_kb {}
             return response;
         }
         self.service.handle(request)
+    }
+
+    fn handle_async(&self, request: Request, reply: Reply) {
+        let lands = request.method == "POST" && (request.path().starts_with("/v1/land/") || request.path() == "/v1/write");
+        match lands {
+            true => self.service.handle_async(request, reply),
+            false => reply.send(self.handle(request)),
+        }
     }
 }
 

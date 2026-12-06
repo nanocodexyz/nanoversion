@@ -1,4 +1,4 @@
-use crate::combiner::{Combiner, CombinerConfig};
+use crate::combiner::{Combiner, CombinerConfig, Landed};
 use crate::refusal::refusal_response;
 use crate::remote::RemoteRepo;
 use crate::source::serve_objects;
@@ -9,7 +9,7 @@ use crate::wire::{
 };
 use nanoversion_core::codec::DecodeError;
 use nanoversion_core::{Change, Changeset, Hash, LandOutcome, ObjectStore, Path, RefStore, Refusal, Repo};
-use nanoversion_http::{Handler, Request, Response};
+use nanoversion_http::{Handler, Reply, Request, Response};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -40,6 +40,62 @@ impl<S: ObjectStore + RefStore + 'static> Handler for RepoService<S> {
     fn handle(&self, request: Request) -> Response {
         self.answer(&request).with_header(crate::ID_HEADER, Hash::SCHEME)
     }
+
+    fn handle_async(&self, request: Request, reply: Reply) {
+        let reply = reply.map(|response| response.with_header(crate::ID_HEADER, Hash::SCHEME));
+        let endpoint = split(&request).map(|(endpoint, _)| endpoint).unwrap_or_default();
+        let lands = request.method == "POST" && matches!(endpoint, "land" | "write");
+        let scheme_ok = request.header(crate::ID_HEADER).is_none_or(|scheme| scheme == Hash::SCHEME);
+        if !lands || !scheme_ok {
+            return reply.send(self.answer(&request));
+        }
+        let finish = move |result: Result<Vec<u8>, Refusal>| reply.send(respond(result));
+        if endpoint == "write" {
+            return match self.write_commit(&request.body) {
+                Err(refusal) => finish(Err(refusal)),
+                Ok((changeset, None)) => finish(Ok(WriteResponse { changeset, landed: None }.encode())),
+                Ok((changeset, Some(name))) => self.land_then(
+                    &name,
+                    &changeset,
+                    false,
+                    Box::new(move |result| {
+                        finish(result.map(|landed| {
+                            WriteResponse {
+                                changeset,
+                                landed: Some(landed),
+                            }
+                            .encode()
+                        }))
+                    }),
+                ),
+            };
+        }
+        match land_args(&request) {
+            Err(refusal) => finish(Err(refusal)),
+            Ok((name, changeset, forwarded)) => self.land_then(
+                &name,
+                &changeset,
+                forwarded,
+                Box::new(move |result| finish(result.map(|landed| encode_land(&landed)))),
+            ),
+        }
+    }
+}
+
+fn respond(result: Result<Vec<u8>, Refusal>) -> Response {
+    match result {
+        Ok(body) => Response::new(200, body).with_header("content-type", crate::BINARY_TYPE),
+        Err(refusal) => refusal_response(&refusal),
+    }
+}
+
+fn land_args(request: &Request) -> Result<(String, Hash, bool), Refusal> {
+    let (_, rest) = split(request)?;
+    let (name, changeset) = rest.rsplit_once('/').ok_or_else(|| Refusal::Invalid {
+        what: format!("land {rest:?}"),
+    })?;
+    let forwarded = query_param(request.query(), "forwarded").is_some();
+    Ok((ref_arg(name)?, hash_arg(changeset)?, forwarded))
 }
 
 impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
@@ -63,10 +119,7 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
                 what: format!("method {}", request.method),
             })
         };
-        match result {
-            Ok(body) => Response::new(200, body).with_header("content-type", crate::BINARY_TYPE),
-            Err(refusal) => refusal_response(&refusal),
-        }
+        respond(result)
     }
 }
 
@@ -155,6 +208,19 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     pub fn with_combiner(mut self, config: CombinerConfig) -> Self {
         self.combiner = Some(Combiner::new(Arc::clone(&self.repo), config));
         self
+    }
+
+    fn land_then(&self, name: &str, changeset: &Hash, forwarded: bool, reply: Landed) {
+        if let Some(peers) = &self.peers
+            && !forwarded
+            && let Some(remote) = &peers.remotes[ref_owner(name, peers.remotes.len() as u64) as usize]
+        {
+            return reply(remote.land_forwarded(name, changeset));
+        }
+        match &self.combiner {
+            Some(combiner) => combiner.land_then(name, changeset, reply),
+            None => reply(self.repo.land(name, changeset)),
+        }
     }
 
     fn land(&self, name: &str, changeset: &Hash, forwarded: bool) -> Result<LandOutcome, Refusal> {
@@ -250,11 +316,8 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
                 )?))
             }
             "land" => {
-                let (name, changeset) = rest.rsplit_once('/').ok_or_else(|| Refusal::Invalid {
-                    what: format!("land {rest:?}"),
-                })?;
-                let forwarded = query_param(request.query(), "forwarded").is_some();
-                Ok(encode_land(&self.land(&ref_arg(name)?, &hash_arg(changeset)?, forwarded)?))
+                let (name, changeset, forwarded) = land_args(request)?;
+                Ok(encode_land(&self.land(&name, &changeset, forwarded)?))
             }
             "ref" => {
                 let name = ref_arg(rest)?;
@@ -269,6 +332,15 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     }
 
     fn write(&self, body: &[u8]) -> Result<Vec<u8>, Refusal> {
+        let (id, land) = self.write_commit(body)?;
+        let landed = match &land {
+            Some(name) => Some(self.land(name, &id, false)?),
+            None => None,
+        };
+        Ok(WriteResponse { changeset: id, landed }.encode())
+    }
+
+    fn write_commit(&self, body: &[u8]) -> Result<(Hash, Option<String>), Refusal> {
         let request = decoded(WriteRequest::decode(body, &self.limits), "changes_max")?;
         if let Some(name) = &request.land {
             ref_name_check(name)?;
@@ -301,10 +373,6 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
             (Some(_), Some(_)) => self.repo.commit_for_land(changeset)?,
             _ => self.repo.commit(changeset)?,
         };
-        let landed = match &request.land {
-            Some(name) => Some(self.land(name, &id, false)?),
-            None => None,
-        };
-        Ok(WriteResponse { changeset: id, landed }.encode())
+        Ok((id, request.land))
     }
 }

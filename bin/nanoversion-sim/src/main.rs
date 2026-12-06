@@ -75,7 +75,7 @@ fn store_caught_by(canary: StoreCanary) -> Invariant {
 fn http_caught_by(canary: HttpCanary) -> Invariant {
     match canary {
         HttpCanary::None => unreachable!("no planted bug"),
-        HttpCanary::ChunkedSkipsBodyMax | HttpCanary::DeadlineIgnored => Invariant::Http,
+        HttpCanary::ChunkedSkipsBodyMax | HttpCanary::DeadlineIgnored | HttpCanary::PipelineDropsBuffered => Invariant::Http,
     }
 }
 

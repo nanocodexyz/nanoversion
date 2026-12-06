@@ -7,16 +7,22 @@ pub enum HttpCanary {
     None,
     ChunkedSkipsBodyMax,
     DeadlineIgnored,
+    PipelineDropsBuffered,
 }
 
 impl HttpCanary {
-    pub const PLANTED: [HttpCanary; 2] = [HttpCanary::ChunkedSkipsBodyMax, HttpCanary::DeadlineIgnored];
+    pub const PLANTED: [HttpCanary; 3] = [
+        HttpCanary::ChunkedSkipsBodyMax,
+        HttpCanary::DeadlineIgnored,
+        HttpCanary::PipelineDropsBuffered,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             HttpCanary::None => "none",
             HttpCanary::ChunkedSkipsBodyMax => "chunked-skips-body-max",
             HttpCanary::DeadlineIgnored => "deadline-ignored",
+            HttpCanary::PipelineDropsBuffered => "pipeline-drops-buffered",
         }
     }
 
@@ -147,29 +153,32 @@ fn read_line<R: BufRead>(reader: &mut R, bytes_left: &mut u64, line: &mut Vec<u8
     Ok(read)
 }
 
-fn line_text(line: &[u8]) -> Result<&str, HttpError> {
+pub(crate) fn line_text(line: &[u8]) -> Result<&str, HttpError> {
     let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
     let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
     std::str::from_utf8(trimmed).map_err(|_| HttpError::Malformed { what: "head utf8" })
 }
 
-pub fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> Result<Option<Head>, HttpError> {
-    let mut bytes_left = limits.head_bytes_max;
-    let mut line = Vec::new();
-    if read_line(reader, &mut bytes_left, &mut line, limits)? == 0 {
-        return Ok(None);
-    }
-    let start = line_text(&line)?.to_string();
-    let mut headers = Vec::new();
-    loop {
-        if read_line(reader, &mut bytes_left, &mut line, limits)? == 0 {
-            return Err(HttpError::Closed { what: "head" });
-        }
-        let text = line_text(&line)?;
+#[derive(Default)]
+pub struct HeadParser {
+    start: Option<String>,
+    headers: Vec<(String, String)>,
+}
+
+impl HeadParser {
+    pub fn line(&mut self, line: &[u8], limits: &Limits) -> Result<Option<Head>, HttpError> {
+        let text = line_text(line)?;
+        let Some(start) = &self.start else {
+            self.start = Some(text.to_string());
+            return Ok(None);
+        };
         if text.is_empty() {
-            return Ok(Some(Head { start, headers }));
+            return Ok(Some(Head {
+                start: start.clone(),
+                headers: std::mem::take(&mut self.headers),
+            }));
         }
-        if headers.len() as u64 >= limits.headers_max {
+        if self.headers.len() as u64 >= limits.headers_max {
             return Err(HttpError::Full {
                 bound: "headers_max",
                 value: limits.headers_max,
@@ -179,7 +188,25 @@ pub fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> Result<Option<H
         if name.is_empty() || name.bytes().any(|byte| byte.is_ascii_whitespace()) {
             return Err(HttpError::Malformed { what: "header name" });
         }
-        headers.push((name.to_string(), value.trim().to_string()));
+        self.headers.push((name.to_string(), value.trim().to_string()));
+        Ok(None)
+    }
+}
+
+pub fn read_head<R: BufRead>(reader: &mut R, limits: &Limits) -> Result<Option<Head>, HttpError> {
+    let mut bytes_left = limits.head_bytes_max;
+    let mut line = Vec::new();
+    if read_line(reader, &mut bytes_left, &mut line, limits)? == 0 {
+        return Ok(None);
+    }
+    let mut parser = HeadParser::default();
+    loop {
+        if let Some(head) = parser.line(&line, limits)? {
+            return Ok(Some(head));
+        }
+        if read_line(reader, &mut bytes_left, &mut line, limits)? == 0 {
+            return Err(HttpError::Closed { what: "head" });
+        }
     }
 }
 
@@ -208,7 +235,7 @@ pub fn framing(headers: &[(String, String)], until_close_allowed: bool) -> Resul
     Ok(Framing::Empty)
 }
 
-fn body_full(limits: &Limits) -> HttpError {
+pub(crate) fn body_full(limits: &Limits) -> HttpError {
     HttpError::Full {
         bound: "body_bytes_max",
         value: limits.body_bytes_max,
