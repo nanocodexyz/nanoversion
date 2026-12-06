@@ -1,6 +1,6 @@
 use crate::overlay::NOT_PREFETCHED;
 use nanoversion_core::codec::Writer;
-use nanoversion_core::{EntryKind, Hash, Namespace, ObjectStore, RefStore, Refusal, Repo, StoreError, Tree};
+use nanoversion_core::{Canary, EntryKind, Hash, Namespace, ObjectStore, RefStore, Refusal, Repo, StoreError, Tree};
 use nanoversion_http::Response;
 use nanoversion_protocol::{BINARY_TYPE, refusal_response};
 
@@ -113,7 +113,12 @@ fn emit_tree<S: ObjectStore + RefStore>(repo: &Repo<S>, tree: &Hash, packed: &mu
     if !packed.unknown && !push(packed, TAG_TREE, *tree, raw) {
         return Ok(());
     }
-    for entry in &decoded.entries {
+    let skips = repo.config.canary == Canary::PackSkipsBlob;
+    let last_file = decoded.entries.iter().rposition(|entry| matches!(entry.kind, EntryKind::File(_)));
+    for (position, entry) in decoded.entries.iter().enumerate() {
+        if skips && Some(position) == last_file {
+            continue;
+        }
         match entry.kind {
             EntryKind::Directory if entry.bytes <= PACK_INLINE_BYTES_MAX => emit_tree(repo, &entry.hash, packed)?,
             EntryKind::Directory => {}

@@ -233,7 +233,12 @@ impl Sim {
             let edge = std::sync::Arc::clone(&self.edge);
             let (answered, counts) = self.op(|repo| edge.land(&repo.store, MAIN, &landing));
             self.event(format!("land '{}' through the edge step machine", work.message));
-            (answered.map_err(|detail| self.violation(Invariant::Edge, detail))?, counts)
+            let result = answered.map_err(|detail| self.violation(Invariant::Edge, detail))?;
+            if let Ok(LandOutcome::Landed { changeset, .. }) = &result {
+                let checked = self.edge.check_pack(&self.repo.store, changeset);
+                checked.map_err(|detail| self.violation(Invariant::Edge, detail))?;
+            }
+            (result, counts)
         } else {
             self.op(|repo| repo.land(MAIN, &landing))
         };

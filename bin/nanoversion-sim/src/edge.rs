@@ -3,13 +3,13 @@ use crate::prng::Prng;
 use nanoversion_core::Canary;
 use nanoversion_core::codec::DecodeError;
 use nanoversion_core::frame::{decode, parse};
-use nanoversion_core::{Config, Hash, LandOutcome, Namespace, ObjectStore, RefStore, Refusal, StoreError};
+use nanoversion_core::{Config, EntryKind, Hash, LandOutcome, Namespace, ObjectStore, RefStore, Refusal, Repo, StoreError, Tree};
 use nanoversion_http::Request;
 use nanoversion_protocol::wire::decode_land;
 use nanoversion_protocol::{decode_refusal, percent_encode};
 use nanoversion_wasm::{
-    Call, DERIVED_KEYED_BY_CHANGESET, Edge as Instance, Host, Lookup, Outcome, ROUND_PATH, StepConfig, decode_call, decode_outcome,
-    decode_responses, encode_call, encode_calls, encode_outcome,
+    Call, DERIVED_KEYED_BY_CHANGESET, Edge as Instance, Host, Lookup, Outcome, PACK_BLOB_BYTES_MAX, PACK_INLINE_BYTES_MAX, PACK_PREFIX,
+    ROUND_PATH, Shared, StepConfig, decode_call, decode_outcome, decode_responses, encode_call, encode_calls, encode_outcome,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,9 @@ pub const EDGE_LAND_PER_MILLE: u64 = 250;
 pub const EDGE_CACHE_CLEAR_PER_MILLE: u64 = 100;
 pub const EDGE_ROUND_PER_MILLE: u64 = 500;
 pub const EDGE_INSTANCE_RESET_PER_MILLE: u64 = 50;
+pub const EDGE_PACK_PER_MILLE: u64 = 250;
+const PACK_TAG_BLOB: u8 = 1;
+const PACK_TAG_TREE: u8 = 3;
 pub const EDGE_CACHE_OBJECTS_MAX: usize = 4096;
 const EDGE_SEED_MIX: u64 = 0xed6e_0000_0000_0001;
 
@@ -158,12 +161,68 @@ impl Edge {
             return self.drive_round(store, land);
         }
         Ok(self
-            .drive(store, &land.target, Vec::new())?
+            .drive(store, "POST", &land.target, Vec::new())?
             .and_then(|body| decode_land(&body).map_err(protocol_of)))
     }
 
+    pub fn check_pack(&self, store: &FaultStore, changeset: &Hash) -> Result<(), String> {
+        if !self.chance(EDGE_PACK_PER_MILLE) {
+            return Ok(());
+        }
+        let target = format!("{PACK_PREFIX}changeset/{}", changeset.to_hex());
+        let Ok(body) = self.drive(store, "GET", &target, Vec::new())? else {
+            return Ok(());
+        };
+        let records = parse_pack(&body).map_err(|error| format!("pack of {changeset:?}: {error}"))?;
+        let Some((PACK_TAG_TREE, root, _)) = records.first() else {
+            return Err(format!("pack of {changeset:?} does not start with a tree"));
+        };
+        let repo = Repo::new(Shared(Arc::clone(&store.memory)), self.config.repo.clone());
+        if let Ok(expected) = repo.root_tree(changeset)
+            && expected != *root
+        {
+            return Err(format!(
+                "pack of {changeset:?} starts at tree {root:?}, its root tree is {expected:?}"
+            ));
+        }
+        let mut held: BTreeMap<(u8, Hash), Vec<u8>> = BTreeMap::new();
+        for (tag, hash, bytes) in &records {
+            let raw = match *tag {
+                PACK_TAG_TREE => bytes.clone(),
+                PACK_TAG_BLOB => decode_frame(store, Namespace::Blob, hash, bytes)?,
+                other => return Err(format!("pack record tag {other}")),
+            };
+            if Hash::of(&raw) != *hash {
+                return Err(format!("pack record {tag} {hash:?} holds other bytes"));
+            }
+            held.insert((*tag, *hash), raw);
+        }
+        let mut trees = vec![*root];
+        while let Some(tree) = trees.pop() {
+            let bytes = held
+                .get(&(PACK_TAG_TREE, tree))
+                .ok_or_else(|| format!("pack of {changeset:?} lacks inline tree {tree:?}"))?;
+            let decoded =
+                Tree::decode(bytes, self.config.repo.tree_entries_max).ok_or_else(|| format!("pack tree {tree:?} does not decode"))?;
+            for entry in decoded.entries {
+                match entry.kind {
+                    EntryKind::Directory if entry.bytes <= PACK_INLINE_BYTES_MAX => trees.push(entry.hash),
+                    EntryKind::File(_) if entry.bytes <= PACK_BLOB_BYTES_MAX && !held.contains_key(&(PACK_TAG_BLOB, entry.hash)) => {
+                        return Err(format!(
+                            "pack of {changeset:?} lacks blob {:?} of '{}'",
+                            entry.hash,
+                            entry.name.as_str()
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn drive_round(&self, store: &FaultStore, land: Request) -> EdgeLand {
-        let answered = self.drive(store, ROUND_PATH, encode_calls(&[land]))?;
+        let answered = self.drive(store, "POST", ROUND_PATH, encode_calls(&[land]))?;
         let body = match answered {
             Err(refusal) => return Ok(Err(refusal)),
             Ok(body) => body,
@@ -176,11 +235,11 @@ impl Edge {
         Ok(answer(&response.body, response.status, &self.config).and_then(|body| decode_land(&body).map_err(protocol_of)))
     }
 
-    fn drive(&self, store: &FaultStore, target: &str, body: Vec<u8>) -> Result<Result<Vec<u8>, Refusal>, String> {
+    fn drive(&self, store: &FaultStore, method: &str, target: &str, body: Vec<u8>) -> Result<Result<Vec<u8>, Refusal>, String> {
         for round in 0..=self.config.rounds_max.max(self.config.round_rounds_max) {
             let call = Call {
                 round,
-                method: "POST".to_string(),
+                method: method.to_string(),
                 target: target.to_string(),
                 body: body.clone(),
             };
@@ -254,6 +313,38 @@ fn unframe(store: &FaultStore, namespace: Namespace, key: &Hash, frame: &[u8]) -
         "the edge framed {namespace:?} {key:?} over other bytes"
     );
     bytes
+}
+
+fn parse_pack(body: &[u8]) -> Result<Vec<(u8, Hash, Vec<u8>)>, String> {
+    let mut reader = nanoversion_core::codec::Reader::new(body);
+    let count = reader.count(u64::from(u32::MAX)).map_err(|error| format!("{error:?}"))?;
+    let mut records = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let tag = reader.u8().map_err(|error| format!("{error:?}"))?;
+        let hash = reader.hash().map_err(|error| format!("{error:?}"))?;
+        let bytes = reader.bytes(u64::MAX).map_err(|error| format!("{error:?}"))?.to_vec();
+        records.push((tag, hash, bytes));
+    }
+    reader.finish().map_err(|error| format!("{error:?}"))?;
+    Ok(records)
+}
+
+fn decode_frame(store: &FaultStore, namespace: Namespace, key: &Hash, frame: &[u8]) -> Result<Vec<u8>, String> {
+    let header = parse(frame).map_err(|error| format!("pack frame {key:?}: {error:?}"))?;
+    let dictionary = match header.dictionary {
+        Some(id) => Some(
+            store
+                .memory
+                .dictionary(&id)
+                .map_err(|error| format!("pack frame {key:?} dictionary: {error:?}"))?,
+        ),
+        None => None,
+    };
+    if header.base.is_some() {
+        return Err(format!("pack frame {key:?} is a delta"));
+    }
+    decode(frame, &header, dictionary.as_deref(), None, u64::MAX, Canary::None)
+        .map_err(|error| format!("pack frame {namespace:?} {key:?}: {error:?}"))
 }
 
 fn protocol_of(error: DecodeError) -> Refusal {
