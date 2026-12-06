@@ -1,5 +1,5 @@
 use crate::Config;
-use crate::address::{Endpoint, PostgresAddress};
+use crate::address::{Endpoint, PostgresAddress, Tls};
 use crate::crypto;
 use crate::scram::{MECHANISM, ScramClient, ScramError};
 use std::io::{BufReader, ErrorKind, Read, Write};
@@ -39,6 +39,7 @@ pub struct Outcome {
 
 enum Stream {
     Tcp(TcpStream),
+    Tls(Box<nanoversion_http::tls::Stream>),
     Unix(UnixStream),
 }
 
@@ -46,6 +47,7 @@ impl Read for Stream {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Stream::Tcp(stream) => stream.read(buffer),
+            Stream::Tls(stream) => stream.read(buffer),
             Stream::Unix(stream) => stream.read(buffer),
         }
     }
@@ -55,12 +57,14 @@ impl Write for Stream {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         match self {
             Stream::Tcp(stream) => stream.write(buffer),
+            Stream::Tls(stream) => stream.write(buffer),
             Stream::Unix(stream) => stream.write(buffer),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Stream::Tcp(stream) => stream.flush(),
+            Stream::Tls(stream) => stream.flush(),
             Stream::Unix(stream) => stream.flush(),
         }
     }
@@ -95,14 +99,41 @@ fn length_prefix(body_bytes: usize) -> [u8; 4] {
     i32::try_from(body_bytes + 4).expect("postgres message fits i32").to_be_bytes()
 }
 
-fn connect_stream(endpoint: &Endpoint, timeout: Duration) -> Result<Stream, PostgresError> {
+const SSL_REQUEST_CODE: i32 = 80_877_103;
+const SSL_REQUEST_BYTES: i32 = 8;
+
+fn upgrade(mut stream: TcpStream, host: &str, roots: Option<&str>) -> Result<Stream, PostgresError> {
+    let mut request = SSL_REQUEST_BYTES.to_be_bytes().to_vec();
+    request.extend_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
+    stream.write_all(&request).map_err(|error| io("ssl request", error))?;
+    let mut answer = [0u8; 1];
+    stream.read_exact(&mut answer).map_err(|error| io("ssl request", error))?;
+    if answer[0] != b'S' {
+        return Err(PostgresError::Unsupported {
+            what: format!("server {host} refused tls (answered {:?})", answer[0] as char),
+        });
+    }
+    let roots = match roots {
+        Some(path) => nanoversion_http::tls::Roots::Only(path.to_string()),
+        None => nanoversion_http::tls::Roots::Default,
+    };
+    let tls = nanoversion_http::tls::connect(stream, host, &roots).map_err(|error| PostgresError::Authentication {
+        what: format!("tls: {error:?}"),
+    })?;
+    Ok(Stream::Tls(Box::new(tls)))
+}
+
+fn connect_stream(endpoint: &Endpoint, tls: &Tls, timeout: Duration) -> Result<Stream, PostgresError> {
     match endpoint {
         Endpoint::Tcp { host, port } => {
             let stream = TcpStream::connect((host.as_str(), *port)).map_err(|error| io("connect", error))?;
             stream.set_nodelay(true).map_err(|error| io("nodelay", error))?;
             stream.set_read_timeout(Some(timeout)).map_err(|error| io("timeout", error))?;
             stream.set_write_timeout(Some(timeout)).map_err(|error| io("timeout", error))?;
-            Ok(Stream::Tcp(stream))
+            match tls {
+                Tls::Disable => Ok(Stream::Tcp(stream)),
+                Tls::Verify { roots } => upgrade(stream, host, roots.as_deref()),
+            }
         }
         Endpoint::Unix { socket } => {
             let stream = UnixStream::connect(socket).map_err(|error| io("connect", error))?;
@@ -116,7 +147,7 @@ fn connect_stream(endpoint: &Endpoint, timeout: Duration) -> Result<Stream, Post
 impl Connection {
     pub fn connect(address: &PostgresAddress, config: &Config) -> Result<Connection, PostgresError> {
         assert!(config.io_timeout_ms > 0, "io_timeout_ms must be positive");
-        let stream = connect_stream(&address.endpoint, Duration::from_millis(config.io_timeout_ms))?;
+        let stream = connect_stream(&address.endpoint, &address.tls, Duration::from_millis(config.io_timeout_ms))?;
         let mut connection = Connection {
             stream: BufReader::new(stream),
             message_bytes_max: config.message_bytes_max,

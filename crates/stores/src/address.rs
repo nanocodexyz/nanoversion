@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub const S3_PORT_DEFAULT: u16 = 80;
+pub const S3_TLS_PORT_DEFAULT: u16 = 443;
 pub const S3_REGION_DEFAULT: &str = "us-east-1";
 pub const POSTGRES_PORT_DEFAULT: u16 = 5432;
 pub const POSTGRES_SOCKET_DIRECTORY_DEFAULT: &str = "/var/run/postgresql";
@@ -19,6 +20,7 @@ pub enum Address {
 pub struct S3Address {
     pub host: String,
     pub port: u16,
+    pub tls: bool,
     pub bucket: String,
     pub region: String,
     pub prefix: String,
@@ -32,8 +34,20 @@ pub enum Endpoint {
     Unix { socket: PathBuf },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tls {
+    Disable,
+    Verify { roots: Option<String> },
+}
+
+pub fn loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct PostgresAddress {
+    pub tls: Tls,
     pub user: String,
     pub password: Option<String>,
     pub endpoint: Endpoint,
@@ -62,6 +76,7 @@ impl fmt::Debug for S3Address {
             .debug_struct("S3Address")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("tls", &self.tls)
             .field("bucket", &self.bucket)
             .field("region", &self.region)
             .field("prefix", &self.prefix)
@@ -75,6 +90,7 @@ impl fmt::Debug for PostgresAddress {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PostgresAddress")
+            .field("tls", &self.tls)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("endpoint", &self.endpoint)
@@ -143,9 +159,12 @@ fn parse_s3(parts: Parts, credentials: &Credentials) -> Result<S3Address, Addres
     }
     let mut region = S3_REGION_DEFAULT.to_string();
     let mut prefix = String::new();
+    let mut tls = parts.port == Some(S3_TLS_PORT_DEFAULT) || !loopback_host(&parts.host);
     for (key, value) in parts.query {
         match key.as_str() {
             "region" => region = value,
+            "tls" if value == "on" => tls = true,
+            "tls" if value == "off" => tls = false,
             "prefix" => prefix = value.trim_matches('/').to_string(),
             _ => {
                 return Err(AddressError::Invalid {
@@ -158,7 +177,8 @@ fn parse_s3(parts: Parts, credentials: &Credentials) -> Result<S3Address, Addres
     let secret_key = credentials.secret_key.clone().or(parts.password);
     Ok(S3Address {
         host: parts.host,
-        port: parts.port.unwrap_or(S3_PORT_DEFAULT),
+        port: parts.port.unwrap_or(if tls { S3_TLS_PORT_DEFAULT } else { S3_PORT_DEFAULT }),
+        tls,
         bucket,
         region,
         prefix,
@@ -171,13 +191,16 @@ fn parse_postgres(parts: Parts, credentials: &Credentials) -> Result<PostgresAdd
     let mut host = parts.host;
     let mut port = parts.port;
     let mut user = parts.user;
+    let mut sslmode: Option<String> = None;
+    let mut roots: Option<String> = None;
     for (key, value) in parts.query {
         match key.as_str() {
             "host" => host = value,
             "port" => port = Some(value.parse().map_err(|_| AddressError::Invalid { what: "postgres port" })?),
             "user" => user = Some(value),
-            "sslmode" if value == "disable" => {}
-            "sslmode" => return Err(AddressError::Unsupported { what: "postgres tls" }),
+            "sslmode" if matches!(value.as_str(), "disable" | "require" | "verify-ca" | "verify-full") => sslmode = Some(value),
+            "sslmode" => return Err(AddressError::Unsupported { what: "postgres sslmode" }),
+            "sslrootcert" => roots = Some(value),
             _ => {
                 return Err(AddressError::Invalid {
                     what: "postgres query parameter",
@@ -198,12 +221,24 @@ fn parse_postgres(parts: Parts, credentials: &Credentials) -> Result<PostgresAdd
     } else {
         Endpoint::Tcp { host, port }
     };
+    let verify = match sslmode.as_deref() {
+        Some("disable") => false,
+        Some(_) => true,
+        None => matches!(&endpoint, Endpoint::Tcp { host, .. } if !loopback_host(host)),
+    };
+    if verify && matches!(endpoint, Endpoint::Unix { .. }) {
+        return Err(AddressError::Unsupported {
+            what: "postgres tls over a unix socket",
+        });
+    }
+    let tls = if verify { Tls::Verify { roots } } else { Tls::Disable };
     let database = parts.path.trim_start_matches('/').to_string();
     if database.is_empty() || database.contains('/') {
         return Err(AddressError::Invalid { what: "postgres database" });
     }
     let user = credentials.user.clone().or(user).or_else(|| std::env::var("USER").ok());
     Ok(PostgresAddress {
+        tls,
         user: user.ok_or(AddressError::Missing { what: "postgres user" })?,
         password: credentials.password.clone().or(parts.password),
         endpoint,

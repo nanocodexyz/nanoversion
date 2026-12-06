@@ -44,7 +44,8 @@ impl S3Store {
             write_timeout_ms: config.io_timeout_ms,
             idle_connections_max: u64::from(config.pool_connections_max),
         };
-        let client = Client::new(&format!("http://{host}"), client_config).map_err(http_error)?;
+        let scheme = if address.tls { "https" } else { "http" };
+        let client = Client::new(&format!("{scheme}://{host}"), client_config).map_err(http_error)?;
         let store = S3Store {
             client,
             address,
