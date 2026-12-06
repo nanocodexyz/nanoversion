@@ -1,9 +1,32 @@
 use crate::agent::{Phase, Work};
 use crate::check::{COST_FIXED_OPERATIONS, Cost};
 use crate::sim::{Checked, Invariant, MAIN, Sim};
-use nanoversion_core::Prepare;
+use nanoversion_core::derived::DERIVED_ROOT_TREE;
+use nanoversion_core::{Hash, Namespace, ObjectStore, Prepare, RefStore};
+use nanoversion_protocol::Writers;
 
 impl Sim {
+    fn check_behind(&mut self) -> Checked<()> {
+        let memory = &self.repo.store.memory;
+        let head = memory.get_ref(MAIN).expect("memory ref").expect("main has a head");
+        let held = self.writers.as_ref().map_or(0, Writers::held_count);
+        let durable = memory.get(Namespace::Changeset, &head).expect("memory get").is_some();
+        let root = match memory.get(Namespace::Derived(DERIVED_ROOT_TREE), &head).expect("memory get") {
+            None => true,
+            Some(bytes) => {
+                let tree = Hash(bytes.try_into().expect("a root pointer is a hash"));
+                memory.get(Namespace::Tree, &tree).expect("memory get").is_some()
+            }
+        };
+        if !durable || !root {
+            return Err(self.violation(
+                Invariant::Behind,
+                format!("main names {head:?} with {held} puts still behind: changeset stored {durable}, root tree stored {root}"),
+            ));
+        }
+        Ok(())
+    }
+
     fn land_cost(&self, work: &Work, before: &nanoversion_core::Hash) -> Cost {
         Cost {
             distance: self.generations[before] - self.generations[&work.base],
@@ -60,8 +83,9 @@ impl Sim {
             bound += self.land_cost(work, &before).bound(skip_levels);
         }
         let mut log = std::mem::take(&mut self.log);
-        let (round, counts) = self.op(|repo| repo.land_round(MAIN, items, &mut log));
+        let (round, counts) = self.op_lane(|lane| lane.land_round(MAIN, items, &mut log));
         self.log = log;
+        self.check_behind()?;
         self.stats.operations_max = self.stats.operations_max.max(counts.operations());
         if counts.operations() > bound {
             return Err(self.violation(
@@ -98,7 +122,8 @@ impl Sim {
                 .map(|(change, _)| change.path().components().count() as u64)
                 .max()
                 .unwrap_or(1);
-            let (result, counts) = self.op(|repo| repo.derive_history(&job));
+            let (result, counts) = self.op_lane(|lane| lane.derive_history(&job));
+            self.check_behind()?;
             self.event(format!("derive history of {:?}: {result:?}", job.top));
             self.check_cost("derive history", counts, Cost::change(job.changes.len() as u64, depth, 1))?;
         }

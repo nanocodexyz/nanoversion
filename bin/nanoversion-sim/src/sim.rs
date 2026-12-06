@@ -6,6 +6,7 @@ use nanoversion_core::{
     Canary, Change, Changeset, Config, FramedConfig, FramedStore, Hash, Kind, LandLog, LandOutcome, MemoryStore, ObjectStore, Path,
     Prepared, RefStore, Refusal, Repo,
 };
+use nanoversion_protocol::{WriteBehind, Writers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -33,6 +34,8 @@ pub enum Invariant {
     Mirror,
     Collect,
     Http,
+    Behind,
+    Peers,
 }
 
 #[derive(Debug)]
@@ -130,7 +133,9 @@ pub struct Sim {
     pub prng: Prng,
     pub config: Config,
     pub framed: FramedConfig,
-    pub repo: Repo<FaultStore>,
+    pub repo: std::sync::Arc<Repo<FaultStore>>,
+    pub lane: Repo<WriteBehind<FaultStore>>,
+    pub writers: Option<Writers>,
     pub edge: std::sync::Arc<crate::edge::Edge>,
     pub agents: Vec<crate::agent::Agent>,
     pub heads: Vec<Hash>,
@@ -253,10 +258,15 @@ impl Sim {
         let mirror = crate::mirror::destination(seed, &config);
         let batch_per_mille = [0, 300, 900, 1000][prng.index(4)];
         let flush_per_mille = prng.between(50, 600);
+        let repo = std::sync::Arc::new(Repo::new(store, config.clone()));
+        let writers = prng.chance(500).then(Writers::held);
+        let lane = Repo::new(WriteBehind::new(std::sync::Arc::clone(&repo), writers.as_ref()), config.clone());
         Sim {
             steps,
             prng,
-            repo: Repo::new(store, config.clone()),
+            repo,
+            lane,
+            writers,
             edge: std::sync::Arc::new(crate::edge::Edge::new(seed, config.clone())),
             config,
             framed,
@@ -311,6 +321,18 @@ impl Sim {
         let before = self.repo.store.counts();
         self.repo.store.set_enabled(true);
         let result = run(&self.repo);
+        self.repo.store.set_enabled(false);
+        let counts = self.repo.store.counts().since(&before);
+        self.fired.extend(self.repo.store.take_fired());
+        self.stats.faults += counts.faults;
+        self.stats.landed_faults += counts.landed_faults;
+        (result, counts)
+    }
+
+    pub fn op_lane<T>(&mut self, run: impl FnOnce(&Repo<WriteBehind<FaultStore>>) -> T) -> (T, Counts) {
+        let before = self.repo.store.counts();
+        self.repo.store.set_enabled(true);
+        let result = run(&self.lane);
         self.repo.store.set_enabled(false);
         let counts = self.repo.store.counts().since(&before);
         self.fired.extend(self.repo.store.take_fired());

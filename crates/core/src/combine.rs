@@ -293,7 +293,18 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         };
         scoped.round(ref_name, items, log, &mut pending);
         drop(scoped);
-        log.objects = Some(objects);
+        let failed = pending.finished.iter().any(|(_, result)| matches!(result, Err(Refusal::Store(_))))
+            || pending.deferred.iter().any(|(_, _, prepared)| prepared.store_error.is_some());
+        match failed {
+            true => {
+                log.trees = None;
+                log.ancestry.clear();
+                for (_, _, prepared) in &mut pending.deferred {
+                    prepared.onto = None;
+                }
+            }
+            false => log.objects = Some(objects),
+        }
         pending.deferred.sort_by_key(|(order, _, _)| *order);
         Round {
             finished: pending.finished,

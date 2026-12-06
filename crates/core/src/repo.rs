@@ -82,10 +82,12 @@ pub enum Canary {
     GenerationSkipsFreshen,
     EdgeStackSkipsOverlap,
     PackSkipsBlob,
+    WriteBehindSkipsDrain,
+    ForwardMisroutes,
 }
 
 impl Canary {
-    pub const PLANTED: [Canary; 27] = [
+    pub const PLANTED: [Canary; 29] = [
         Canary::TreeSkipsDelete,
         Canary::CommitSkipsBlobCheck,
         Canary::RebaseDropsTheirs,
@@ -113,6 +115,8 @@ impl Canary {
         Canary::GenerationSkipsFreshen,
         Canary::EdgeStackSkipsOverlap,
         Canary::PackSkipsBlob,
+        Canary::WriteBehindSkipsDrain,
+        Canary::ForwardMisroutes,
     ];
 
     pub fn name(self) -> &'static str {
@@ -145,6 +149,8 @@ impl Canary {
             Canary::GenerationSkipsFreshen => "generation-skips-freshen",
             Canary::EdgeStackSkipsOverlap => "edge-stack-skips-overlap",
             Canary::PackSkipsBlob => "pack-skips-blob",
+            Canary::WriteBehindSkipsDrain => "write-behind-skips-drain",
+            Canary::ForwardMisroutes => "forward-misroutes",
         }
     }
 

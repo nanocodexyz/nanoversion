@@ -14,7 +14,7 @@ pub use behind::{WriteBehind, Writers};
 pub use combiner::{Combiner, CombinerConfig};
 pub use refusal::{decode_refusal, encode_refusal, refusal_response, status_of};
 pub use remote::{RemoteConfig, RemoteRepo};
-pub use serve::{Peers, RepoService, ref_name_check, ref_owner};
+pub use serve::{Forward, Peers, RepoService, ref_name_check, ref_owner};
 pub use source::{ObjectSource, serve_objects, verify};
 pub use unframe::{FrameSource, Unframer, wire_header};
 pub use url::{percent_decode, percent_encode, query_param};

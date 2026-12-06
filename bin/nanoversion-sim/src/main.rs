@@ -9,6 +9,7 @@ mod fault;
 mod frames;
 mod http;
 mod mirror;
+mod peers;
 mod phases;
 mod prng;
 mod reference;
@@ -60,6 +61,8 @@ fn caught_by(canary: Canary) -> Invariant {
         Canary::TokenSkipsMac | Canary::TokenIgnoresExpiry | Canary::TokenIgnoresScope => Invariant::Auth,
         Canary::MirrorFollowsFirstParentOnly => Invariant::Mirror,
         Canary::GenerationSkipsFreshen => Invariant::Collect,
+        Canary::WriteBehindSkipsDrain => Invariant::Behind,
+        Canary::ForwardMisroutes => Invariant::Peers,
     }
 }
 
@@ -180,6 +183,7 @@ fn run_seed(seed: u64, steps: u64, canary: Canary, store_canary: StoreCanary, ht
         return Ok(Stats::default());
     }
     twice(steps, &|| auth::run(seed, steps, canary))?;
+    twice(steps, &|| peers::run(seed, steps, canary))?;
     let stats = std::cell::RefCell::new(Stats::default());
     twice(steps, &|| {
         let (digest, run_stats) = Sim::new(seed, steps, canary).run()?;

@@ -8,7 +8,7 @@ use crate::wire::{
     encode_hashes, encode_land, encode_option_hash, encode_refs,
 };
 use nanoversion_core::codec::DecodeError;
-use nanoversion_core::{Change, Changeset, Hash, LandOutcome, ObjectStore, Path, RefStore, Refusal, Repo};
+use nanoversion_core::{Canary, Change, Changeset, Hash, LandOutcome, ObjectStore, Path, RefStore, Refusal, Repo};
 use nanoversion_http::{Handler, Reply, Request, Response};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,9 +20,30 @@ pub struct RepoService<S> {
     pub peers: Option<Peers>,
 }
 
+pub trait Forward: Send + Sync {
+    fn land_forwarded(&self, name: &str, changeset: &Hash) -> Result<LandOutcome, Refusal>;
+}
+
+impl Forward for RemoteRepo {
+    fn land_forwarded(&self, name: &str, changeset: &Hash) -> Result<LandOutcome, Refusal> {
+        RemoteRepo::land_forwarded(self, name, changeset)
+    }
+}
+
 pub struct Peers {
     pub index: u64,
-    pub remotes: Vec<Option<RemoteRepo>>,
+    pub remotes: Vec<Option<Box<dyn Forward>>>,
+}
+
+impl Peers {
+    fn owner(&self, name: &str, canary: Canary) -> Option<&dyn Forward> {
+        let servers = self.remotes.len() as u64;
+        let owner = match canary {
+            Canary::ForwardMisroutes => (ref_owner(name, servers) + 1) % servers,
+            _ => ref_owner(name, servers),
+        };
+        self.remotes[owner as usize].as_deref()
+    }
 }
 
 const REF_OWNER_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -213,7 +234,7 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     fn land_then(&self, name: &str, changeset: &Hash, forwarded: bool, reply: Landed) {
         if let Some(peers) = &self.peers
             && !forwarded
-            && let Some(remote) = &peers.remotes[ref_owner(name, peers.remotes.len() as u64) as usize]
+            && let Some(remote) = peers.owner(name, self.repo.config.canary)
         {
             return reply(remote.land_forwarded(name, changeset));
         }
@@ -226,7 +247,7 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     fn land(&self, name: &str, changeset: &Hash, forwarded: bool) -> Result<LandOutcome, Refusal> {
         if let Some(peers) = &self.peers
             && !forwarded
-            && let Some(remote) = &peers.remotes[ref_owner(name, peers.remotes.len() as u64) as usize]
+            && let Some(remote) = peers.owner(name, self.repo.config.canary)
         {
             return remote.land_forwarded(name, changeset);
         }

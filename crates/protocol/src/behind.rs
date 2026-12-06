@@ -1,6 +1,6 @@
 use nanoversion_core::derived::{DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
-use nanoversion_core::{Hash, Namespace, ObjectStore, RefStore, Repo, StoreError};
-use std::collections::HashMap;
+use nanoversion_core::{Canary, Hash, Namespace, ObjectStore, RefStore, Repo, StoreError};
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -53,8 +53,16 @@ impl Batch {
     }
 }
 
+type Held = Arc<Mutex<VecDeque<Put>>>;
+
+#[derive(Clone)]
+enum Queue {
+    Threads(SyncSender<Put>),
+    Held(Held),
+}
+
 pub struct Writers {
-    sender: SyncSender<Put>,
+    queue: Queue,
 }
 
 impl Writers {
@@ -70,8 +78,54 @@ impl Writers {
                 .spawn(move || write_loop(&repo.store, &receiver))
                 .map_err(|error| format!("spawn land writer: {error}"))?;
         }
-        Ok(Writers { sender })
+        Ok(Writers {
+            queue: Queue::Threads(sender),
+        })
     }
+
+    pub fn held() -> Writers {
+        Writers {
+            queue: Queue::Held(Arc::new(Mutex::new(VecDeque::new()))),
+        }
+    }
+
+    pub fn held_count(&self) -> u64 {
+        match &self.queue {
+            Queue::Threads(_) => 0,
+            Queue::Held(held) => held.lock().expect("held puts lock").len() as u64,
+        }
+    }
+
+    pub fn run_held<S: ObjectStore>(&self, store: &S, count_max: u64) -> u64 {
+        let Queue::Held(held) = &self.queue else {
+            return 0;
+        };
+        run_held(held, store, count_max)
+    }
+}
+
+fn run_put<S: ObjectStore>(store: &S, put: Put) {
+    let failed = put.batch.pending.lock().expect("write-behind lock").error.clone();
+    if let Some(error) = failed {
+        return put.batch.finish(put.namespace, &put.key, Err(error));
+    }
+    let result = match &put.base {
+        Some(base) => store.put_delta(put.namespace, &put.key, &put.bytes, base),
+        None => store.put(put.namespace, &put.key, &put.bytes),
+    };
+    put.batch.finish(put.namespace, &put.key, result);
+}
+
+fn run_held<S: ObjectStore>(held: &Held, store: &S, count_max: u64) -> u64 {
+    let mut ran: u64 = 0;
+    while ran < count_max {
+        let Some(put) = held.lock().expect("held puts lock").pop_front() else {
+            break;
+        };
+        run_put(store, put);
+        ran += 1;
+    }
+    ran
 }
 
 fn write_loop<S: ObjectStore>(store: &S, receiver: &Mutex<Receiver<Put>>) {
@@ -80,17 +134,13 @@ fn write_loop<S: ObjectStore>(store: &S, receiver: &Mutex<Receiver<Put>>) {
             Ok(put) => put,
             Err(_) => return,
         };
-        let result = match &put.base {
-            Some(base) => store.put_delta(put.namespace, &put.key, &put.bytes, base),
-            None => store.put(put.namespace, &put.key, &put.bytes),
-        };
-        put.batch.finish(put.namespace, &put.key, result);
+        run_put(store, put);
     }
 }
 
 pub struct WriteBehind<S> {
     repo: Arc<Repo<S>>,
-    sender: Option<SyncSender<Put>>,
+    queue: Option<Queue>,
     batch: Arc<Batch>,
 }
 
@@ -98,17 +148,27 @@ impl<S: ObjectStore + RefStore> WriteBehind<S> {
     pub fn new(repo: Arc<Repo<S>>, writers: Option<&Writers>) -> WriteBehind<S> {
         WriteBehind {
             repo,
-            sender: writers.map(|writers| writers.sender.clone()),
+            queue: writers.map(|writers| writers.queue.clone()),
             batch: Arc::new(Batch::default()),
         }
     }
 
     pub fn drain(&self) -> Result<(), StoreError> {
+        if let Some(Queue::Held(held)) = &self.queue {
+            run_held(held, &self.repo.store, u64::MAX);
+        }
         self.batch.drain()
     }
 
+    fn drain_before_publish(&self) -> Result<(), StoreError> {
+        match self.repo.config.canary {
+            Canary::WriteBehindSkipsDrain => Ok(()),
+            _ => self.drain(),
+        }
+    }
+
     fn behind(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: Option<&Hash>) -> Result<(), StoreError> {
-        let Some(sender) = &self.sender else {
+        let Some(queue) = &self.queue else {
             return match base {
                 Some(base) => self.repo.store.put_delta(namespace, key, bytes, base),
                 None => self.repo.store.put(namespace, key, bytes),
@@ -116,7 +176,7 @@ impl<S: ObjectStore + RefStore> WriteBehind<S> {
         };
         let pointer = matches!(namespace, Namespace::Derived(kind) if kind == DERIVED_ROOT_TREE || kind == DERIVED_HISTORY_TREE);
         if pointer {
-            self.drain()?;
+            self.drain_before_publish()?;
             return self.repo.store.put(namespace, key, bytes);
         }
         let bytes: Arc<[u8]> = Arc::from(bytes);
@@ -135,8 +195,13 @@ impl<S: ObjectStore + RefStore> WriteBehind<S> {
             base: base.copied(),
             batch: Arc::clone(&self.batch),
         };
-        if sender.send(put).is_err() {
-            panic!("land writers exited");
+        match queue {
+            Queue::Threads(sender) => {
+                if sender.send(put).is_err() {
+                    panic!("land writers exited");
+                }
+            }
+            Queue::Held(held) => held.lock().expect("held puts lock").push_back(put),
         }
         Ok(())
     }
@@ -152,7 +217,7 @@ impl<S: ObjectStore + RefStore> ObjectStore for WriteBehind<S> {
     }
 
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        if self.sender.is_some()
+        if self.queue.is_some()
             && let Some(found) = self
                 .batch
                 .pending
@@ -178,7 +243,7 @@ impl<S: ObjectStore + RefStore> RefStore for WriteBehind<S> {
     }
 
     fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
-        self.drain()?;
+        self.drain_before_publish()?;
         self.repo.store.compare_and_swap(name, expected, new)
     }
 

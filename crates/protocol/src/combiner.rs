@@ -109,7 +109,10 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
             Arc::new(TreeCache::new(self.config.history_tree_cache_entries_max)),
         );
         let name = ref_name.to_string();
-        spawn(format!("history {ref_name}"), move || run_history(&history_repo, &jobs))?;
+        let cache_entries_max = self.config.history_tree_cache_entries_max;
+        spawn(format!("history {ref_name}"), move || {
+            run_history(history_repo, &jobs, cache_entries_max)
+        })?;
         spawn(format!("land {ref_name}"), move || run_lane(&lane_repo, &name, &receiver, &history))?;
         lanes.insert(ref_name.to_string(), sender.clone());
         Ok(sender)
@@ -137,7 +140,7 @@ fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<(), Refus
     })
 }
 
-fn run_history<S: ObjectStore + RefStore>(repo: &Repo<S>, jobs: &Receiver<HistoryJob>) {
+fn run_history<S: ObjectStore + RefStore>(mut repo: Repo<S>, jobs: &Receiver<HistoryJob>, cache_entries_max: u64) {
     let mut next: Option<HistoryJob> = None;
     loop {
         let mut job = match next.take() {
@@ -158,7 +161,9 @@ fn run_history<S: ObjectStore + RefStore>(repo: &Repo<S>, jobs: &Receiver<Histor
             job.top = following.top;
             job.changes.extend(following.changes);
         }
-        let _ = repo.derive_history(&job);
+        if repo.derive_history(&job).is_err() {
+            repo.tree_cache = Arc::new(TreeCache::new(cache_entries_max));
+        }
     }
 }
 

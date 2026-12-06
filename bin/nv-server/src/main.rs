@@ -8,7 +8,8 @@ use nanoversion_core::generation::Generations;
 use nanoversion_core::{Canary, Config, FramedConfig, FramedStore, Hash, Namespace, Refusal, Repo, StoreError};
 use nanoversion_http::{Handler, Reply, Request, Response, Server, ServerConfig};
 use nanoversion_protocol::{
-    Auth, CombinerConfig, Gate, Limits, ObjectSource, Peers, RemoteConfig, RemoteRepo, RepoService, refusal_response, serve_objects,
+    Auth, CombinerConfig, Forward, Gate, Limits, ObjectSource, Peers, RemoteConfig, RemoteRepo, RepoService, refusal_response,
+    serve_objects,
 };
 use nanoversion_stores::address::Credentials;
 use nanoversion_stores::{AnyStore, Cached};
@@ -340,12 +341,13 @@ fn peers(list: &str, index: u64) -> Result<Peers, String> {
                 return Ok(None);
             }
             let remote = RemoteRepo::connect(url, config).map_err(|error| format!("peer {url}: {error:?}"))?;
-            Ok(Some(match &token {
+            let remote = match &token {
                 Some(token) => remote.with_token(token),
                 None => remote,
-            }))
+            };
+            Ok(Some(Box::new(remote) as Box<dyn Forward>))
         })
-        .collect::<Result<Vec<Option<RemoteRepo>>, String>>()?;
+        .collect::<Result<Vec<Option<Box<dyn Forward>>>, String>>()?;
     Ok(Peers { index, remotes })
 }
 
