@@ -83,8 +83,8 @@ impl RemoteRepo {
     }
 
     pub fn call(&self, method: &str, target: &str, body: &[u8]) -> Result<Vec<u8>, Refusal> {
-        let scheme = [(crate::ID_HEADER.to_string(), Hash::SCHEME.to_string())];
-        let response = self.client.request(method, target, &scheme, body).map_err(transport)?;
+        let scheme = [(crate::ID_HEADER, Hash::SCHEME)];
+        let response = self.client.request_headers(method, target, &scheme, body).map_err(transport)?;
         if let Some(theirs) = response.header(crate::ID_HEADER)
             && theirs != Hash::SCHEME
         {

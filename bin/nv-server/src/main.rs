@@ -1,5 +1,6 @@
 mod collect;
 mod mirror;
+mod pool;
 mod segments;
 mod tier;
 
@@ -13,6 +14,7 @@ use nanoversion_protocol::{
 };
 use nanoversion_stores::address::Credentials;
 use nanoversion_stores::{AnyStore, Cached};
+use pool::Pooled;
 use segments::SegmentCache;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,11 +22,11 @@ use tier::{Cache, Counters, MemoryCache, Tier};
 
 const USAGE: &str = "usage:
   nv-server serve --listen ADDR --store memory|dir:PATH|log:PATH|shards:URL|URL|s3://HOST/BUCKET|postgres://HOST/DB
-    [--workers N] [--server-mode events|threads] [--connections-max N] [--connections-pending N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
-    [--peers URL,URL,... --peer-index I: every serve process lists all of them in one order; a land for a ref
+    [--event-loops N] [--workers N] [--server-mode events|threads] [--connections-max N] [--connections-pending N] [--idle-timeout-ms N] [--sync-writes 1|0] [--log-index-entries-max N] [--land-combiner on|off] [--land-mailbox N] [--land-writers N]
+    [--peers URL,URL,... (--peer-index I | --advertise URL): every serve process lists all of them in one order; a land for a ref
      another one owns (FNV-1a of the ref name mod N) is forwarded to it, with NV_PEER_TOKEN] [--pool-connections N] [--store-cache-bytes N (default 1 GiB over postgres, s3 and shards, else 0)]
-  nv-server cache --listen ADDR --upstream URL --bytes-max N [--workers N]
-  nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--workers N]
+  nv-server cache --listen ADDR --upstream URL --bytes-max N [--event-loops N] [--workers N] [--idle-timeout-ms N]
+  nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--event-loops N] [--workers N] [--idle-timeout-ms N]
   nv-server keygen [--id ID]
   nv-server token --scope read|land|admin [--repo NAME] [--ttl-s N] [--refs PREFIX] [--subject S] [--key-id ID]
   serve also takes [--compress on|off]; cache and daemon take [--verify on|off] (default on for cache, off for daemon)
@@ -82,11 +84,32 @@ fn number(flags: &BTreeMap<String, String>, name: &str, default: u64) -> Result<
     }
 }
 
-fn server_config(flags: &BTreeMap<String, String>) -> Result<ServerConfig, String> {
+const EVENT_LOOPS_MIN: u64 = 1;
+const EVENT_LOOPS_MAX: u64 = 32;
+const WORKERS_LOCAL_MIN: u64 = 16;
+const WORKERS_LOCAL_MAX: u64 = 128;
+const WORKERS_REMOTE_MIN: u64 = 64;
+const WORKERS_REMOTE_MAX: u64 = 256;
+
+fn default_event_loops(cores: u64) -> u64 {
+    cores.clamp(EVENT_LOOPS_MIN, EVENT_LOOPS_MAX)
+}
+
+fn default_workers(cores: u64, remote: bool) -> u64 {
+    match remote {
+        true => (cores * 4).clamp(WORKERS_REMOTE_MIN, WORKERS_REMOTE_MAX),
+        false => cores.clamp(WORKERS_LOCAL_MIN, WORKERS_LOCAL_MAX),
+    }
+}
+
+fn server_config(flags: &BTreeMap<String, String>, remote: bool) -> Result<(ServerConfig, u64), String> {
+    let cores = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
     let mut config = ServerConfig::standard();
-    config.workers_count = number(flags, "workers", config.workers_count)?;
+    let event_loops = number(flags, "event-loops", default_event_loops(cores))?;
+    let workers_count = number(flags, "workers", default_workers(cores, remote))?;
     config.connections_pending_max = number(flags, "connections-pending", config.connections_pending_max)?;
     config.connections_max = number(flags, "connections-max", config.connections_max)?;
+    config.idle_timeout_ms = number(flags, "idle-timeout-ms", config.idle_timeout_ms)?;
     config.threads_per_connection = match flags.get("server-mode").map(String::as_str) {
         None | Some("events") => false,
         Some("threads") => true,
@@ -98,13 +121,25 @@ fn server_config(flags: &BTreeMap<String, String>) -> Result<ServerConfig, Strin
     if config.connections_pending_max == 0 {
         return Err("--connections-pending must be at least 1".to_string());
     }
-    if config.workers_count == 0 {
+    if config.idle_timeout_ms == 0 {
+        return Err("--idle-timeout-ms must be at least 1".to_string());
+    }
+    if event_loops == 0 {
+        return Err("--event-loops must be at least 1".to_string());
+    }
+    if workers_count == 0 {
         return Err("--workers must be at least 1".to_string());
     }
-    Ok(config)
+    let tls = flags.contains_key("tls-cert") || flags.contains_key("tls-key");
+    config.workers_count = match config.threads_per_connection || tls {
+        true => workers_count,
+        false => event_loops,
+    };
+    Ok((config, workers_count))
 }
 
 const LAND_WRITERS_REMOTE: u64 = 64;
+const LAND_MAILBOX_DEFAULT: u64 = 16_384;
 const STORE_CACHE_BYTES_DEFAULT: u64 = 1 << 30;
 const SEGMENT_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 
@@ -145,8 +180,9 @@ fn auth(flags: &BTreeMap<String, String>) -> Result<Option<Auth>, String> {
     }))
 }
 
-fn listen<H: Handler>(flags: &BTreeMap<String, String>, role: &str, handler: H) -> Result<(), String> {
-    let server = Server::bind(required(flags, "listen")?, server_config(flags)?).map_err(|error| format!("{error:?}"))?;
+fn listen<H: Handler>(flags: &BTreeMap<String, String>, role: &str, handler: H, remote: bool) -> Result<(), String> {
+    let (config, workers_count) = server_config(flags, remote)?;
+    let server = Server::bind(required(flags, "listen")?, config).map_err(|error| format!("{error:?}"))?;
     let address = server.local_addr().map_err(|error| format!("{error:?}"))?;
     let auth = auth(flags)?;
     let mode = match &auth {
@@ -157,13 +193,25 @@ fn listen<H: Handler>(flags: &BTreeMap<String, String>, role: &str, handler: H) 
         ),
         None => "no auth".to_string(),
     };
-    let gate = Arc::new(Gate::new(handler, auth, Limits::standard()));
     match (flags.get("tls-cert"), flags.get("tls-key")) {
-        (None, None) => {
-            eprintln!("nv-server {role} listening on http://{address} ({mode})");
+        (None, None) if !config.threads_per_connection => {
+            let pooled = Pooled::new(handler, workers_count, config.connections_pending_max)?;
+            let gate = Arc::new(Gate::new(pooled, auth, Limits::standard()));
+            eprintln!(
+                "nv-server {role} listening on http://{address} ({mode}, {} loops, {workers_count} workers)",
+                config.workers_count
+            );
             server.serve(gate).map_err(|error| format!("{error:?}"))
         }
-        (Some(certificate), Some(key)) => serve_tls(server, gate, certificate, key, role, &address, &mode),
+        (None, None) => {
+            let gate = Arc::new(Gate::new(handler, auth, Limits::standard()));
+            eprintln!("nv-server {role} listening on http://{address} ({mode}, {workers_count} threads)");
+            server.serve(gate).map_err(|error| format!("{error:?}"))
+        }
+        (Some(certificate), Some(key)) => {
+            let gate = Arc::new(Gate::new(handler, auth, Limits::standard()));
+            serve_tls(server, gate, certificate, key, role, &address, &mode)
+        }
         _ => Err("--tls-cert and --tls-key go together".to_string()),
     }
 }
@@ -301,7 +349,7 @@ fn serve(args: &[String]) -> Result<(), String> {
     let limits = Limits::standard();
     let mut service = RepoService::new(Repo::new(store, Config::standard()), limits);
     let mut combiner = CombinerConfig::standard();
-    combiner.mailbox_lands_max = number(&flags, "land-mailbox", combiner.mailbox_lands_max)?;
+    combiner.mailbox_lands_max = number(&flags, "land-mailbox", LAND_MAILBOX_DEFAULT)?;
     if combiner.mailbox_lands_max == 0 {
         return Err("--land-mailbox must be at least 1".to_string());
     }
@@ -313,23 +361,64 @@ fn serve(args: &[String]) -> Result<(), String> {
         Some(other) => return Err(format!("--land-combiner {other:?} is not on or off")),
     }
     if let Some(list) = flags.get("peers") {
-        service = service.with_peers(peers(list, number(&flags, "peer-index", u64::MAX)?)?);
+        service = service.with_peers(peers(list, &flags)?);
     }
     let handler = ServeHandler {
         service,
         counters: Counters::default(),
         limits,
     };
-    listen(&flags, "serve", handler)
+    listen(&flags, "serve", handler, remote)
 }
 
 const PEER_IDLE_CONNECTIONS_MAX: u64 = 1024;
 
-fn peers(list: &str, index: u64) -> Result<Peers, String> {
-    let urls: Vec<&str> = list.split(',').filter(|url| !url.is_empty()).collect();
-    if index as usize >= urls.len() {
-        return Err(format!("--peer-index is required and below the {} --peers", urls.len()));
+fn normalize_url(url: &str) -> &str {
+    url.trim_end_matches('/')
+}
+
+fn peer_index(urls: &[&str], flags: &BTreeMap<String, String>) -> Result<u64, String> {
+    if urls.is_empty() {
+        return Err("--peers must list at least one URL".to_string());
     }
+    let explicit = match flags.get("peer-index") {
+        Some(text) => Some(text.parse::<u64>().map_err(|_| format!("--peer-index {text:?} is not a number"))?),
+        None => None,
+    };
+    let advertised = match flags.get("advertise") {
+        Some(url) => {
+            let target = normalize_url(url);
+            let mut matches = urls
+                .iter()
+                .enumerate()
+                .filter_map(|(position, candidate)| (normalize_url(candidate) == target).then_some(position as u64));
+            let found = matches
+                .next()
+                .ok_or_else(|| format!("--advertise {url:?} did not match any entry in --peers"))?;
+            if matches.next().is_some() {
+                return Err(format!("--advertise {url:?} matched multiple entries in --peers"));
+            }
+            Some(found)
+        }
+        None => None,
+    };
+    let index = match (explicit, advertised) {
+        (Some(explicit), Some(advertised)) if explicit != advertised => {
+            return Err(format!("--peer-index {explicit} disagrees with --advertise index {advertised}"));
+        }
+        (Some(explicit), _) => explicit,
+        (None, Some(advertised)) => advertised,
+        (None, None) => return Err(format!("--peer-index or --advertise is required with {} --peers", urls.len())),
+    };
+    if index as usize >= urls.len() {
+        return Err(format!("--peer-index {index} must be below the {} --peers", urls.len()));
+    }
+    Ok(index)
+}
+
+fn peers(list: &str, flags: &BTreeMap<String, String>) -> Result<Peers, String> {
+    let urls: Vec<&str> = list.split(',').filter(|url| !url.is_empty()).collect();
+    let index = peer_index(&urls, flags)?;
     let mut config = RemoteConfig::standard();
     config.http.idle_connections_max = PEER_IDLE_CONNECTIONS_MAX;
     let token = environment("NV_PEER_TOKEN");
@@ -374,13 +463,13 @@ fn tier(args: &[String], on_disk: bool) -> Result<(), String> {
             tier: Tier::new(cache, upstream, verify),
             limits,
         };
-        listen(&flags, "daemon", handler)
+        listen(&flags, "daemon", handler, true)
     } else {
         let handler = TierHandler {
             tier: Tier::new(MemoryCache::new(bytes_max), upstream, verify),
             limits,
         };
-        listen(&flags, "cache", handler)
+        listen(&flags, "cache", handler, true)
     }
 }
 
@@ -487,6 +576,13 @@ process_rss_kb {}
     }
 
     fn handle_async(&self, request: Request, reply: Reply) {
+        if request.method == "GET" && request.path() == "/v1/health" {
+            return reply.send(
+                Response::new(200, b"ok".to_vec())
+                    .with_header("content-type", nanoversion_protocol::BINARY_TYPE)
+                    .with_header(nanoversion_protocol::ID_HEADER, Hash::SCHEME),
+            );
+        }
         let lands = request.method == "POST" && (request.path().starts_with("/v1/land/") || request.path() == "/v1/write");
         match lands {
             true => self.service.handle_async(request, reply),
