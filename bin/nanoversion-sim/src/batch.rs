@@ -1,6 +1,7 @@
 use crate::agent::{Phase, Work};
 use crate::check::{COST_FIXED_OPERATIONS, Cost};
 use crate::sim::{Checked, Invariant, MAIN, Sim};
+use nanoversion_core::combine::fast_prepare;
 use nanoversion_core::derived::DERIVED_ROOT_TREE;
 use nanoversion_core::{Hash, Namespace, ObjectStore, Prepare, RefStore};
 use nanoversion_protocol::Writers;
@@ -37,6 +38,23 @@ impl Sim {
     pub fn land_batched(&mut self, mut work: Work) -> Checked<Option<Work>> {
         let landing = work.landing.expect("committed before land");
         let before = self.head();
+        if self.log.trusted() && self.prng.chance(500) {
+            let snapshot = self.log.snapshot();
+            let (loaded, counts) = self.op(|repo| repo.changeset(&landing));
+            if let Ok(loaded) = loaded
+                && let Some(prepared) = fast_prepare(&snapshot, landing, &loaded, self.config.canary)
+            {
+                self.event(format!("fast-prepare '{}' onto {:?}", work.message, prepared.onto));
+                self.check_cost("fast-prepare", counts, Cost::change(1, 1, 1))?;
+                let bytes = loaded.encode();
+                let staged = [(Namespace::Changeset, landing, bytes.as_slice())];
+                let _ = self.op_lane(|lane| lane.store.put_many(&staged));
+                self.queue.push((work.message.clone(), prepared));
+                work.phase = Phase::Queued;
+                work.attempts = 0;
+                return Ok(Some(work));
+            }
+        }
         let (prepared, counts) = self.op(|repo| repo.land_prepare(MAIN, &landing));
         self.event(format!("prepare '{}': {prepared:?}", work.message));
         self.check_cost("prepare", counts, self.land_cost(&work, &before))?;
