@@ -12,6 +12,8 @@ mod wire;
 
 pub use client::{Client, ClientConfig};
 pub use conn::{Conn, OUTPUT_AHEAD_BYTES_MAX};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use poll::{Poller, Readiness, connect_nonblocking, take_socket_error};
 pub use server::{Handler, Reply, Server, ServerConfig, Session, serve_connection};
 pub use timed::{Clock, Pace, SystemClock, Timed, Transport};
 pub use wire::{BODY_RESERVE_BYTES_MAX, HttpCanary, HttpError, Limits, Request, Response, header};

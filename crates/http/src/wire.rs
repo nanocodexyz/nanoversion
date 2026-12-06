@@ -315,6 +315,98 @@ fn read_chunked<R: BufRead>(reader: &mut R, limits: &Limits) -> Result<Vec<u8>, 
     }
 }
 
+pub(crate) fn append_message_slices(out: &mut Vec<u8>, start: &str, headers: &[(&str, &str)], body: &[u8], length_header: bool) {
+    let extra = start.len() + 64 + headers.iter().map(|(name, value)| name.len() + value.len() + 4).sum::<usize>() + body.len();
+    out.reserve(extra);
+    out.extend_from_slice(start.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    let mut has_length = false;
+    for (name, value) in headers {
+        assert!(!name.contains(['\r', '\n', ':']), "header name is one token");
+        assert!(!value.contains(['\r', '\n']), "header value is one line");
+        if name.eq_ignore_ascii_case("content-length") {
+            has_length = true;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if length_header && !has_length {
+        out.extend_from_slice(b"content-length: ");
+        let mut digits = [0u8; 20];
+        let text = format_u64(body.len() as u64, &mut digits);
+        out.extend_from_slice(text);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+}
+
+pub(crate) fn append_message(
+    out: &mut Vec<u8>,
+    start: &str,
+    headers: &[(String, String)],
+    extra_header: Option<(&str, &str)>,
+    body: &[u8],
+    length_header: bool,
+) {
+    let extra = start.len()
+        + 64
+        + headers.iter().map(|(name, value)| name.len() + value.len() + 4).sum::<usize>()
+        + extra_header.map_or(0, |(name, value)| name.len() + value.len() + 4)
+        + body.len();
+    out.reserve(extra);
+    out.extend_from_slice(start.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    let mut has_length = false;
+    for (name, value) in headers {
+        assert!(!name.contains(['\r', '\n', ':']), "header name is one token");
+        assert!(!value.contains(['\r', '\n']), "header value is one line");
+        if name.eq_ignore_ascii_case("content-length") {
+            has_length = true;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if let Some((name, value)) = extra_header {
+        assert!(!name.contains(['\r', '\n', ':']), "header name is one token");
+        assert!(!value.contains(['\r', '\n']), "header value is one line");
+        if name.eq_ignore_ascii_case("content-length") {
+            has_length = true;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if length_header && !has_length {
+        out.extend_from_slice(b"content-length: ");
+        let mut digits = [0u8; 20];
+        let text = format_u64(body.len() as u64, &mut digits);
+        out.extend_from_slice(text);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+}
+
+fn format_u64(mut value: u64, buffer: &mut [u8; 20]) -> &[u8] {
+    if value == 0 {
+        buffer[19] = b'0';
+        return &buffer[19..];
+    }
+    let mut index = 20;
+    while value > 0 {
+        index -= 1;
+        buffer[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &buffer[index..]
+}
+
 pub fn write_message<W: Write>(
     writer: &mut W,
     start: &str,
@@ -322,22 +414,8 @@ pub fn write_message<W: Write>(
     body: &[u8],
     length_header: bool,
 ) -> Result<(), HttpError> {
-    let mut out = Vec::with_capacity(256 + body.len());
-    out.extend_from_slice(start.as_bytes());
-    out.extend_from_slice(b"\r\n");
-    for (name, value) in headers {
-        assert!(!name.contains(['\r', '\n', ':']), "header name is one token");
-        assert!(!value.contains(['\r', '\n']), "header value is one line");
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    if length_header && header(headers, "content-length").is_none() {
-        out.extend_from_slice(format!("content-length: {}\r\n", body.len()).as_bytes());
-    }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
+    let mut out = Vec::new();
+    append_message(&mut out, start, headers, None, body, length_header);
     writer.write_all(&out).map_err(|error| io_error("write", error))?;
     writer.flush().map_err(|error| io_error("flush", error))
 }

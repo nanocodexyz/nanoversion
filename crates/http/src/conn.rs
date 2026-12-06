@@ -1,5 +1,6 @@
 use crate::server::{Handler, ServerConfig, encode_response, error_response};
-use crate::wire::{Framing, HeadParser, HttpCanary, HttpError, Request, Response, body_full, framing, line_text, write_message};
+use crate::wire::{Framing, HeadParser, HttpCanary, HttpError, Request, Response, append_message, body_full, framing, line_text};
+use std::sync::Arc;
 
 pub const OUTPUT_AHEAD_BYTES_MAX: usize = 1024 * 1024;
 const COMPACT_BYTES_MIN: usize = 4096;
@@ -11,22 +12,24 @@ enum Chunked {
     Trailer { bytes_left: u64 },
 }
 
+struct HeadState {
+    start_ms: u64,
+    parser: HeadParser,
+    bytes_left: u64,
+}
+
+struct BodyState {
+    request: Request,
+    framing: Framing,
+    chunked: Chunked,
+    start_ms: u64,
+    bytes: u64,
+}
+
 enum Phase {
-    Idle {
-        since_ms: u64,
-    },
-    Head {
-        start_ms: u64,
-        parser: HeadParser,
-        bytes_left: u64,
-    },
-    Body {
-        request: Request,
-        framing: Framing,
-        chunked: Chunked,
-        start_ms: u64,
-        bytes: u64,
-    },
+    Idle { since_ms: u64 },
+    Head(Box<HeadState>),
+    Body(Box<BodyState>),
     Handling,
     Closing,
 }
@@ -39,7 +42,7 @@ enum Parsed {
 }
 
 pub struct Conn {
-    config: ServerConfig,
+    config: Arc<ServerConfig>,
     input: Vec<u8>,
     consumed: usize,
     output: Vec<u8>,
@@ -58,6 +61,10 @@ pub struct Conn {
 impl Conn {
     pub fn new(config: ServerConfig, now_ms: u64) -> Conn {
         config.check();
+        Conn::with_config(Arc::new(config), now_ms)
+    }
+
+    pub(crate) fn with_config(config: Arc<ServerConfig>, now_ms: u64) -> Conn {
         Conn {
             config,
             input: Vec::new(),
@@ -76,8 +83,26 @@ impl Conn {
         }
     }
 
+    pub fn buffer_capacity_bytes(&self) -> usize {
+        self.input.capacity() + self.output.capacity()
+    }
+
     fn unparsed(&self) -> usize {
         self.input.len() - self.consumed
+    }
+
+    fn release_input_if_empty(&mut self) {
+        if self.consumed == self.input.len() && self.input.capacity() > 0 {
+            self.input = Vec::new();
+            self.consumed = 0;
+        }
+    }
+
+    fn drop_input(&mut self) {
+        if self.input.capacity() > 0 {
+            self.input = Vec::new();
+        }
+        self.consumed = 0;
     }
 
     pub fn wants_input(&self) -> bool {
@@ -86,7 +111,7 @@ impl Conn {
         }
         match self.phase {
             Phase::Closing => false,
-            Phase::Head { .. } | Phase::Body { .. } => true,
+            Phase::Head(_) | Phase::Body(_) => true,
             Phase::Idle { .. } => self.unparsed() == 0 || (self.unparsed() as u64) < self.config.input_ahead_bytes_max,
             Phase::Handling => (self.unparsed() as u64) < self.config.input_ahead_bytes_max,
         }
@@ -115,6 +140,11 @@ impl Conn {
 
     pub fn abort(&mut self) {
         self.aborted = true;
+        self.drop_input();
+        if self.output.capacity() > 0 {
+            self.output = Vec::new();
+        }
+        self.written = 0;
     }
 
     pub fn output(&self) -> &[u8] {
@@ -127,7 +157,9 @@ impl Conn {
         self.write_bytes = self.write_bytes.saturating_add(count as u64);
         self.last_write_ms = now_ms;
         if self.written == self.output.len() {
-            self.output.clear();
+            if self.output.capacity() > 0 {
+                self.output = Vec::new();
+            }
             self.written = 0;
             if let Phase::Idle { since_ms } = &mut self.phase {
                 *since_ms = now_ms;
@@ -155,26 +187,28 @@ impl Conn {
                         return None;
                     }
                     if self.unparsed() == 0 {
+                        self.release_input_if_empty();
                         if self.input_ended {
                             self.phase = Phase::Closing;
                         }
                         return None;
                     }
-                    self.phase = Phase::Head {
+                    self.phase = Phase::Head(Box::new(HeadState {
                         start_ms: now_ms,
                         parser: HeadParser::default(),
                         bytes_left: self.config.limits.head_bytes_max,
-                    };
+                    }));
                     Parsed::Again
                 }
-                Phase::Head { .. } => self.parse_head(handler, now_ms),
-                Phase::Body { .. } => self.parse_body(),
+                Phase::Head(_) => self.parse_head(handler, now_ms),
+                Phase::Body(_) => self.parse_body(),
             };
             match parsed {
                 Parsed::Again => {}
                 Parsed::Wait => {
                     if self.input_ended {
                         self.phase = Phase::Closing;
+                        self.drop_input();
                     }
                     return None;
                 }
@@ -190,6 +224,7 @@ impl Conn {
                             .header("connection")
                             .is_some_and(|value| value.eq_ignore_ascii_case("close"));
                     self.phase = Phase::Handling;
+                    self.release_input_if_empty();
                     return Some(request);
                 }
             }
@@ -199,14 +234,14 @@ impl Conn {
     fn parse_head<H: Handler + ?Sized>(&mut self, handler: &H, now_ms: u64) -> Parsed {
         let limits = self.config.limits;
         let head = {
-            let Phase::Head { parser, bytes_left, .. } = &mut self.phase else {
+            let Phase::Head(state) = &mut self.phase else {
                 unreachable!("parse_head outside a head");
             };
             loop {
                 let available = &self.input[self.consumed..];
-                let window = available.len().min(*bytes_left as usize);
+                let window = available.len().min(state.bytes_left as usize);
                 let Some(end) = available[..window].iter().position(|byte| *byte == b'\n') else {
-                    if available.len() as u64 >= *bytes_left {
+                    if available.len() as u64 >= state.bytes_left {
                         return Parsed::Failed(HttpError::Full {
                             bound: "head_bytes_max",
                             value: limits.head_bytes_max,
@@ -214,8 +249,8 @@ impl Conn {
                     }
                     return Parsed::Wait;
                 };
-                *bytes_left -= end as u64 + 1;
-                let result = parser.line(&available[..=end], &limits);
+                state.bytes_left -= end as u64 + 1;
+                let result = state.parser.line(&available[..=end], &limits);
                 self.consumed += end + 1;
                 match result {
                     Err(error) => return Parsed::Failed(error),
@@ -244,6 +279,7 @@ impl Conn {
         if let Some(response) = handler.admit(&request) {
             self.push_response(response, true, now_ms);
             self.phase = Phase::Closing;
+            self.drop_input();
             return Parsed::Wait;
         }
         if request
@@ -251,7 +287,7 @@ impl Conn {
             .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
         {
             self.start_output(now_ms);
-            write_message(&mut self.output, "HTTP/1.1 100 Continue", &[], &[], false).expect("writes to memory");
+            append_message(&mut self.output, "HTTP/1.1 100 Continue", &[], None, &[], false);
         }
         let chunked = match body_framing {
             Framing::Empty => return Parsed::Ready(request),
@@ -262,44 +298,37 @@ impl Conn {
             },
             Framing::UntilClose => unreachable!("requests never frame until close"),
         };
-        self.phase = Phase::Body {
+        self.phase = Phase::Body(Box::new(BodyState {
             request,
             framing: body_framing,
             chunked,
             start_ms: now_ms,
             bytes: 0,
-        };
+        }));
         Parsed::Again
     }
 
     fn parse_body(&mut self) -> Parsed {
         let limits = self.config.limits;
-        let Phase::Body {
-            request,
-            framing,
-            chunked,
-            bytes,
-            ..
-        } = &mut self.phase
-        else {
+        let Phase::Body(state) = &mut self.phase else {
             unreachable!("parse_body outside a body");
         };
         loop {
             let available = &self.input[self.consumed..];
-            match chunked {
+            match &mut state.chunked {
                 Chunked::Data { remaining } => {
                     let take = (*remaining).min(available.len() as u64) as usize;
-                    request.body.extend_from_slice(&available[..take]);
+                    state.request.body.extend_from_slice(&available[..take]);
                     self.consumed += take;
-                    *bytes += take as u64;
+                    state.bytes += take as u64;
                     *remaining -= take as u64;
                     if *remaining > 0 {
                         return Parsed::Wait;
                     }
-                    if *framing != Framing::Chunked {
-                        return Parsed::Ready(std::mem::replace(request, empty_request()));
+                    if state.framing != Framing::Chunked {
+                        return Parsed::Ready(std::mem::replace(&mut state.request, empty_request()));
                     }
-                    *chunked = Chunked::Crlf;
+                    state.chunked = Chunked::Crlf;
                 }
                 Chunked::Crlf => {
                     if available.len() < 2 {
@@ -309,8 +338,8 @@ impl Conn {
                         return Parsed::Failed(HttpError::Malformed { what: "chunk terminator" });
                     }
                     self.consumed += 2;
-                    *bytes += 2;
-                    *chunked = Chunked::Size {
+                    state.bytes += 2;
+                    state.chunked = Chunked::Size {
                         bytes_left: limits.head_bytes_max,
                     };
                 }
@@ -332,10 +361,10 @@ impl Conn {
                         Err(error) => return Parsed::Failed(error),
                     };
                     self.consumed += end + 1;
-                    *bytes += end as u64 + 1;
-                    if matches!(chunked, Chunked::Trailer { .. }) {
+                    state.bytes += end as u64 + 1;
+                    if matches!(state.chunked, Chunked::Trailer { .. }) {
                         if text.is_empty() {
-                            return Parsed::Ready(std::mem::replace(request, empty_request()));
+                            return Parsed::Ready(std::mem::replace(&mut state.request, empty_request()));
                         }
                         continue;
                     }
@@ -344,13 +373,13 @@ impl Conn {
                         return Parsed::Failed(HttpError::Malformed { what: "chunk size" });
                     };
                     if size == 0 {
-                        *chunked = Chunked::Trailer { bytes_left: left };
+                        state.chunked = Chunked::Trailer { bytes_left: left };
                         continue;
                     }
-                    if request.body.len() as u64 + size > limits.body_bytes_max && limits.canary != HttpCanary::ChunkedSkipsBodyMax {
+                    if state.request.body.len() as u64 + size > limits.body_bytes_max && limits.canary != HttpCanary::ChunkedSkipsBodyMax {
                         return Parsed::Failed(body_full(&limits));
                     }
-                    *chunked = Chunked::Data { remaining: size };
+                    state.chunked = Chunked::Data { remaining: size };
                 }
             }
         }
@@ -364,8 +393,14 @@ impl Conn {
             self.consumed = self.input.len();
         }
         self.phase = match close {
-            true => Phase::Closing,
-            false => Phase::Idle { since_ms: now_ms },
+            true => {
+                self.drop_input();
+                Phase::Closing
+            }
+            false => {
+                self.release_input_if_empty();
+                Phase::Idle { since_ms: now_ms }
+            }
         };
     }
 
@@ -374,6 +409,7 @@ impl Conn {
             self.push_response(response, true, now_ms);
         }
         self.phase = Phase::Closing;
+        self.drop_input();
     }
 
     fn start_output(&mut self, now_ms: u64) {
@@ -399,16 +435,20 @@ impl Conn {
                 since_ms.saturating_add(config.read_timeout_ms),
                 (since_ms.saturating_add(config.idle_timeout_ms), "idle_timeout_ms"),
             ),
-            Phase::Head { start_ms, .. } => (
+            Phase::Head(state) => (
                 self.last_read_ms.saturating_add(config.read_timeout_ms),
-                (start_ms.saturating_add(config.head_deadline_ms), "head_deadline_ms"),
+                (state.start_ms.saturating_add(config.head_deadline_ms), "head_deadline_ms"),
             ),
-            Phase::Body { start_ms, bytes, .. } => {
-                let earned_ms = bytes.saturating_mul(1000).checked_div(config.body_bytes_per_s_min).unwrap_or(0);
+            Phase::Body(state) => {
+                let earned_ms = state
+                    .bytes
+                    .saturating_mul(1000)
+                    .checked_div(config.body_bytes_per_s_min)
+                    .unwrap_or(0);
                 (
                     self.last_read_ms.saturating_add(config.read_timeout_ms),
                     (
-                        start_ms.saturating_add(config.body_grace_ms).saturating_add(earned_ms),
+                        state.start_ms.saturating_add(config.body_grace_ms).saturating_add(earned_ms),
                         "body_bytes_per_s_min",
                     ),
                 )
@@ -456,7 +496,7 @@ impl Conn {
 
     pub fn tick(&mut self, now_ms: u64) {
         if self.write_deadline().is_some_and(|deadline_ms| deadline_ms <= now_ms) {
-            self.aborted = true;
+            self.abort();
             return;
         }
         let Some((deadline_ms, bound)) = self.read_deadline() else {
@@ -473,7 +513,10 @@ impl Conn {
                 };
                 self.fail(&error, now_ms);
             }
-            _ => self.phase = Phase::Closing,
+            _ => {
+                self.phase = Phase::Closing;
+                self.drop_input();
+            }
         }
     }
 }

@@ -1,5 +1,5 @@
 use crate::timed::{Clock, SystemClock, Timed, Transport};
-use crate::wire::{HttpError, Limits, Request, Response, framing, io_error, read_body, read_head, write_message};
+use crate::wire::{HttpError, Limits, Request, Response, append_message, framing, io_error, read_body, read_head, write_message};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{TrySendError, sync_channel};
@@ -74,11 +74,11 @@ impl ServerConfig {
             limits: Limits::standard(),
             workers_count: 64,
             threads_per_connection: false,
-            connections_max: 1 << 17,
+            connections_max: 1 << 20,
             input_ahead_bytes_max: 64 * 1024,
             accept_queue_max: 65_535,
-            connections_pending_max: 1024,
-            requests_per_connection_max: 100_000,
+            connections_pending_max: 65_536,
+            requests_per_connection_max: 10_000_000,
             read_timeout_ms: 10_000,
             write_timeout_ms: 10_000,
             idle_timeout_ms: 15_000,
@@ -131,12 +131,42 @@ pub struct Server {
     config: ServerConfig,
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn bind_listener(address: &str, config: &ServerConfig) -> Result<TcpListener, HttpError> {
+    use std::net::ToSocketAddrs;
+    if !config.threads_per_connection {
+        let addresses = address.to_socket_addrs().map_err(|error| HttpError::Address {
+            what: format!("bind {address}: {error}"),
+        })?;
+        let mut last = None;
+        for addr in addresses {
+            match crate::poll::bind_reuseport(addr, config.accept_queue_max, false) {
+                Ok(listener) => return Ok(listener),
+                Err(error) => last = Some(error),
+            }
+        }
+        if let Some(error) = last {
+            return Err(HttpError::Address {
+                what: format!("bind {address}: {error}"),
+            });
+        }
+    }
+    TcpListener::bind(address).map_err(|error| HttpError::Address {
+        what: format!("bind {address}: {error}"),
+    })
+}
+
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn bind_listener(address: &str, _config: &ServerConfig) -> Result<TcpListener, HttpError> {
+    TcpListener::bind(address).map_err(|error| HttpError::Address {
+        what: format!("bind {address}: {error}"),
+    })
+}
+
 impl Server {
     pub fn bind(address: &str, config: ServerConfig) -> Result<Server, HttpError> {
         config.check();
-        let listener = TcpListener::bind(address).map_err(|error| HttpError::Address {
-            what: format!("bind {address}: {error}"),
-        })?;
+        let listener = bind_listener(address, &config)?;
         Ok(Server { listener, config })
     }
 
@@ -271,12 +301,10 @@ fn respond<S: Session>(reader: &mut BufReader<S>, config: &ServerConfig, respons
     session.flush().map_err(|error| io_error("flush", error))
 }
 
-pub(crate) fn encode_response(out: &mut Vec<u8>, mut response: Response, close: bool) {
-    if close {
-        response.headers.push(("connection".to_string(), "close".to_string()));
-    }
+pub(crate) fn encode_response(out: &mut Vec<u8>, response: Response, close: bool) {
+    let extra = close.then_some(("connection", "close"));
     let start = format!("HTTP/1.1 {} {}", response.status, reason(response.status));
-    write_message(out, &start, &response.headers, &response.body, true).expect("writes to memory");
+    append_message(out, &start, &response.headers, extra, &response.body, true);
 }
 
 enum Incoming {

@@ -1,7 +1,7 @@
 use crate::tls::{Roots, Stream};
-use crate::wire::{Framing, HttpError, Limits, Response, framing, header, io_error, read_body, read_head, write_message};
-use std::io::BufReader;
-use std::net::{TcpStream, ToSocketAddrs};
+use crate::wire::{Framing, HttpError, Limits, Response, append_message_slices, framing, header, io_error, read_body, read_head};
+use std::io::{BufReader, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ impl ClientConfig {
 
 pub struct Client {
     authority: String,
+    direct_addr: Option<SocketAddr>,
     tls_host: Option<String>,
     proxy: Option<crate::proxy::Proxy>,
     base_path: String,
@@ -73,8 +74,11 @@ impl Client {
             });
         }
         let proxy = crate::proxy::from_environment(&host, tls)?;
+        let dial = proxy.as_ref().map_or(authority.as_str(), |proxy| proxy.authority.as_str());
+        let direct_addr = dial.parse::<SocketAddr>().ok();
         Ok(Client {
             authority,
+            direct_addr,
             proxy,
             tls_host: tls.then_some(host),
             base_path: base_path.to_string(),
@@ -103,14 +107,19 @@ impl Client {
     }
 
     pub fn get(&self, target: &str) -> Result<Response, HttpError> {
-        self.request("GET", target, &[], &[])
+        self.request_headers("GET", target, &[], &[])
     }
 
     pub fn post(&self, target: &str, body: &[u8]) -> Result<Response, HttpError> {
-        self.request("POST", target, &[], body)
+        self.request_headers("POST", target, &[], body)
     }
 
     pub fn request(&self, method: &str, target: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, HttpError> {
+        let borrowed: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        self.request_headers(method, target, &borrowed, body)
+    }
+
+    pub fn request_headers(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, HttpError> {
         assert!(target.starts_with('/'), "target is absolute");
         let pooled = self.idle.lock().expect("client pool lock").pop();
         let reused = pooled.is_some();
@@ -143,7 +152,30 @@ impl Client {
         }
     }
 
+    fn connect_one(&self, address: &SocketAddr) -> Result<BufReader<Stream>, HttpError> {
+        let mut stream = TcpStream::connect_timeout(address, Duration::from_millis(self.config.connect_timeout_ms))
+            .map_err(|error| io_error("connect", error))?;
+        let read = Some(Duration::from_millis(self.config.read_timeout_ms));
+        let write = Some(Duration::from_millis(self.config.write_timeout_ms));
+        stream.set_read_timeout(read).map_err(|error| io_error("set read timeout", error))?;
+        stream
+            .set_write_timeout(write)
+            .map_err(|error| io_error("set write timeout", error))?;
+        stream.set_nodelay(true).map_err(|error| io_error("set nodelay", error))?;
+        if self.proxy.is_some() && self.tls_host.is_some() {
+            crate::proxy::tunnel(&mut stream, &self.authority, &self.config.limits)?;
+        }
+        let stream = match &self.tls_host {
+            Some(host) => crate::tls::connect(stream, host, &Roots::Default)?,
+            None => Stream::Plain(stream),
+        };
+        Ok(BufReader::new(stream))
+    }
+
     fn connect(&self) -> Result<BufReader<Stream>, HttpError> {
+        if let Some(address) = &self.direct_addr {
+            return self.connect_one(address);
+        }
         let dial = self
             .proxy
             .as_ref()
@@ -155,25 +187,9 @@ impl Client {
             what: format!("no address for {dial}"),
         };
         for address in addresses {
-            match TcpStream::connect_timeout(&address, Duration::from_millis(self.config.connect_timeout_ms)) {
-                Ok(mut stream) => {
-                    let read = Some(Duration::from_millis(self.config.read_timeout_ms));
-                    let write = Some(Duration::from_millis(self.config.write_timeout_ms));
-                    stream.set_read_timeout(read).map_err(|error| io_error("set read timeout", error))?;
-                    stream
-                        .set_write_timeout(write)
-                        .map_err(|error| io_error("set write timeout", error))?;
-                    stream.set_nodelay(true).map_err(|error| io_error("set nodelay", error))?;
-                    if self.proxy.is_some() && self.tls_host.is_some() {
-                        crate::proxy::tunnel(&mut stream, &self.authority, &self.config.limits)?;
-                    }
-                    let stream = match &self.tls_host {
-                        Some(host) => crate::tls::connect(stream, host, &Roots::Default)?,
-                        None => Stream::Plain(stream),
-                    };
-                    return Ok(BufReader::new(stream));
-                }
-                Err(error) => last = io_error("connect", error),
+            match self.connect_one(&address) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = error,
             }
         }
         Err(last)
@@ -184,7 +200,7 @@ impl Client {
         connection: &mut BufReader<Stream>,
         method: &str,
         target: &str,
-        headers: &[(String, String)],
+        headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<(Response, bool), Failure> {
         let limits = &self.config.limits;
@@ -197,14 +213,14 @@ impl Client {
                 stale: false,
             });
         }
-        let mut all = Vec::with_capacity(headers.len() + 2);
-        if header(headers, "host").is_none() {
-            all.push(("host".to_string(), self.authority.clone()));
+        let mut all: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 2);
+        if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
+            all.push(("host", self.authority.as_str()));
         }
         if let Some(value) = &self.authorization
-            && header(headers, "authorization").is_none()
+            && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         {
-            all.push(("authorization".to_string(), value.clone()));
+            all.push(("authorization", value.as_str()));
         }
         all.extend_from_slice(headers);
         let start = match (&self.proxy, &self.tls_host) {
@@ -212,7 +228,13 @@ impl Client {
             _ => format!("{method} {}{target} HTTP/1.1", self.base_path),
         };
         let length_header = !body.is_empty() || method == "POST" || method == "PUT";
-        write_message(connection.get_mut(), &start, &all, body, length_header).map_err(|error| Failure { error, stale: true })?;
+        let mut out = Vec::new();
+        append_message_slices(&mut out, &start, &all, body, length_header);
+        let writer = connection.get_mut();
+        writer.write_all(&out).and_then(|()| writer.flush()).map_err(|error| Failure {
+            error: io_error("write", error),
+            stale: true,
+        })?;
         self.read_response(connection, method == "HEAD")
     }
 
