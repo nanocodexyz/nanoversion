@@ -85,6 +85,7 @@ fn server_config(flags: &BTreeMap<String, String>) -> Result<ServerConfig, Strin
     Ok(config)
 }
 
+const LAND_WRITERS_REMOTE: u64 = 64;
 const STORE_CACHE_BYTES_DEFAULT: u64 = 1 << 30;
 const SEGMENT_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
 
@@ -271,7 +272,7 @@ fn serve(args: &[String]) -> Result<(), String> {
         return Err("--land-mailbox must be at least 1".to_string());
     }
     let cores = std::thread::available_parallelism().map_or(1, |count| count.get() as u64);
-    combiner.writers_count = number(&flags, "land-writers", cores)?;
+    combiner.writers_count = number(&flags, "land-writers", if remote { LAND_WRITERS_REMOTE } else { cores })?;
     match flags.get("land-combiner").map(String::as_str) {
         None | Some("on") => service = service.with_combiner(combiner),
         Some("off") => {}

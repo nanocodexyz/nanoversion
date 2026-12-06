@@ -2,7 +2,7 @@ use crate::address::PostgresAddress;
 use crate::wire::{Connection, Outcome, Param, PostgresError};
 use crate::{Config, check_ref_name};
 use nanoversion_core::{Hash, Namespace, ObjectStore, RefStore, StoreError};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS nv_object (namespace text NOT NULL, key bytea NOT NULL, bytes bytea NOT NULL, \
@@ -17,11 +17,35 @@ const CREATE_SQL: &str = "INSERT INTO nv_ref (name, hash) VALUES ($1, $2) ON CON
 const UPDATE_SQL: &str = "UPDATE nv_ref SET hash = $3 WHERE name = $1 AND hash = $2";
 const LIST_SQL: &str = "SELECT name, hash FROM nv_ref WHERE starts_with(name, $1) ORDER BY name COLLATE \"C\" LIMIT $2";
 
+pub const PUT_BATCH_ROWS_MAX: usize = 256;
+pub const PUT_BATCH_BYTES_MAX: usize = 8 << 20;
+pub const PUT_LEADERS_MAX: u32 = 4;
+
 pub struct PostgresStore {
     address: PostgresAddress,
     config: Config,
     pool: Mutex<Pool>,
     available: Condvar,
+    group: Mutex<Group>,
+}
+
+#[derive(Default)]
+struct Slot {
+    result: Mutex<Option<Result<(), StoreError>>>,
+    done: Condvar,
+}
+
+struct Queued {
+    namespace: Namespace,
+    key: Hash,
+    bytes: Vec<u8>,
+    slot: Arc<Slot>,
+}
+
+#[derive(Default)]
+struct Group {
+    queue: Vec<Queued>,
+    leaders: u32,
 }
 
 struct Pool {
@@ -74,7 +98,113 @@ impl PostgresStore {
                 open: 1,
             }),
             available: Condvar::new(),
+            group: Mutex::new(Group::default()),
         })
+    }
+
+    fn put_grouped(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+        let slot = Arc::new(Slot::default());
+        let lead = {
+            let mut group = self.group.lock().expect("postgres group lock");
+            group.queue.push(Queued {
+                namespace,
+                key: *key,
+                bytes: bytes.to_vec(),
+                slot: Arc::clone(&slot),
+            });
+            let lead = group.leaders < PUT_LEADERS_MAX;
+            if lead {
+                group.leaders += 1;
+            }
+            lead
+        };
+        if lead {
+            self.lead();
+        }
+        let mut result = slot.result.lock().expect("postgres slot lock");
+        while result.is_none() {
+            result = slot.done.wait(result).expect("postgres slot lock");
+        }
+        result.take().expect("slot answered")
+    }
+
+    fn lead(&self) {
+        loop {
+            let batch = {
+                let mut group = self.group.lock().expect("postgres group lock");
+                if group.queue.is_empty() {
+                    group.leaders -= 1;
+                    return;
+                }
+                let mut bytes_total = 0usize;
+                let mut take = 0usize;
+                for queued in &group.queue {
+                    if take == PUT_BATCH_ROWS_MAX || (take > 0 && bytes_total + queued.bytes.len() > PUT_BATCH_BYTES_MAX) {
+                        break;
+                    }
+                    bytes_total += queued.bytes.len();
+                    take += 1;
+                }
+                group.queue.drain(..take).collect::<Vec<Queued>>()
+            };
+            let results = self.insert_batch(&batch);
+            for (queued, result) in batch.iter().zip(results) {
+                *queued.slot.result.lock().expect("postgres slot lock") = Some(result);
+                queued.slot.done.notify_one();
+            }
+        }
+    }
+
+    fn insert_batch(&self, batch: &[Queued]) -> Vec<Result<(), StoreError>> {
+        assert!(!batch.is_empty() && batch.len() <= PUT_BATCH_ROWS_MAX);
+        let failed = |error: StoreError| batch.iter().map(|_| Err(error.clone())).collect();
+        let mut lease = match self.acquire() {
+            Ok(lease) => lease,
+            Err(error) => return failed(error),
+        };
+        let prefixes: Vec<String> = batch.iter().map(|queued| queued.namespace.prefix()).collect();
+        let mut sql = String::from("INSERT INTO nv_object (namespace, key, bytes) VALUES ");
+        let mut params: Vec<Param> = Vec::with_capacity(batch.len() * 3);
+        for (index, queued) in batch.iter().enumerate() {
+            if index > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("(${}, ${}, ${})", index * 3 + 1, index * 3 + 2, index * 3 + 3));
+            params.push(Param::Text(&prefixes[index]));
+            params.push(Param::Bytes(&queued.key.0));
+            params.push(Param::Bytes(&queued.bytes));
+        }
+        sql.push_str(" ON CONFLICT DO NOTHING RETURNING namespace, key");
+        let outcome = match lease.query(&sql, &params, batch.len() as u64) {
+            Ok(outcome) => outcome,
+            Err(error) => return failed(error),
+        };
+        let mut inserted: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(outcome.rows.len());
+        for row in outcome.rows {
+            let mut columns = row.into_iter();
+            if let (Some(Some(namespace)), Some(Some(key))) = (columns.next(), columns.next()) {
+                inserted.push((namespace, key));
+            }
+        }
+        batch
+            .iter()
+            .zip(&prefixes)
+            .map(|(queued, prefix)| {
+                if inserted
+                    .iter()
+                    .any(|(namespace, key)| namespace == prefix.as_bytes() && key[..] == queued.key.0[..])
+                {
+                    return Ok(());
+                }
+                match self.read_object(&mut lease, queued.namespace, &queued.key)? {
+                    Some(existing) if existing == queued.bytes => Ok(()),
+                    _ => Err(StoreError::Corrupt {
+                        namespace: queued.namespace,
+                        key: queued.key,
+                    }),
+                }
+            })
+            .collect()
     }
 
     fn acquire(&self) -> Result<Lease<'_>, StoreError> {
@@ -137,6 +267,9 @@ impl PostgresStore {
 
 impl ObjectStore for PostgresStore {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+        if bytes.len() <= PUT_BATCH_BYTES_MAX {
+            return self.put_grouped(namespace, key, bytes);
+        }
         let mut lease = self.acquire()?;
         let prefix = namespace.prefix();
         let outcome = lease.query(PUT_SQL, &[Param::Text(&prefix), Param::Bytes(&key.0), Param::Bytes(bytes)], 0)?;
