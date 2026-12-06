@@ -9,6 +9,14 @@ on:
         description: nanoversion-bench arguments (empty runs the nightly set)
         required: false
         default: ""
+      edge_agents:
+        description: concurrent agents for live edge benchmark
+        required: false
+        default: "32"
+      edge_lands:
+        description: lands per agent for live edge benchmark
+        required: false
+        default: "10"
 
 concurrency:
   group: bench
@@ -59,10 +67,204 @@ jobs:
           ulimit -n 65536 || true
           read -r -a args <<< "${ARGS:-$NIGHTLY_ARGS}"
           target/release/nanoversion-bench "${args[@]}" --work "$RUNNER_TEMP/nanoversion-bench" > output/bench.md 2> output/bench.log
-          cat output/bench.md >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Native Core Benchmark"
+            echo ""
+            cat output/bench.md
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: bench-${{ github.sha }}
           path: output/
+          retention-days: 90
+
+  postgres-fleet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: nv
+          POSTGRES_PASSWORD: nv-bench-ci-password
+          POSTGRES_DB: nv
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size=512m
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: bench-pg-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            bench-pg-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            bench-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            bench-pg-${{ runner.os }}-
+      - name: Build
+        run: cargo build --release -p nanoversion-bench -p nv-server
+      - name: Raise connection limits
+        run: sudo sysctl -w net.core.somaxconn=8192 net.ipv4.tcp_max_syn_backlog=16384
+      - name: Postgres fleet benchmark
+        env:
+          PGPASSWORD: nv-bench-ci-password
+        run: |
+          mkdir -p output
+          ulimit -n 65536 || true
+          target/release/nanoversion-bench \
+            --markdown --sections fleet \
+            --fleet-store "postgres://nv@127.0.0.1:5432/nv?sslmode=disable" \
+            --files 10000 --history 1000 --seconds 3 \
+            --fleet-servers 1,2,4 --fleet-agents 32,128 \
+            --fleet-workloads hot,team,reads \
+            --fleet-server-args "--pool-connections 16" \
+            --work "$RUNNER_TEMP/nanoversion-fleet" \
+            > output/postgres-fleet.md 2> output/postgres-fleet.log
+          {
+            echo "## Native Postgres Fleet Benchmark"
+            echo ""
+            cat output/postgres-fleet.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-postgres-fleet-${{ github.sha }}
+          path: output/
+          retention-days: 90
+
+  live-edge:
+    if: ${{ vars.NV_LIVE_EDGE_URL != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: workers/package-lock.json
+      - name: Install workers dependencies and bundle load driver
+        run: |
+          cd workers
+          npm ci --no-audit --no-fund
+          npx esbuild bench/load.ts --bundle --platform=node --format=esm --outfile=build/load.mjs --log-level=warning
+      - name: Run live edge load tests
+        env:
+          NV_LIVE_EDGE_URL: ${{ vars.NV_LIVE_EDGE_URL }}
+          NV_TOKEN: ${{ secrets.NV_TOKEN }}
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          EDGE_AGENTS: ${{ github.event.inputs.edge_agents || '32' }}
+          EDGE_LANDS: ${{ github.event.inputs.edge_lands || '10' }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          mkdir -p output
+          BASE_URL="${NV_LIVE_EDGE_URL%/}"
+          REPO_URL="${BASE_URL}/nightly-${RUN_ID}"
+          node workers/build/load.mjs \
+            --url "$REPO_URL" \
+            --ref "hot-${RUN_ID}" \
+            --refs 1 \
+            --agents "$EDGE_AGENTS" \
+            --lands "$EDGE_LANDS" \
+            --seed-files 200 \
+            --checkouts 20 \
+            --checkout-parallel 8 \
+            --checkout-mode pack \
+            --settle-ms 2000 \
+            > output/raw-hot.json
+          node workers/build/load.mjs \
+            --url "$REPO_URL" \
+            --ref "lanes-${RUN_ID}" \
+            --refs 4 \
+            --agents "$EDGE_AGENTS" \
+            --lands "$EDGE_LANDS" \
+            --seed-files 200 \
+            --checkouts 20 \
+            --checkout-parallel 8 \
+            --checkout-mode pack \
+            --settle-ms 2000 \
+            > output/raw-lanes.json
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const scenarios = [
+            { label: "Hot ref (1 ref)", file: "output/raw-hot.json", out: "output/edge-hot.json" },
+            { label: "Multi-lane (4 refs)", file: "output/raw-lanes.json", out: "output/edge-lanes.json" },
+          ];
+          const writeRows = [];
+          const readRows = [];
+          for (const item of scenarios) {
+            const data = JSON.parse(fs.readFileSync(item.file, "utf8"));
+            delete data.url;
+            delete data.analytics;
+            fs.writeFileSync(item.out, JSON.stringify(data, null, 2) + "\n");
+            const est = data.estimatedUsdPerMillionLands || {};
+            const usdPerM = (
+              (est.workers || 0) +
+              (est.durableObjectRequests || 0) +
+              (est.r2ClassA || 0) +
+              (est.r2ClassB || 0) +
+              (est.sqliteRows || 0)
+            ).toFixed(2);
+            const lat = data.writeLatencyMs || {};
+            const doStats = data.durableObject || {};
+            const cost = data.costCountsPerLand || {};
+            writeRows.push(
+              "| " + item.label + " | " + data.agents + " | " + data.refs + " | " + data.landed + "/" + data.lands +
+              " | " + data.landsPerSecond + " | " + lat.p50 + " / " + lat.p90 + " / " + lat.p99 +
+              " | " + doStats.callsPerBatch + " | " + cost.r2ClassA + " / " + cost.r2ClassB + " | $" + usdPerM + " |"
+            );
+            const co = data.checkout || {};
+            const coLat = co.latencyMs || {};
+            const edgeHit = ((co.edgeCacheHitRate || 0) * 100).toFixed(1) + "%";
+            const anyHit = ((co.anyCacheHitRate || 0) * 100).toFixed(1) + "%";
+            readRows.push(
+              "| " + item.label + " | " + co.mode + " | " + co.filesEach + " | " + co.checkoutsPerSecond +
+              " | " + co.filesPerSecond + " | " + co.megabytesPerSecond +
+              " | " + coLat.p50 + " / " + coLat.p99 + " | " + edgeHit + " / " + anyHit + " |"
+            );
+          }
+          fs.unlinkSync("output/raw-hot.json");
+          fs.unlinkSync("output/raw-lanes.json");
+          const summary = [
+            "## Live Edge Scoreboard",
+            "",
+            "### Writes",
+            "",
+            "| Scenario | Agents | Refs | Landed | Lands/s | Write p50 / p90 / p99 (ms) | DO calls/batch | R2 A / B per land | Est. $/1M lands |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ...writeRows,
+            "",
+            "### Checkouts",
+            "",
+            "| Scenario | Mode | Files | Checkouts/s | Files/s | MB/s | Checkout p50 / p99 (ms) | Edge / Any cache hit |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ...readRows,
+            "",
+          ].join("\n");
+          fs.writeFileSync("output/edge-summary.md", summary);
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+          NODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-live-edge-${{ github.sha }}
+          path: |
+            output/edge-hot.json
+            output/edge-lanes.json
+            output/edge-summary.md
           retention-days: 90
