@@ -22,6 +22,12 @@ impl Hash {
         Hash(blake3::hash(bytes))
     }
 
+    pub fn of_many(inputs: &[&[u8]]) -> Vec<Hash> {
+        let mut out = vec![[0u8; 32]; inputs.len()];
+        blake3::hash_many(inputs, &mut out);
+        out.into_iter().map(Hash).collect()
+    }
+
     pub fn to_hex(&self) -> String {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(64);

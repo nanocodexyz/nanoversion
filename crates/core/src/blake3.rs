@@ -68,6 +68,19 @@ pub fn hash(input: &[u8]) -> [u8; OUT_BYTES] {
     lanes::block(&message, 0, PARENT | ROOT)
 }
 
+pub fn hash_many(inputs: &[&[u8]], out: &mut [[u8; OUT_BYTES]]) {
+    assert_eq!(inputs.len(), out.len());
+    assert!(inputs.len() <= u32::MAX as usize);
+    let mut order = Vec::with_capacity(inputs.len());
+    for (index, input) in inputs.iter().enumerate() {
+        match input.len() <= CHUNK_BYTES {
+            true => order.push(index as u32),
+            false => out[index] = hash(input),
+        }
+    }
+    lanes::roots(inputs, &mut order, ROOT, out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BLOCK_BYTES, CHUNK_BYTES, CHUNK_END, CHUNK_START, IV, OUT_BYTES, PARENT, PERMUTATION, ROOT, hash};

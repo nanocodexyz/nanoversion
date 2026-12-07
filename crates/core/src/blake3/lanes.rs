@@ -360,6 +360,147 @@ unsafe fn run<V: Lanes>(job: Job, cvs: *mut Cv, start: usize, count: usize) {
     }
 }
 
+fn blocks_of(len: usize) -> usize {
+    len.div_ceil(BLOCK_BYTES).max(1)
+}
+
+#[inline(always)]
+unsafe fn roots_lanes<V: Lanes>(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) {
+    assert!(V::N <= LANES_MAX);
+    assert!(!order.is_empty());
+    let mut pads = [[0u8; BLOCK_BYTES]; LANES_MAX];
+    let mut base = 0;
+    while base < order.len() {
+        let lanes = (order.len() - base).min(V::N);
+        let item = |lane: usize| order[base + lane.min(lanes - 1)] as usize;
+        let mut blocks = [0usize; LANES_MAX];
+        let mut tail_bytes = [0u32; LANES_MAX];
+        for lane in 0..V::N {
+            let input = inputs[item(lane)];
+            assert!(input.len() <= CHUNK_BYTES);
+            blocks[lane] = blocks_of(input.len());
+            let tail = &input[(blocks[lane] - 1) * BLOCK_BYTES..];
+            pads[lane][..tail.len()].copy_from_slice(tail);
+            pads[lane][tail.len()..].fill(0);
+            tail_bytes[lane] = tail.len() as u32;
+        }
+        let blocks_max = blocks[..lanes].iter().copied().max().expect("one lane");
+        unsafe {
+            let zero = V::splat(0);
+            let mut h = [
+                V::splat(IV[0]),
+                V::splat(IV[1]),
+                V::splat(IV[2]),
+                V::splat(IV[3]),
+                V::splat(IV[4]),
+                V::splat(IV[5]),
+                V::splat(IV[6]),
+                V::splat(IV[7]),
+            ];
+            for block in 0..blocks_max {
+                let mut rows: Rows = [pads[0].as_ptr(); LANES_MAX];
+                let mut lens = [0u32; LANES_MAX];
+                let mut flags = [0u32; LANES_MAX];
+                let mut ending = false;
+                for lane in 0..V::N {
+                    let start = if block == 0 { CHUNK_START } else { 0 };
+                    if block + 1 < blocks[lane] {
+                        rows[lane] = inputs[item(lane)].as_ptr().add(block * BLOCK_BYTES);
+                        lens[lane] = BLOCK_BYTES as u32;
+                        flags[lane] = start;
+                    } else {
+                        rows[lane] = pads[lane].as_ptr();
+                        if block + 1 == blocks[lane] {
+                            lens[lane] = tail_bytes[lane];
+                            flags[lane] = start | CHUNK_END | flags_last;
+                            ending |= lane < lanes;
+                        }
+                    }
+                }
+                let m = V::message(&rows);
+                compress(&mut h, &m, zero, zero, V::load(&lens), V::load(&flags));
+                if ending {
+                    let mut stored = [[0u8; OUT_BYTES]; LANES_MAX];
+                    V::store_cvs(&h, stored.as_mut_ptr(), lanes);
+                    for lane in 0..lanes {
+                        if blocks[lane] == block + 1 {
+                            out[item(lane)] = stored[lane];
+                        }
+                    }
+                }
+            }
+        }
+        base += lanes;
+    }
+}
+
+pub(super) fn roots(inputs: &[&[u8]], order: &mut [u32], flags_last: u32, out: &mut [Cv]) {
+    assert_eq!(inputs.len(), out.len());
+    order.sort_unstable_by_key(|&index| blocks_of(inputs[index as usize].len()));
+    let mut done = 0;
+    while done < order.len() {
+        let take = roots_step(inputs, &order[done..], flags_last, out);
+        assert!(take > 0);
+        done += take;
+    }
+}
+
+fn root_one(inputs: &[&[u8]], index: u32, flags_last: u32, out: &mut [Cv]) -> usize {
+    out[index as usize] = chunk(inputs[index as usize], 0, flags_last);
+    1
+}
+
+#[cfg(target_arch = "x86_64")]
+fn roots_step(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) -> usize {
+    let level = level::get();
+    let rest = order.len();
+    let take = |lanes: usize| rest.min(lanes);
+    unsafe {
+        if rest > 8 && level >= level::AVX512 {
+            x86::roots_avx512(inputs, &order[..take(LANES_MAX)], flags_last, out);
+            return take(LANES_MAX);
+        }
+        if rest > 4 && level >= level::AVX2 {
+            x86::roots_avx2(inputs, &order[..take(8)], flags_last, out);
+            return take(8);
+        }
+        if rest > 2 && level >= level::SSE41 {
+            x86::roots_sse41(inputs, &order[..take(4)], flags_last, out);
+            return take(4);
+        }
+    }
+    root_one(inputs, order[0], flags_last, out)
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn roots_step(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) -> usize {
+    if order.len() > 2 {
+        let take = order.len().min(4);
+        unsafe { neon::roots_neon(inputs, &order[..take], flags_last, out) };
+        return take;
+    }
+    root_one(inputs, order[0], flags_last, out)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn roots_step(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) -> usize {
+    if order.len() > 2 {
+        let take = order.len().min(4);
+        unsafe { wasm::roots_simd128(inputs, &order[..take], flags_last, out) };
+        return take;
+    }
+    root_one(inputs, order[0], flags_last, out)
+}
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+fn roots_step(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) -> usize {
+    root_one(inputs, order[0], flags_last, out)
+}
+
 pub(super) fn chunks(input: &[u8], cvs: &mut [Cv]) {
     assert_eq!(input.len(), cvs.len() * CHUNK_BYTES);
     dispatch(Job::Chunks(input), cvs.as_mut_ptr(), cvs.len());
@@ -498,7 +639,7 @@ impl Lanes for u32 {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{Cv, Job, Lanes, Rows, Words, run};
+    use super::{Cv, Job, Lanes, Rows, Words, roots_lanes, run};
     use std::arch::x86_64::*;
 
     #[derive(Clone, Copy)]
@@ -521,6 +662,21 @@ mod x86 {
     #[target_feature(enable = "avx512f")]
     pub(super) unsafe fn run_avx512(job: Job, cvs: *mut Cv, start: usize, count: usize) {
         unsafe { run::<Avx512>(job, cvs, start, count) }
+    }
+
+    #[target_feature(enable = "sse2,ssse3,sse4.1")]
+    pub(super) unsafe fn roots_sse41(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) {
+        unsafe { roots_lanes::<Sse41>(inputs, order, flags_last, out) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn roots_avx2(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) {
+        unsafe { roots_lanes::<Avx2>(inputs, order, flags_last, out) }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn roots_avx512(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) {
+        unsafe { roots_lanes::<Avx512>(inputs, order, flags_last, out) }
     }
 
     #[inline(always)]
@@ -1372,7 +1528,7 @@ pub(super) mod row {
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon {
-    use super::{Cv, Job, Lanes, Rows, Words, run};
+    use super::{Cv, Job, Lanes, Rows, Words, roots_lanes, run};
     use std::arch::aarch64::*;
 
     #[derive(Clone, Copy)]
@@ -1381,6 +1537,11 @@ mod neon {
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn run_neon(job: Job, cvs: *mut Cv, start: usize, count: usize) {
         unsafe { run::<Neon>(job, cvs, start, count) }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn roots_neon(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) {
+        unsafe { roots_lanes::<Neon>(inputs, order, flags_last, out) }
     }
 
     #[inline(always)]
@@ -1467,7 +1628,7 @@ mod neon {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm {
-    use super::{Cv, Job, Lanes, Rows, Words, run};
+    use super::{Cv, Job, Lanes, Rows, Words, roots_lanes, run};
     use std::arch::wasm32::*;
 
     #[derive(Clone, Copy)]
@@ -1475,6 +1636,10 @@ mod wasm {
 
     pub(super) unsafe fn run_simd128(job: Job, cvs: *mut Cv, start: usize, count: usize) {
         unsafe { run::<Simd128>(job, cvs, start, count) }
+    }
+
+    pub(super) unsafe fn roots_simd128(inputs: &[&[u8]], order: &[u32], flags_last: u32, out: &mut [Cv]) {
+        unsafe { roots_lanes::<Simd128>(inputs, order, flags_last, out) }
     }
 
     #[inline(always)]
