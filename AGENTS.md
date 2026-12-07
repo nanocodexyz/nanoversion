@@ -11,6 +11,7 @@ Version control for agent swarms: every commit, rebase, merge and land happens o
 - Every limit lives in `Config` (caller policy) or is a protocol constant. Reaching one is `Refusal::Full` naming the bound, never a silent drop or truncation.
 - The cost of commit, rebase and land scales with the size of the change, never with the size of the repository or its history.
 - No code comments, doc comments or unit tests. The simulator is the test suite.
+- JavaScript and TypeScript use Bun only (`bun install`, `bun run`, `bunx`, `bun <script>`). Never use `npm`, `npx`, or `node`.
 
 ## Simulator
 

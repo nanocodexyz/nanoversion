@@ -48,9 +48,9 @@ percentile() {
   sort -n "$1" | awk -v p="$2" '{ v[NR] = $1 } END { i = int(NR * p / 100); if (i < 1) i = 1; print v[i] }'
 }
 
-(cd workers && { [ -d node_modules ] || npm ci --no-audit --no-fund >/dev/null; } && npx tsc --noEmit && sh build.sh)
+(cd workers && { [ -d node_modules ] || bun install >/dev/null; } && bunx tsc --noEmit && sh build.sh)
 echo "wasm: $(wc -c <workers/build/nanoversion.wasm) bytes"
-(cd workers && exec npx wrangler dev --port "$PORT" --ip 127.0.0.1 --persist-to "${NV_WORKERS_STATE:-$WORK/state}" >"$WORK/wrangler.log" 2>&1) &
+(cd workers && exec bunx wrangler dev --port "$PORT" --ip 127.0.0.1 --persist-to "${NV_WORKERS_STATE:-$WORK/state}" >"$WORK/wrangler.log" 2>&1) &
 PIDS+=($!)
 for _ in $(seq 240); do
   curl -fs "$EDGE/v1/health" >/dev/null 2>&1 && break
@@ -169,7 +169,7 @@ rounds_before=$(stat_of repo_rounds)
 batches_before=$(stat_of repo_batches)
 fetched_before=$(stat_of repo_fetched)
 workerd_before=$(runtime_cpu_ms workerd)
-node_before=$(runtime_cpu_ms node)
+bun_before=$(runtime_cpu_ms bun)
 start=$(millis)
 AGENT_PIDS=()
 for index in $(seq "$AGENTS"); do
@@ -181,7 +181,7 @@ for pid in "${AGENT_PIDS[@]}"; do
 done
 elapsed=$(( $(millis) - start ))
 workerd_cpu=$(( $(runtime_cpu_ms workerd) - workerd_before ))
-node_cpu=$(( $(runtime_cpu_ms node) - node_before ))
+bun_cpu=$(( $(runtime_cpu_ms bun) - bun_before ))
 lands=$((AGENTS * LANDS))
 rebased=$(grep -h "^landed" "$WORK"/agent-*.out | grep -c "rebased true" || true)
 calls=$(( $(stat_of repo_calls) - calls_before ))
@@ -189,7 +189,7 @@ rounds=$(( $(stat_of repo_rounds) - rounds_before ))
 batches=$(( $(stat_of repo_batches) - batches_before ))
 fetched=$(( $(stat_of repo_fetched) - fetched_before ))
 echo "$AGENTS agents x $LANDS nv write on main: $lands lands in $elapsed ms ($(( lands * 1000 / elapsed )) lands/s), $rebased rebased, 0 contended"
-echo "  CPU: workerd (Worker, Durable Object, wasm, local R2) $workerd_cpu ms, $(( workerd_cpu / lands )) ms per land; node (wrangler dev and its emulators) $node_cpu ms"
+echo "  CPU: workerd (Worker, Durable Object, wasm, local R2) $workerd_cpu ms, $(( workerd_cpu / lands )) ms per land; bun (wrangler dev and its emulators) $bun_cpu ms"
 echo "  nv write p50 $(percentile "$WORK/latency" 50) ms, p99 $(percentile "$WORK/latency" 99) ms"
 echo "  Durable Object: $calls calls in $batches batches ($(awk -v c="$calls" -v b="$batches" 'BEGIN { printf "%.1f", c / b }') per batch), $rounds store rounds ($(awk -v r="$rounds" -v c="$calls" 'BEGIN { printf "%.2f", r / c }') per land), $fetched objects read from R2"
 "$NV" clone "$EDGE" "$WORK/agents" --sparse agents >/dev/null

@@ -152,16 +152,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: workers/package-lock.json
-      - name: Install workers dependencies and bundle load driver
+      - uses: oven-sh/setup-bun@v2
+      - name: Install workers dependencies
         run: |
           cd workers
-          npm ci --no-audit --no-fund
-          npx esbuild bench/load.ts --bundle --platform=node --format=esm --outfile=build/load.mjs --log-level=warning
+          bun install
       - name: Run live edge load tests
         env:
           NV_LIVE_EDGE_URL: ${{ vars.NV_LIVE_EDGE_URL }}
@@ -175,7 +170,7 @@ jobs:
           mkdir -p output
           BASE_URL="${NV_LIVE_EDGE_URL%/}"
           REPO_URL="${BASE_URL}/nightly-${RUN_ID}"
-          node workers/build/load.mjs \
+          bun workers/bench/load.ts \
             --url "$REPO_URL" \
             --ref "hot-${RUN_ID}" \
             --refs 1 \
@@ -187,7 +182,7 @@ jobs:
             --checkout-mode pack \
             --settle-ms 2000 \
             > output/raw-hot.json
-          node workers/build/load.mjs \
+          bun workers/bench/load.ts \
             --url "$REPO_URL" \
             --ref "lanes-${RUN_ID}" \
             --refs 4 \
@@ -199,7 +194,7 @@ jobs:
             --checkout-mode pack \
             --settle-ms 2000 \
             > output/raw-lanes.json
-          node - <<'NODE'
+          bun - <<'JS'
           const fs = require("node:fs");
           const scenarios = [
             { label: "Hot ref (1 ref)", file: "output/raw-hot.json", out: "output/edge-hot.json" },
@@ -258,7 +253,7 @@ jobs:
           ].join("\n");
           fs.writeFileSync("output/edge-summary.md", summary);
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
-          NODE
+          JS
       - uses: actions/upload-artifact@v4
         if: always()
         with:
