@@ -79,7 +79,7 @@ let edgeVersion = "";
 
 function edgeVersionTag(): string {
   if (edgeVersion !== "") return edgeVersion;
-  const source = EDGE_SCHEMA + DIFFS_CSS_HREF + SHADOW_CSS + DEFAULT_TOKEN_STYLE + CORE_LINK + mergeTokens.toString() + shadowWrap.toString() + compactGutter.toString() + highlightLinesHtml.toString();
+  const source = EDGE_SCHEMA + DIFFS_CSS_HREF + SHADOW_CSS + DEFAULT_TOKEN_STYLE + CORE_LINK + mergeTokens.toString() + shadowWrap.toString() + compactGutter.toString() + compactDiff.toString() + highlightLinesHtml.toString();
   let hash = 0x811c9dc5;
   for (let index = 0; index < source.length; index++) hash = Math.imul(hash ^ source.charCodeAt(index), 0x01000193);
   edgeVersion = (hash >>> 0).toString(36);
@@ -208,6 +208,52 @@ export function compactGutter(html: string): string {
     "</span></div></div>" +
     html.slice(content).replace(LINE_OPEN, '<div data-line="">')
   );
+}
+
+const DIFF_LINE_OPEN = /<div data-line="\d+"(?: data-alt-line="\d+")? data-line-type="(context|change-addition|change-deletion)" data-line-index="[\d,]+"(?: contenteditable="false")?>/g;
+const DIFF_NUMBER = /<div data-line-type="(context|change-addition|change-deletion)" data-column-number="(\d+)" data-line-index="[\d,]+"><span data-line-number-content="">\d+<\/span><\/div>/g;
+const DIFF_SEPARATOR_OPEN = /(<div data-separator="line-info" data-expand-index="\d+"(?: data-separator-first="")?) contenteditable="false">/g;
+
+// Context and addition numbers merge into one spanning block per run, which paints identically. A deletion
+// bar is a repeating hatch whose tiles restart at each line, so deletions keep one block per line.
+function diffNumberRun(type: string, numbers: string, count: number): string {
+  return (
+    "<div" +
+    (type === "context" ? "" : ' data-line-type="' + type + '"') +
+    ' data-column-number=""' +
+    (count > 1 ? ' style="grid-row:span ' + count + '"' : "") +
+    '><span data-line-number-content="">' +
+    numbers +
+    "</span></div>"
+  );
+}
+
+export function compactDiff(html: string): string {
+  let out = "";
+  let copied = 0;
+  let type = "";
+  let numbers = "";
+  let count = 0;
+  let end = -1;
+  DIFF_NUMBER.lastIndex = 0;
+  for (let match = DIFF_NUMBER.exec(html); match !== null; match = DIFF_NUMBER.exec(html)) {
+    if (match.index === end && match[1] === type && type !== "change-deletion") {
+      numbers += "\n" + match[2];
+      count++;
+    } else {
+      if (count > 0) out += diffNumberRun(type, numbers, count);
+      out += html.slice(copied, match.index);
+      type = match[1];
+      numbers = match[2];
+      count = 1;
+    }
+    end = match.index + match[0].length;
+    copied = end;
+  }
+  if (count > 0) out += diffNumberRun(type, numbers, count);
+  return (out + html.slice(copied))
+    .replace(DIFF_LINE_OPEN, (_, kind: string) => (kind === "context" ? '<div data-line="">' : '<div data-line="" data-line-type="' + kind + '">'))
+    .replace(DIFF_SEPARATOR_OPEN, "$1>");
 }
 
 const TEXT_ESCAPE = /[&<>]/g;
@@ -436,7 +482,7 @@ async function renderDiffUncached(
       unsafeCSS: SHADOW_CSS,
     },
   });
-  return shadowWrap(result.prerenderedHTML);
+  return compactDiff(shadowWrap(result.prerenderedHTML));
 }
 
 export function highlightLinesHtml(name: string, contents: string): { lines: string[]; style: string } {
