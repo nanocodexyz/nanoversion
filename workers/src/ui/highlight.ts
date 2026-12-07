@@ -84,7 +84,18 @@ const TOKEN_OPEN = '<span style="--diffs-token-dark:';
 const TOKEN_STYLE_END = '">';
 const TOKEN_CLOSE = "</span>";
 
-export function mergeTokens(html: string): string {
+const DEFAULT_TOKEN_STYLE = ("--diffs-token-dark:" + themes.dark.style["editor.foreground"] + ";--diffs-token-light:" + themes.light.style["editor.foreground"]).toLowerCase();
+
+export function mergeTokens(html: string, classes: Map<string, string>): string {
+  const emit = (style: string, text: string): string => {
+    if (style === DEFAULT_TOKEN_STYLE) return text;
+    let tag = classes.get(style);
+    if (tag === undefined) {
+      tag = "k" + classes.size.toString(36);
+      classes.set(style, tag);
+    }
+    return '<span class="' + tag + '">' + text + TOKEN_CLOSE;
+  };
   let out = "";
   let copied = 0;
   let from = 0;
@@ -111,7 +122,7 @@ export function mergeTokens(html: string): string {
       continue;
     }
     if (end >= 0) {
-      out += '<span style="' + style + '">' + text + TOKEN_CLOSE;
+      out += emit(style, text);
       copied = end;
     }
     out += html.slice(copied, open);
@@ -121,11 +132,18 @@ export function mergeTokens(html: string): string {
     end = tokenEnd;
   }
   if (end < 0) return html;
-  return out + '<span style="' + style + '">' + text + TOKEN_CLOSE + html.slice(end);
+  return out + emit(style, text) + html.slice(end);
 }
 
 function shadowWrap(html: string): string {
-  return '<diffs-container><template shadowrootmode="open">' + mergeTokens(html.replace(CORE_STYLE, CORE_LINK)) + "</template></diffs-container>";
+  const classes = new Map<string, string>();
+  const body = mergeTokens(html.replace(CORE_STYLE, CORE_LINK), classes);
+  let rules = "";
+  for (const [style, tag] of classes) rules += "." + tag + "{" + style + "}";
+  const at = body.indexOf(CORE_LINK);
+  const head = at < 0 ? 0 : at + CORE_LINK.length;
+  const sheet = rules === "" ? "" : "<style>" + rules + "</style>";
+  return '<diffs-container><template shadowrootmode="open">' + body.slice(0, head) + sheet + body.slice(head) + "</template></diffs-container>";
 }
 
 const TEXT_ESCAPE = /[&<>]/g;
