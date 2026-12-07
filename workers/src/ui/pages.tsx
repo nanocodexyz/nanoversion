@@ -1,9 +1,9 @@
-import { type ReactNode, Suspense, use } from "react";
+import { type ReactNode, Suspense, createContext, use, useContext } from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { styles as siteStyles } from "nds/site";
 import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, Nav, Repo as RepoCard, type RepoItem, Repos, Row, Rows, Section, Sparkline, Stat, Stats, Stream, Time, Toolbar, ago, plural, rate } from "nds/swarm";
 import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF, FONT_HREF } from "./assets";
-import { CSS_SLOT, styled } from "./css";
+import { CSS_SLOT, RawHtml, styled } from "./css";
 import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
 import { blameLinesHtml, changedLineSpan, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
 import { type HubSnapshot, type RepoRecord } from "./hub";
@@ -48,6 +48,12 @@ const NAME_ORDER = new Intl.Collator();
 const HISTORY_PAGE = 60;
 const utf8 = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 const refreshing = new Set<string>();
+const RawContext = createContext<RawHtml | null>(null);
+
+function useRaw(): (html: string) => string {
+  const raws = useContext(RawContext);
+  return raws === null ? (html) => html : (html) => raws.add(html);
+}
 
 interface NavSpec {
   current: string;
@@ -623,6 +629,7 @@ function TreeView(props: {
   now: number;
 }) {
   const { repo, resolved, dir, head, readme, skip, now } = props;
+  const raw = useRaw();
   const encRev = pathTarget(resolved.rev);
   const sorted = [...dir.entries].sort((a, b) => {
     if (a.kind === "dir" && b.kind !== "dir") return -1;
@@ -680,13 +687,14 @@ function TreeView(props: {
         </Rows>
       </Section>
       <Pager href={treeHref} skip={skip} page={TREE_PAGE} total={sorted.length} />
-      {readme && <Frame head={<span>{readme.name}</span>} html={readme.html} lines={readme.lines} />}
+      {readme && <Frame head={<span>{readme.name}</span>} html={raw(readme.html)} lines={readme.lines} />}
     </>
   );
 }
 
 function BlobBody(props: { data: RenderedBlob; path: string }) {
   const { data, path } = props;
+  const raw = useRaw();
   if (data.kind === "image") {
     return (
       <Frame head={<span>{path}</span>}>
@@ -712,7 +720,7 @@ function BlobBody(props: { data: RenderedBlob; path: string }) {
       </Frame>
     );
   }
-  return <Frame head={<span>{path}</span>} html={data.html} lines={data.lines} />;
+  return <Frame head={<span>{path}</span>} html={data.html === undefined ? undefined : raw(data.html)} lines={data.lines} />;
 }
 
 function AsyncBlobBody(props: { promise: Promise<RenderedBlob>; path: string }) {
@@ -758,6 +766,7 @@ function BlobView(props: {
 
 function DiffList(props: { repo: string; id: string; items: RenderedDiffFile[] }) {
   const { repo, id, items } = props;
+  const raw = useRaw();
   return (
     <>
       {items.map((item, index) => {
@@ -773,7 +782,7 @@ function DiffList(props: { repo: string; id: string; items: RenderedDiffFile[] }
             </span>
           </>
         );
-        if (item.html) return <Frame key={item.file.path} id={"f-" + index} head={head} html={item.html} lines={item.lines} />;
+        if (item.html) return <Frame key={item.file.path} id={"f-" + index} head={head} html={raw(item.html)} lines={item.lines} />;
         return (
           <Frame key={item.file.path} id={"f-" + index} head={head}>
             <Empty>{item.note ?? "No diff available."}</Empty>
@@ -939,6 +948,7 @@ function BlameView(props: {
   now: number;
 }) {
   const { repo, resolved, blame, lines, clipped, now } = props;
+  const raw = useRaw();
   const encRev = pathTarget(resolved.rev);
   const encPath = pathTarget(resolved.path);
   const lineOwner: { id: string; groupStart: boolean }[] = new Array(lines.length);
@@ -978,7 +988,7 @@ function BlameView(props: {
                       ) : null}
                     </td>
                     <td className="nv-blame-ln">{index + 1}</td>
-                    <td className="nv-blame-code" dangerouslySetInnerHTML={{ __html: html || " " }} />
+                    <td className="nv-blame-code" dangerouslySetInnerHTML={{ __html: html ? raw(html) : " " }} />
                   </tr>
                 );
               })}
@@ -1054,8 +1064,9 @@ async function streamHtml(
   cacheControl: string,
   extraHeaders: Record<string, string> = {},
 ): Promise<Response> {
-  const root = isFragment ? <Chrome meta={meta}>{element}</Chrome> : <Document meta={meta}>{element}</Document>;
-  const stream = styled(await renderToReadableStream(root), isFragment, SHELL_END);
+  const raws = new RawHtml();
+  const page = isFragment ? <Chrome meta={meta}>{element}</Chrome> : <Document meta={meta}>{element}</Document>;
+  const stream = styled(await renderToReadableStream(<RawContext.Provider value={raws}>{page}</RawContext.Provider>), isFragment, SHELL_END, raws);
   const headers = new Headers({
     "content-type": "text/html; charset=utf-8",
     "cache-control": cacheControl,

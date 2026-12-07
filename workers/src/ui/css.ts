@@ -207,7 +207,23 @@ export class Styler {
   }
 }
 
-export function styled(body: ReadableStream<Uint8Array>, isFragment: boolean, shellEnd: string): ReadableStream<Uint8Array> {
+const RAW_REF = /<!--nv:(\d+)-->/g;
+
+export class RawHtml {
+  private items: string[] = [];
+
+  add(html: string): string {
+    this.items.push(html);
+    return "<!--nv:" + (this.items.length - 1) + "-->";
+  }
+
+  expand(html: string): string {
+    if (this.items.length === 0 || !html.includes("<!--nv:")) return html;
+    return html.replace(RAW_REF, (_, index: string) => this.items[+index] ?? "");
+  }
+}
+
+export function styled(body: ReadableStream<Uint8Array>, isFragment: boolean, shellEnd: string, raws: RawHtml = new RawHtml()): ReadableStream<Uint8Array> {
   const styler = new Styler();
   const decoder = new TextDecoder();
   let carry = "";
@@ -221,12 +237,12 @@ export function styled(body: ReadableStream<Uint8Array>, isFragment: boolean, sh
       const css = (isFragment ? "" : CSS_BASE) + styler.take();
       const out = isFragment ? (css === "" ? held : "<style>" + css + "</style>" + held) : held.replace(CSS_SLOT, () => css);
       held = "";
-      controller.enqueue(encoder.encode(out));
+      controller.enqueue(encoder.encode(raws.expand(out)));
       return;
     }
     const css = styler.take();
     if (html === "" && css === "") return;
-    controller.enqueue(encoder.encode(css === "" ? html : "<style>" + css + "</style>" + html));
+    controller.enqueue(encoder.encode(raws.expand(css === "" ? html : "<style>" + css + "</style>" + html)));
   };
   return body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
