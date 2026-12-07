@@ -26,7 +26,8 @@ const PATHS_DEFAULT = 2000;
 const BLAME_CHANGESETS_MAX = 256;
 export const BLAME_LINES_MAX = 2000;
 export const SUMMARY_PATHS_MAX = 6;
-const MEMO_ENTRIES_MAX = 20000;
+const MEMO_BYTES_MAX = 48 * 1024 * 1024;
+const MEMO_ENTRY_OVERHEAD = 96;
 const FETCH_PARALLEL_MAX = 16;
 const R2_LIST_REPOS_MAX = 1000;
 const HUB_CACHE_TTL_MS = 2000;
@@ -100,13 +101,39 @@ interface HubCacheEntry {
   atMs: number;
 }
 
-const memo = new Map<string, unknown>();
+interface MemoEntry {
+  value: unknown;
+  size: number;
+}
+
+const memo = new Map<string, MemoEntry>();
+let memoBytes = 0;
 let hubCache: HubCacheEntry | null = null;
 let hubInflight: Promise<HubCacheEntry> | null = null;
 
-function remember<T>(key: string, value: T): T {
-  if (memo.size >= MEMO_ENTRIES_MAX) memo.delete(memo.keys().next().value as string);
-  memo.set(key, value);
+function recall<T>(key: string): T | undefined {
+  const entry = memo.get(key);
+  if (entry === undefined) return undefined;
+  memo.delete(key);
+  memo.set(key, entry);
+  return entry.value as T;
+}
+
+function remember<T>(key: string, value: T, bytes: number): T {
+  const size = bytes + key.length * 2 + MEMO_ENTRY_OVERHEAD;
+  const old = memo.get(key);
+  if (old !== undefined) {
+    memoBytes -= old.size;
+    memo.delete(key);
+  }
+  if (size > MEMO_BYTES_MAX / 4) return value;
+  while (memoBytes + size > MEMO_BYTES_MAX) {
+    const oldest = memo.entries().next().value as [string, MemoEntry];
+    memo.delete(oldest[0]);
+    memoBytes -= oldest[1].size;
+  }
+  memo.set(key, { value, size });
+  memoBytes += size;
   return value;
 }
 
@@ -154,14 +181,17 @@ export class Repo {
   async proto(target: string): Promise<Uint8Array> {
     if (!this.shared || !EDGE_PROTO_TARGET.test(target)) return this.fetchProto(target);
     const memoKey = this.name + "/p" + target;
-    const held = memo.get(memoKey) as Uint8Array | undefined;
+    const held = recall<Uint8Array>(memoKey);
     if (held) return held;
     const edgeKey = new Request(this.origin + "/__nv_proto/" + this.name + target);
     const hit = await caches.default.match(edgeKey).catch(() => undefined);
-    if (hit) return remember(memoKey, new Uint8Array(await hit.arrayBuffer()));
+    if (hit) {
+      const stored = new Uint8Array(await hit.arrayBuffer());
+      return remember(memoKey, stored, stored.length);
+    }
     const bytes = await this.fetchProto(target);
     await caches.default.put(edgeKey, new Response(bytes, { headers: { "cache-control": IMMUTABLE } })).catch(() => undefined);
-    return remember(memoKey, bytes);
+    return remember(memoKey, bytes, bytes.length);
   }
 
   private async fetchProto(target: string): Promise<Uint8Array> {
@@ -227,26 +257,27 @@ export class Repo {
 
   async changeset(id: string): Promise<ChangesetJson> {
     const key = this.name + "/c/" + id;
-    const held = memo.get(key) as ChangesetJson | undefined;
+    const held = recall<ChangesetJson>(key);
     if (held) return held;
     const bytes = await this.proto("/v1/object/changeset/" + id);
     if (bytes.length === 0) throw new ApiError(404, "no changeset " + id);
-    return remember(key, decodeChangeset(id, bytes));
+    return remember(key, decodeChangeset(id, bytes), bytes.length);
   }
 
   async rootTree(id: string): Promise<string> {
     const key = this.name + "/r/" + id;
-    const held = memo.get(key) as string | undefined;
+    const held = recall<string>(key);
     if (held) return held;
     const root = await this.ladder(id, async (changeset) => decodeHash(await this.proto("/v1/root-tree/" + changeset)));
-    return remember(key, root);
+    return remember(key, root, root.length);
   }
 
   async tree(hash: string): Promise<EntryJson[]> {
     const key = this.name + "/t/" + hash;
-    const held = memo.get(key) as EntryJson[] | undefined;
+    const held = recall<EntryJson[]>(key);
     if (held) return held;
-    return remember(key, decodeTree(await this.proto("/v1/object/tree/" + hash)));
+    const bytes = await this.proto("/v1/object/tree/" + hash);
+    return remember(key, decodeTree(bytes), bytes.length);
   }
 
   async lookup(root: string, path: string): Promise<EntryJson | null> {
