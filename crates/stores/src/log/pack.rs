@@ -5,8 +5,9 @@ use crate::index::{Location, namespace_code, namespace_from_code, tag};
 use nanoversion_core::compress::{Context, compress, decompress};
 use nanoversion_core::frame::{FRAME_MAGIC, read_varint, write_varint};
 use nanoversion_core::{Canary, Hash, Namespace, StoreError};
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -85,44 +86,159 @@ pub struct PassthroughEntry {
 }
 
 #[derive(Default)]
+pub struct BlockKeyHasher(u64);
+
+impl Hasher for BlockKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mixed = (self.0 ^ (self.0 >> 31)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        mixed ^ (mixed >> 29)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 << 8) | u64::from(*byte);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+const LRU_NIL: u32 = u32::MAX;
+
+struct LruSlot<V> {
+    key: u64,
+    value: V,
+    newer: u32,
+    older: u32,
+}
+
+pub struct Lru<V> {
+    slots: Vec<LruSlot<V>>,
+    index: HashMap<u64, u32, BuildHasherDefault<BlockKeyHasher>>,
+    newest: u32,
+    oldest: u32,
+    entries_max: usize,
+}
+
+impl<V: Clone> Lru<V> {
+    pub fn new(entries_max: usize) -> Lru<V> {
+        assert!(entries_max > 0 && entries_max < LRU_NIL as usize);
+        Lru {
+            slots: Vec::with_capacity(entries_max),
+            index: HashMap::with_capacity_and_hasher(entries_max, BuildHasherDefault::default()),
+            newest: LRU_NIL,
+            oldest: LRU_NIL,
+            entries_max,
+        }
+    }
+
+    #[inline]
+    fn unlink(&mut self, slot: u32) {
+        let (newer, older) = (self.slots[slot as usize].newer, self.slots[slot as usize].older);
+        match newer {
+            LRU_NIL => self.newest = older,
+            newer => self.slots[newer as usize].older = older,
+        }
+        match older {
+            LRU_NIL => self.oldest = newer,
+            older => self.slots[older as usize].newer = newer,
+        }
+    }
+
+    #[inline]
+    fn link_newest(&mut self, slot: u32) {
+        self.slots[slot as usize].newer = LRU_NIL;
+        self.slots[slot as usize].older = self.newest;
+        match self.newest {
+            LRU_NIL => self.oldest = slot,
+            newest => self.slots[newest as usize].newer = slot,
+        }
+        self.newest = slot;
+    }
+
+    #[inline]
+    pub fn get(&mut self, key: u64) -> Option<V> {
+        let slot = *self.index.get(&key)?;
+        if slot != self.newest {
+            self.unlink(slot);
+            self.link_newest(slot);
+        }
+        Some(self.slots[slot as usize].value.clone())
+    }
+
+    pub fn insert(&mut self, key: u64, value: V) {
+        if let Some(&slot) = self.index.get(&key) {
+            self.slots[slot as usize].value = value;
+            if slot != self.newest {
+                self.unlink(slot);
+                self.link_newest(slot);
+            }
+            return;
+        }
+        let slot = if self.slots.len() < self.entries_max {
+            self.slots.push(LruSlot {
+                key,
+                value,
+                newer: LRU_NIL,
+                older: LRU_NIL,
+            });
+            (self.slots.len() - 1) as u32
+        } else {
+            let victim = self.oldest;
+            assert_ne!(victim, LRU_NIL);
+            self.unlink(victim);
+            let evicted = std::mem::replace(&mut self.slots[victim as usize].key, key);
+            self.index.remove(&evicted);
+            self.slots[victim as usize].value = value;
+            victim
+        };
+        self.link_newest(slot);
+        self.index.insert(key, slot);
+        assert!(self.index.len() == self.slots.len() && self.slots.len() <= self.entries_max);
+    }
+}
+
+#[inline]
+fn block_key(key: (u16, u32)) -> u64 {
+    (u64::from(key.0) << 32) | u64::from(key.1)
+}
+
 pub struct BlockCache {
-    solid: VecDeque<((u16, u32), Arc<DecodedSolidBlock>)>,
-    passthrough: VecDeque<((u16, u32), Arc<PassthroughHeader>)>,
+    solid: Lru<Arc<DecodedSolidBlock>>,
+    passthrough: Lru<Arc<PassthroughHeader>>,
+}
+
+impl Default for BlockCache {
+    fn default() -> Self {
+        BlockCache {
+            solid: Lru::new(SOLID_CACHE_BLOCKS_MAX),
+            passthrough: Lru::new(PASSTHROUGH_CACHE_BLOCKS_MAX),
+        }
+    }
 }
 
 impl BlockCache {
+    #[inline]
     pub fn get_solid(&mut self, key: (u16, u32)) -> Option<Arc<DecodedSolidBlock>> {
-        let pos = self.solid.iter().position(|(k, _)| *k == key)?;
-        let item = self.solid.remove(pos).expect("present");
-        let arc = Arc::clone(&item.1);
-        self.solid.push_back(item);
-        Some(arc)
+        self.solid.get(block_key(key))
     }
 
     pub fn insert_solid(&mut self, key: (u16, u32), value: Arc<DecodedSolidBlock>) {
-        if let Some(pos) = self.solid.iter().position(|(k, _)| *k == key) {
-            self.solid.remove(pos);
-        } else if self.solid.len() >= SOLID_CACHE_BLOCKS_MAX {
-            self.solid.pop_front();
-        }
-        self.solid.push_back((key, value));
+        self.solid.insert(block_key(key), value);
     }
 
+    #[inline]
     pub fn get_passthrough(&mut self, key: (u16, u32)) -> Option<Arc<PassthroughHeader>> {
-        let pos = self.passthrough.iter().position(|(k, _)| *k == key)?;
-        let item = self.passthrough.remove(pos).expect("present");
-        let arc = Arc::clone(&item.1);
-        self.passthrough.push_back(item);
-        Some(arc)
+        self.passthrough.get(block_key(key))
     }
 
     pub fn insert_passthrough(&mut self, key: (u16, u32), value: Arc<PassthroughHeader>) {
-        if let Some(pos) = self.passthrough.iter().position(|(k, _)| *k == key) {
-            self.passthrough.remove(pos);
-        } else if self.passthrough.len() >= PASSTHROUGH_CACHE_BLOCKS_MAX {
-            self.passthrough.pop_front();
-        }
-        self.passthrough.push_back((key, value));
+        self.passthrough.insert(block_key(key), value);
     }
 }
 
