@@ -20,13 +20,13 @@ const HEX_VALUE = (() => {
 })();
 
 const CRC_TABLES = (() => {
-  const tables = new Uint32Array(8 * 256);
+  const tables = new Uint32Array(16 * 256);
   for (let index = 0; index < 256; index++) {
     let value = index;
     for (let bit = 0; bit < 8; bit++) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
     tables[index] = value >>> 0;
   }
-  for (let slice = 1; slice < 8; slice++) {
+  for (let slice = 1; slice < 16; slice++) {
     for (let index = 0; index < 256; index++) {
       const previous = tables[(slice - 1) * 256 + index];
       tables[slice * 256 + index] = ((previous >>> 8) ^ tables[previous & 0xff]) >>> 0;
@@ -39,6 +39,31 @@ function crc32Range(bytes: Uint8Array, start: number, end: number): number {
   const t = CRC_TABLES;
   let crc = 0xffffffff;
   let index = start;
+  const limit16 = end - 15;
+  while (index < limit16) {
+    const first = crc ^ (bytes[index] | (bytes[index + 1] << 8) | (bytes[index + 2] << 16) | (bytes[index + 3] << 24));
+    const second = bytes[index + 4] | (bytes[index + 5] << 8) | (bytes[index + 6] << 16) | (bytes[index + 7] << 24);
+    const third = bytes[index + 8] | (bytes[index + 9] << 8) | (bytes[index + 10] << 16) | (bytes[index + 11] << 24);
+    const fourth = bytes[index + 12] | (bytes[index + 13] << 8) | (bytes[index + 14] << 16) | (bytes[index + 15] << 24);
+    crc =
+      t[3840 + (first & 0xff)] ^
+      t[3584 + ((first >>> 8) & 0xff)] ^
+      t[3328 + ((first >>> 16) & 0xff)] ^
+      t[3072 + (first >>> 24)] ^
+      t[2816 + (second & 0xff)] ^
+      t[2560 + ((second >>> 8) & 0xff)] ^
+      t[2304 + ((second >>> 16) & 0xff)] ^
+      t[2048 + (second >>> 24)] ^
+      t[1792 + (third & 0xff)] ^
+      t[1536 + ((third >>> 8) & 0xff)] ^
+      t[1280 + ((third >>> 16) & 0xff)] ^
+      t[1024 + (third >>> 24)] ^
+      t[768 + (fourth & 0xff)] ^
+      t[512 + ((fourth >>> 8) & 0xff)] ^
+      t[256 + ((fourth >>> 16) & 0xff)] ^
+      t[fourth >>> 24];
+    index += 16;
+  }
   const limit8 = end - 7;
   while (index < limit8) {
     const low = crc ^ (bytes[index] | (bytes[index + 1] << 8) | (bytes[index + 2] << 16) | (bytes[index + 3] << 24));
