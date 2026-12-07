@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { encodeAuthorize } from "./auth";
-import { type Answer, concat, encodeWsWriteResponse, toHex } from "./codec";
+import { type Answer, type WsAnswer, concat, encodeWsWriteFrames, encodeWsWriteResponse, toHex } from "./codec";
 import { Combiner, type RepoStorage, type Seed } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
 import { type PackEntry, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES, encodePack, indexPack } from "./pack";
@@ -42,6 +42,8 @@ export const WS_WRITE_TAG = "write";
 export const WS_LANES_HEADER = "x-nv-ws-lanes";
 export const WS_LANE_HEADER = "x-nv-ws-lane";
 export const WS_HINT_HEADER = "x-nv-ws-hint";
+export const WS_INFLIGHT_MAX = 8192;
+export const WS_INFLIGHT_BYTES_MAX = 16 * 1024 * 1024;
 export const SEED_KEY_SUFFIX = "/seed";
 export const SEED_RECHECK_MS = 1000;
 
@@ -289,6 +291,11 @@ export class RepoObject extends DurableObject<Env> {
   private relayTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRelayMs = 0;
   private seedWanted = false;
+  private wsMetas = new WeakMap<WebSocket, WsWriteMeta>();
+  private wsOut = new Map<WebSocket, WsAnswer[]>();
+  private wsFlushing = false;
+  private wsInflight = 0;
+  private wsInflightBytes = 0;
   private seedLoad: Promise<SeedManifest | null> | null = null;
   private seedCheckedMs = -SEED_RECHECK_MS;
   readonly rpcs = { write: 0, writeBatch: 0, wsWrite: 0, land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
@@ -1148,6 +1155,7 @@ export class RepoObject extends DurableObject<Env> {
   async stats(scope: Scope): Promise<string> {
     const combiner = this.open(scope);
     const lines = Object.entries(this.counts).map(([key, value]) => "repo_" + key + " " + value);
+    lines.push("repo_ws_inflight " + this.wsInflight, "repo_ws_inflight_bytes " + this.wsInflightBytes);
     for (const [method, count] of Object.entries(this.rpcs)) lines.push("repo_rpc_" + method + " " + count);
     return combiner.stats() + lines.join("\n") + "\n" + (this.live?.stats() ?? "");
   }
@@ -1183,54 +1191,80 @@ export class RepoObject extends DurableObject<Env> {
     return new Response("no route", { status: 404 });
   }
 
+  private wsMeta(socket: WebSocket): WsWriteMeta | null {
+    const known = this.wsMetas.get(socket);
+    if (known !== undefined) return known;
+    if (!this.ctx.getTags(socket).includes(WS_WRITE_TAG)) return null;
+    const meta = socket.deserializeAttachment() as WsWriteMeta | null;
+    if (meta !== null) this.wsMetas.set(socket, meta);
+    return meta;
+  }
+
+  private wsAnswer(socket: WebSocket, tag: number, status: number, body: Uint8Array): void {
+    const queued = this.wsOut.get(socket);
+    if (queued === undefined) this.wsOut.set(socket, [{ tag, status, body }]);
+    else queued.push({ tag, status, body });
+    if (this.wsFlushing) return;
+    this.wsFlushing = true;
+    queueMicrotask(() => this.wsFlush());
+  }
+
+  private wsFlush(): void {
+    this.wsFlushing = false;
+    const out = this.wsOut;
+    this.wsOut = new Map();
+    for (const [socket, answers] of out) {
+      try {
+        socket.send(answers.length === 1 ? encodeWsWriteResponse(answers[0].tag, answers[0].status, answers[0].body) : encodeWsWriteFrames(answers));
+      } catch {}
+    }
+  }
+
   webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
-    if (!this.ctx.getTags(socket).includes(WS_WRITE_TAG)) return;
     if (!(message instanceof ArrayBuffer) || message.byteLength < 4) return;
     const tag = new DataView(message).getUint32(0, true);
-    const body = new Uint8Array(message, 4);
-    const meta = socket.deserializeAttachment() as WsWriteMeta | null;
+    const meta = this.wsMeta(socket);
     if (meta === null) {
-      try {
-        socket.send(encodeWsWriteResponse(tag, 500, encoder.encode("missing socket scope")));
-      } catch {}
+      if (this.ctx.getTags(socket).includes(WS_WRITE_TAG)) this.wsAnswer(socket, tag, 500, encoder.encode("missing socket scope"));
       return;
     }
+    const body = new Uint8Array(message, 4);
     const scope = scopeOf(meta.repo, meta.lanes, meta.lane, meta.hint);
     const combiner = this.open(scope);
     let landsOn: string | null = null;
     try {
       landsOn = writeLandRef(body);
     } catch {
-      try {
-        socket.send(encodeWsWriteResponse(tag, 400, encoder.encode("invalid write request")));
-      } catch {}
+      this.wsAnswer(socket, tag, 400, encoder.encode("invalid write request"));
       return;
     }
     if (landsOn === null || laneOf(landsOn, scope.lanes) !== scope.lane) {
-      try {
-        socket.send(encodeWsWriteResponse(tag, 400, encoder.encode("write ref does not belong to this lane")));
-      } catch {}
+      this.wsAnswer(socket, tag, 400, encoder.encode("write ref does not belong to this lane"));
       return;
     }
     if (this.env.NV_AUTH_KEYS !== undefined && this.env.NV_AUTH_KEYS !== "") {
       const input = encodeAuthorize(this.env.NV_AUTH_KEYS, scope.repo, Date.now() / 1000, meta.auth, "POST", "/v1/write", body);
       const refused = engines().authorize(input);
       if (refused !== null) {
-        try {
-          socket.send(encodeWsWriteResponse(tag, refused.status, refused.body));
-        } catch {}
+        this.wsAnswer(socket, tag, refused.status, refused.body);
         return;
       }
+    }
+    if (this.wsInflight >= WS_INFLIGHT_MAX || this.wsInflightBytes + body.length > WS_INFLIGHT_BYTES_MAX) {
+      this.wsAnswer(socket, tag, 503, encoder.encode("too many writes in flight"));
+      return;
     }
     this.rpcs.wsWrite++;
     if (isSeedWrite(body)) this.seedWanted = true;
     void this.adoptDictionary(combiner, scope).catch(() => {});
-    const task = combiner.submitTimed({ method: "POST", target: "/v1/write", body }).then(({ answer }) => {
-      try {
-        socket.send(encodeWsWriteResponse(tag, answer.status, answer.body));
-      } catch {}
+    this.wsInflight++;
+    this.wsInflightBytes += body.length;
+    const bytes = body.length;
+    void combiner.submitTimed({ method: "POST", target: "/v1/write", body }).then(({ answer }) => {
+      this.wsInflight--;
+      this.wsInflightBytes -= bytes;
+      this.wsAnswer(socket, tag, answer.status, answer.body);
     });
-    this.ctx.waitUntil(task);
   }
 
   webSocketClose(socket: WebSocket, code: number): void {

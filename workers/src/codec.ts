@@ -315,6 +315,33 @@ export function encodeWriteBatchResponse(answers: { status: number; body: Uint8A
   return out;
 }
 
+export const WS_FRAMES_TAG = 0xffffffff;
+export const WS_FRAME_HEADER_BYTES = 10;
+
+export interface WsAnswer {
+  tag: number;
+  status: number;
+  body: Uint8Array;
+}
+
+export function encodeWsWriteFrames(answers: WsAnswer[]): Uint8Array {
+  let bytes = 8;
+  for (const answer of answers) bytes += WS_FRAME_HEADER_BYTES + answer.body.length;
+  const out = new Uint8Array(bytes);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, WS_FRAMES_TAG, true);
+  view.setUint32(4, answers.length, true);
+  let offset = 8;
+  for (const answer of answers) {
+    view.setUint32(offset, answer.tag, true);
+    view.setUint16(offset + 4, answer.status, true);
+    view.setUint32(offset + 6, answer.body.length, true);
+    out.set(answer.body, offset + WS_FRAME_HEADER_BYTES);
+    offset += WS_FRAME_HEADER_BYTES + answer.body.length;
+  }
+  return out;
+}
+
 export function encodeWsWriteResponse(tag: number, status: number, body: Uint8Array): Uint8Array {
   const out = new Uint8Array(6 + body.length);
   const view = new DataView(out.buffer);
