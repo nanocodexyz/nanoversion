@@ -79,7 +79,7 @@ let edgeVersion = "";
 
 function edgeVersionTag(): string {
   if (edgeVersion !== "") return edgeVersion;
-  const source = EDGE_SCHEMA + DIFFS_CSS_HREF + SHADOW_CSS + DEFAULT_TOKEN_STYLE + CORE_LINK + mergeTokens.toString() + shadowWrap.toString() + highlightLinesHtml.toString();
+  const source = EDGE_SCHEMA + DIFFS_CSS_HREF + SHADOW_CSS + DEFAULT_TOKEN_STYLE + CORE_LINK + mergeTokens.toString() + shadowWrap.toString() + compactGutter.toString() + highlightLinesHtml.toString();
   let hash = 0x811c9dc5;
   for (let index = 0; index < source.length; index++) hash = Math.imul(hash ^ source.charCodeAt(index), 0x01000193);
   edgeVersion = (hash >>> 0).toString(36);
@@ -181,6 +181,33 @@ function shadowWrap(html: string): string {
   const head = at < 0 ? 0 : at + CORE_LINK.length;
   const sheet = rules === "" ? "" : "<style>" + rules + "</style>";
   return '<diffs-container><template shadowrootmode="open">' + body.slice(0, head) + sheet + body.slice(head) + "</template></diffs-container>";
+}
+
+const GUTTER_OPEN = '<div data-gutter="" style="grid-row: span ';
+const CONTENT_OPEN = '<div data-content="" style="grid-row: span ';
+const LINE_OPEN = /<div data-line="\d+" data-line-type="context" data-line-index="\d+">/g;
+const NUMBER_MARK = ' data-column-number="';
+
+export function compactGutter(html: string): string {
+  const gutter = html.indexOf(GUTTER_OPEN);
+  if (gutter < 0) return html;
+  const lines = Number.parseInt(html.slice(gutter + GUTTER_OPEN.length, gutter + GUTTER_OPEN.length + 8), 10);
+  const content = html.indexOf(CONTENT_OPEN, gutter);
+  if (!(lines >= 1) || content < 0) return html;
+  let counted = 0;
+  for (let at = html.indexOf(NUMBER_MARK, gutter); at >= 0 && at < content; at = html.indexOf(NUMBER_MARK, at + 1)) counted++;
+  if (counted !== lines) return html;
+  let numbers = "1";
+  for (let line = 2; line <= lines; line++) numbers += "\n" + line;
+  return (
+    html.slice(0, gutter) +
+    GUTTER_OPEN +
+    lines +
+    ';display:block"><div data-column-number=""><span data-line-number-content="">' +
+    numbers +
+    "</span></div></div>" +
+    html.slice(content).replace(LINE_OPEN, '<div data-line="">')
+  );
 }
 
 const TEXT_ESCAPE = /[&<>]/g;
@@ -338,7 +365,7 @@ async function renderFileUncached(name: string, contents: string): Promise<strin
       unsafeCSS: SHADOW_CSS,
     },
   });
-  return shadowWrap(result.prerenderedHTML);
+  return compactGutter(shadowWrap(result.prerenderedHTML));
 }
 
 export interface RenderedDiff {
