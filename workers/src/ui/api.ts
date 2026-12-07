@@ -21,6 +21,7 @@ const LOG_LIMIT_DEFAULT = 30;
 const HISTORY_LIMIT_MAX = 200;
 const DIFF_FILES_MAX = 300;
 const PATHS_MAX = 5000;
+const R2_LIST_TTL_MS = 15_000;
 const PATHS_DEFAULT = 2000;
 const BLAME_CHANGESETS_MAX = 256;
 export const SUMMARY_PATHS_MAX = 6;
@@ -549,18 +550,27 @@ async function raw(request: Request, context: ExecutionContext, repo: Repo, id: 
   return response;
 }
 
+let r2Memo: { at: number; prefixes: Promise<string[]> } | null = null;
+
+function r2RepoPrefixes(env: UiEnv): Promise<string[]> {
+  if (r2Memo !== null && Date.now() - r2Memo.at < R2_LIST_TTL_MS) return r2Memo.prefixes;
+  const prefixes = env.OBJECTS.list({ delimiter: "/", limit: R2_LIST_REPOS_MAX })
+    .then((objects) => objects.delimitedPrefixes)
+    .catch(() => {
+      r2Memo = null;
+      return [] as string[];
+    });
+  r2Memo = { at: Date.now(), prefixes };
+  return prefixes;
+}
+
 async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
-  const [hubData, r2Prefixes] = await Promise.all([
-    env.HUB
-      ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
-          .fetch("https://hub/hub/live")
-          .then(async (response) => (response.ok ? ((await response.json()) as HubSnapshot) : null))
-          .catch(() => null)
-      : Promise.resolve(null),
-    env.OBJECTS.list({ delimiter: "/", limit: R2_LIST_REPOS_MAX })
-      .then((objects) => objects.delimitedPrefixes)
-      .catch(() => [] as string[]),
-  ]);
+  const hubData = await (env.HUB
+    ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
+        .fetch("https://hub/hub/live")
+        .then(async (response) => (response.ok ? ((await response.json()) as HubSnapshot) : null))
+        .catch(() => null)
+    : Promise.resolve(null));
   const listed = new Map<string, RepoRecord>();
   let feed: HubSnapshot["feed"] = [];
   let now = Date.now();
@@ -576,7 +586,7 @@ async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
     now = hubData.now ?? now;
   }
   if (complete) {
-    for (const prefix of r2Prefixes) {
+    for (const prefix of await r2RepoPrefixes(env)) {
       const name = prefix.replace(/\/$/, "");
       if (REPO_NAME.test(name) && !listed.has(name)) {
         listed.set(name, { name, heads: {}, lands: 0, updated: 0, last: null, rates: [] });
@@ -630,23 +640,16 @@ async function repos(env: UiEnv, url: URL): Promise<Response> {
   const limit = Math.min(HUB_LIST_PAGE_MAX, Math.max(1, Math.trunc(Number(url.searchParams.get("limit"))) || HUB_LIST_PAGE_MAX));
   const after = url.searchParams.get("after");
   const query = "limit=" + limit + (after === null ? "" : "&after=" + encodeURIComponent(after));
-  const [hubPage, r2Prefixes] = await Promise.all([
-    env.HUB
-      ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
-          .fetch("https://hub/hub/list?" + query)
-          .then(async (response) => (response.ok ? ((await response.json()) as HubPage) : null))
-          .catch(() => null)
-      : Promise.resolve(null),
-    after === null
-      ? env.OBJECTS.list({ delimiter: "/", limit: R2_LIST_REPOS_MAX })
-          .then((objects) => objects.delimitedPrefixes)
-          .catch(() => [] as string[])
-      : Promise.resolve([] as string[]),
-  ]);
+  const hubPage = await (env.HUB
+    ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
+        .fetch("https://hub/hub/list?" + query)
+        .then(async (response) => (response.ok ? ((await response.json()) as HubPage) : null))
+        .catch(() => null)
+    : Promise.resolve(null));
   const listed = new Map<string, RepoRecord>();
   for (const repo of hubPage?.repos ?? []) listed.set(repo.name, repo);
-  if (hubPage?.next === undefined) {
-    for (const prefix of r2Prefixes) {
+  if (after === null && hubPage?.next === undefined) {
+    for (const prefix of await r2RepoPrefixes(env)) {
       const name = prefix.replace(/\/$/, "");
       if (REPO_NAME.test(name) && !listed.has(name)) listed.set(name, { name, heads: {}, lands: 0, updated: 0, last: null, rates: [] });
     }

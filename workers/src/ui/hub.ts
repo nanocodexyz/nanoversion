@@ -3,7 +3,12 @@ import { FEED_LANDS_MAX, LIVE_FLUSH_MS, type LandEvent, type LiveItem, PERSIST_I
 const REPO_KEY_PREFIX = "repo/";
 const FEED_KEY = "feed";
 const SUMMARY_KEY = "summary";
-const HUB_FEED_MAX = FEED_LANDS_MAX * 2;
+const HUB_FEED_MAX = 120;
+const HUB_HEADS_MAX = 32;
+const HELLO_REPOS_MAX = 32;
+const HELLO_FEED_MAX = 40;
+const HELLO_HEADS_MAX = 8;
+const PINNED_HEADS = ["main", "master"];
 const REPO_ROUTE_PREFIX = "/hub/repo/";
 const REPO_CACHE_MAX = 256;
 const MIGRATE_PAGE = 512;
@@ -45,6 +50,36 @@ interface Pending {
   record: RepoRecord;
 }
 
+function boundHeads(heads: Record<string, string>, incoming?: Record<string, string>): void {
+  if (incoming !== undefined) {
+    for (const name in incoming) {
+      delete heads[name];
+      heads[name] = incoming[name];
+    }
+  }
+  const names = Object.keys(heads);
+  let excess = names.length - HUB_HEADS_MAX;
+  for (const name of names) {
+    if (excess <= 0) break;
+    if (PINNED_HEADS.includes(name)) continue;
+    delete heads[name];
+    excess--;
+  }
+}
+
+function helloHeads(heads: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of PINNED_HEADS) if (name in heads) out[name] = heads[name];
+  const names = Object.keys(heads);
+  for (let at = names.length - 1; at >= 0 && Object.keys(out).length < HELLO_HEADS_MAX; at--) out[names[at]] = heads[names[at]];
+  return out;
+}
+
+function helloLand(land: LandEvent): LandEvent {
+  const { parents: _parents, previous: _previous, ...rest } = land as LandEvent & { parents?: string[] };
+  return rest as LandEvent;
+}
+
 const byRecency = (left: RepoRecord, right: RepoRecord): number => right.updated - left.updated || left.name.localeCompare(right.name);
 
 export class HubObject implements DurableObject {
@@ -67,7 +102,7 @@ export class HubObject implements DurableObject {
   ) {
     state.blockConcurrencyWhile(async () => {
       const stored = await state.storage.get<Summary | LandEvent[]>([SUMMARY_KEY, FEED_KEY]);
-      this.feed = (stored.get(FEED_KEY) as LandEvent[] | undefined) ?? [];
+      this.feed = ((stored.get(FEED_KEY) as LandEvent[] | undefined) ?? []).slice(-HUB_FEED_MAX);
       const summary = stored.get(SUMMARY_KEY) as Summary | undefined;
       if (summary === undefined) {
         await this.migrate();
@@ -82,7 +117,11 @@ export class HubObject implements DurableObject {
   private async adopt(names: string[]): Promise<void> {
     const records = await this.state.storage.get<RepoRecord>(names.map((name) => REPO_KEY_PREFIX + name));
     this.recent = names.filter((name) => records.has(REPO_KEY_PREFIX + name));
-    for (let index = this.recent.length - 1; index >= 0; index--) this.repos.set(this.recent[index], records.get(REPO_KEY_PREFIX + this.recent[index])!);
+    for (let index = this.recent.length - 1; index >= 0; index--) {
+      const record = records.get(REPO_KEY_PREFIX + this.recent[index])!;
+      boundHeads(record.heads);
+      this.repos.set(this.recent[index], record);
+    }
   }
 
   private async migrate(): Promise<void> {
@@ -112,11 +151,10 @@ export class HubObject implements DurableObject {
     const url = new URL(request.url);
     const path = url.pathname;
     if (path === "/hub/live") {
-      const hello: HubSnapshot = { type: "hello", repos: this.list(), repoCount: this.repoCount, landsTotal: this.landsTotal, feed: this.feed, now: Date.now() };
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
-        return Response.json(hello, { headers: { "cache-control": "no-store" } });
+        return Response.json(this.hello(), { headers: { "cache-control": "no-store" } });
       }
-      return upgrade(this.state, request, () => hello);
+      return upgrade(this.state, request, () => this.hello());
     }
     if (path.startsWith(REPO_ROUTE_PREFIX)) {
       let name = path.slice(REPO_ROUTE_PREFIX.length);
@@ -142,9 +180,13 @@ export class HubObject implements DurableObject {
     return new Response("no route", { status: 404 });
   }
 
-  private list(): RepoRecord[] {
+  private hello(): HubSnapshot {
     const now = Date.now();
-    return this.recent.map((name) => this.withRates(this.repos.get(name)!, now));
+    const repos = this.recent.slice(0, HELLO_REPOS_MAX).map((name) => {
+      const record = this.repos.get(name)!;
+      return this.withRates({ ...record, heads: helloHeads(record.heads), last: record.last === null ? null : helloLand(record.last) }, now);
+    });
+    return { type: "hello", repos, repoCount: this.repoCount, landsTotal: this.landsTotal, feed: this.feed.slice(-HELLO_FEED_MAX).map(helloLand), now };
   }
 
   private async page(limit: number, after: string | null): Promise<HubPage> {
@@ -168,6 +210,8 @@ export class HubObject implements DurableObject {
     if (record === undefined) {
       record = { name, heads: {}, lands: 0, updated: 0, last: null };
       this.repoCount++;
+    } else {
+      boundHeads(record.heads);
     }
     this.repos.set(name, record);
   }
@@ -190,7 +234,7 @@ export class HubObject implements DurableObject {
 
   private publish(item: LiveItem): void {
     const record = this.repos.get(item.repo)!;
-    Object.assign(record.heads, item.heads);
+    boundHeads(record.heads, item.heads);
     const count = item.stats?.lands ?? item.lands.length + item.more;
     record.lands += count;
     this.landsTotal += count;
@@ -206,12 +250,14 @@ export class HubObject implements DurableObject {
     this.dirty.set(item.repo, record);
     const queued = this.pending.get(item.repo);
     if (queued) {
-      Object.assign(queued.item.heads, item.heads);
+      boundHeads(queued.item.heads, item.heads);
       queued.item.lands.push(...item.lands);
       queued.item.more += item.more;
       queued.record = record;
     } else {
-      this.pending.set(item.repo, { item: { ...item, heads: { ...item.heads }, lands: [...item.lands] }, record });
+      const heads: Record<string, string> = {};
+      boundHeads(heads, item.heads);
+      this.pending.set(item.repo, { item: { ...item, heads, lands: [...item.lands] }, record });
     }
     if (this.timer === null) this.timer = setTimeout(() => this.flush(), Math.max(0, this.lastFlush + LIVE_FLUSH_MS * 2 - Date.now()));
   }
