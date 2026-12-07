@@ -3,14 +3,32 @@ import { CSS_BASE, CSS_CLASSES, CSS_RULES } from "./assets";
 export const CSS_SLOT = "/*nv-css*/";
 const CLASS_ATTR = / class="([^"]*)"/g;
 const PATH_ATTR = / d="([^"]*)"/g;
+const TIME_TAG = /<time [^>]*data-ms=[^>]*>/g;
+const TIME_STAMP = / dateTime="[^"]*"/;
+const PATH_POINT = /^([ML])([-\d.]+),([-\d.]+)$/;
 const PATH_TRAILING_ZERO = /(\d)\.0(?=[,LMZ]|$)/g;
 const ZYZZ_TOKEN = /^z[_-]/;
-const ALIAS_HASH_DIGITS = 6;
+const ALIAS_HASH_DIGITS = 4;
 const ALIAS_MEMBERS_MIN = 2;
 const CHAINS_MAX = 4096;
 const FNV_OFFSET = 0x811c9dc5;
 const FNV_PRIME = 0x01000193;
 const encoder = new TextEncoder();
+
+function trimPath(d: string): string {
+  const parts = d.replace(PATH_TRAILING_ZERO, "$1").split(/(?=[MLZ])/);
+  const points = parts.map((part) => PATH_POINT.exec(part));
+  const kept: string[] = [];
+  for (let at = 0; at < parts.length; at++) {
+    const here = points[at];
+    const before = at > 0 ? points[at - 1] : null;
+    const after = at + 1 < parts.length ? points[at + 1] : null;
+    if (here !== null && before !== null && here[1] === "L" && before[2] === here[2] && before[3] === here[3]) continue;
+    if (here !== null && before !== null && after !== null && here[1] === "L" && after[1] === "L" && before[3] === here[3] && here[3] === after[3] && +before[2] < +here[2] && +here[2] < +after[2]) continue;
+    kept.push(parts[at]);
+  }
+  return kept.join("");
+}
 
 interface Alias {
   name: string;
@@ -175,7 +193,8 @@ export class Styler {
         }
         return ' class="' + chain.out + '"';
       })
-      .replace(PATH_ATTR, (_, d: string) => ' d="' + d.replace(PATH_TRAILING_ZERO, "$1") + '"');
+      .replace(TIME_TAG, (tag: string) => tag.replace(TIME_STAMP, ""))
+      .replace(PATH_ATTR, (_, d: string) => ' d="' + trimPath(d) + '"');
   }
 
   take(): string {
