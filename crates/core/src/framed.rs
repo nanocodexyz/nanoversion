@@ -301,7 +301,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             let Some(oldest) = shard.order.pop_front() else {
                 break;
             };
-            if namespace != Namespace::Tree && oldest.0 == Namespace::Tree && skipped < shard.order.len() {
+            if namespace != Namespace::Tree && oldest.0 == Namespace::Tree && skipped < 64.min(shard.order.len()) {
                 shard.order.push_back(oldest);
                 skipped += 1;
                 continue;
