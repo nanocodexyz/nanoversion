@@ -5,7 +5,7 @@ import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, 
 import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF, FONT_HREF } from "./assets";
 import { CSS_SLOT, styled } from "./css";
 import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
-import { highlightLinesHtml, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
+import { blameLinesHtml, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
 import { type HubSnapshot, type RepoRecord } from "./hub";
 import { LANES_MAX } from "../lanes";
 import { LIVE_PATH, type LandEvent, type Snapshot } from "./live";
@@ -933,9 +933,10 @@ function BlameView(props: {
   resolved: ResolvedRef;
   blame: BlameResult;
   lines: string[];
+  clipped: boolean;
   now: number;
 }) {
-  const { repo, resolved, blame, lines, now } = props;
+  const { repo, resolved, blame, lines, clipped, now } = props;
   const encRev = pathTarget(resolved.rev);
   const encPath = pathTarget(resolved.path);
   const lineOwner: { id: string; groupStart: boolean }[] = new Array(lines.length);
@@ -954,7 +955,7 @@ function BlameView(props: {
         <a className="nv-pill" href={"/" + repo + "/history/" + encRev + "/" + encPath}>
           History
         </a>
-        <span className="nv-muted">{plural(lines.length, "line")}</span>
+        <span className="nv-muted">{clipped ? "first " + plural(lines.length, "line") + " as plain text, file too large to highlight" : plural(lines.length, "line")}</span>
       </Toolbar>
       <Frame head={<span>Blame: {resolved.path}</span>} lines={lines.length}>
         <div className="nv-blame-wrap">
@@ -1321,8 +1322,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
         if (located.kind === "dir") throw new ApiError(400, "cannot blame a directory");
         const [blame, bytes] = await Promise.all([blameData(repo, resolved.id, resolved.path), repo.blob(located.hash)]);
         if (isBinaryBytes(bytes)) throw new ApiError(400, "cannot blame a binary file");
-        const text = utf8.decode(bytes);
-        const lines = highlightLinesHtml(resolved.path, text);
+        const { lines, clipped } = blameLinesHtml(resolved.path, bytes);
         const navRef = resolved.ref ?? "main";
         const meta: PageMeta = {
           title: "Blame · " + resolved.path + " · " + repoName + " · nanoversion",
@@ -1335,7 +1335,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
           mode: "static",
         };
         const cache = resolved.ref === null ? IMMUTABLE : SSR_CACHE_CONTROL;
-        return streamHtml(<BlameView repo={repoName} resolved={resolved} blame={blame} lines={lines} now={now} />, meta, isFragment, 200, cache);
+        return streamHtml(<BlameView repo={repoName} resolved={resolved} blame={blame} lines={lines} clipped={clipped} now={now} />, meta, isFragment, 200, cache);
       });
     }
 

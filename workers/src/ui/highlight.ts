@@ -53,7 +53,7 @@ export function withinHighlightBounds(bytes: Uint8Array): boolean {
   return true;
 }
 
-export function plainFileHtml(bytes: Uint8Array, rawUrl: string): { html: string; lines: number } {
+function clipPlainLines(bytes: Uint8Array): { text: string; shown: number } {
   const head = bytes.subarray(0, Math.min(bytes.length, HIGHLIGHT_BYTES_MAX));
   const text = PLAIN_DECODER.decode(head);
   let end = text.length;
@@ -69,9 +69,19 @@ export function plainFileHtml(bytes: Uint8Array, rawUrl: string): { html: string
     end = text.lastIndexOf("\n");
     shown = text.slice(0, end).split("\n").length;
   }
+  return { text: text.slice(0, end), shown };
+}
+
+export function blameLinesHtml(name: string, bytes: Uint8Array): { lines: string[]; clipped: boolean } {
+  if (withinHighlightBounds(bytes)) return { lines: highlightLinesHtml(name, PLAIN_DECODER.decode(bytes)), clipped: false };
+  return { lines: clipPlainLines(bytes).text.split("\n").map(escapeHtml), clipped: true };
+}
+
+export function plainFileHtml(bytes: Uint8Array, rawUrl: string): { html: string; lines: number } {
+  const { text, shown } = clipPlainLines(bytes);
   const notice =
     PLAIN_NOTE + "Too large to highlight inline: showing the first " + shown + (shown === 1 ? " line" : " lines") + ' as plain text. <a href="' + escapeHtml(rawUrl) + '" data-instant="off">Open raw</a></div>';
-  return { html: notice + PLAIN_PRE + escapeHtml(text.slice(0, end)) + "</pre>", lines: shown };
+  return { html: notice + PLAIN_PRE + escapeHtml(text) + "</pre>", lines: shown };
 }
 
 export function isBinaryBytes(bytes: Uint8Array): boolean {
@@ -127,15 +137,20 @@ export function highlightLinesHtml(name: string, contents: string): string[] {
     defaultColor: "light",
     cssVariablePrefix: "--nv-t-",
   });
-  return result.tokens.map((line) =>
-    line
-      .map((token) => {
-        const text = escapeHtml(token.content);
-        const style = token.htmlStyle;
-        if (!style) return text;
-        const css = typeof style === "string" ? style : Object.entries(style).map(([k, v]) => k + ":" + v).join(";");
-        return css ? '<span style="' + escapeHtml(css) + '">' + text + "</span>" : text;
-      })
-      .join(""),
-  );
+  return result.tokens.map((line) => {
+    let html = "";
+    let run = "";
+    let runCss = "";
+    for (const token of line) {
+      const style = token.htmlStyle;
+      const css = !style ? "" : typeof style === "string" ? style : Object.entries(style).map(([k, v]) => k + ":" + v).join(";");
+      if (css !== runCss) {
+        html += runCss ? '<span style="' + escapeHtml(runCss) + '">' + escapeHtml(run) + "</span>" : escapeHtml(run);
+        run = "";
+        runCss = css;
+      }
+      run += token.content;
+    }
+    return html + (runCss ? '<span style="' + escapeHtml(runCss) + '">' + escapeHtml(run) + "</span>" : escapeHtml(run));
+  });
 }
