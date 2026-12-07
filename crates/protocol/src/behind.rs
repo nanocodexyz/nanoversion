@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 const WRITER_STACK_BYTES: usize = 256 << 10;
 const CHUNK_ITEMS_MAX: usize = 192;
 const BUFFER_FLUSH_THRESHOLD: usize = 256;
+const INLINE_PUTS_MAX: usize = 64;
 
 type ObjectMap = HashMap<(Namespace, Hash), Arc<[u8]>, KeyHashed>;
 type StagedItem = (Namespace, Hash, Arc<[u8]>);
@@ -438,14 +439,15 @@ impl<S: ObjectStore + RefStore> ObjectStore for WriteBehind<S> {
         }
         match &self.queue {
             None => self.repo.store.put_many(objects),
-            Some(Queue::Threads(queue)) => {
-                self.flush_buffer();
-                let staged: Vec<StagedItem> = objects
-                    .iter()
-                    .map(|(namespace, key, bytes)| (*namespace, *key, Arc::from(*bytes)))
-                    .collect();
-                self.batch.stage_many(&staged);
-                queue.push_chunks(&self.batch, staged);
+            Some(Queue::Threads(_)) => {
+                let should_flush = {
+                    let mut buffered = self.buffered.lock().expect("write-behind buffer lock");
+                    buffered.extend(objects.iter().map(|(namespace, key, bytes)| (*namespace, *key, Arc::from(*bytes))));
+                    buffered.len() >= BUFFER_FLUSH_THRESHOLD
+                };
+                if should_flush {
+                    self.flush_buffer();
+                }
                 Ok(())
             }
             Some(Queue::Held(held)) => {
@@ -513,8 +515,39 @@ impl<S: ObjectStore + RefStore> RefStore for WriteBehind<S> {
     }
 
     fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
-        self.drain_before_publish()?;
-        self.repo.store.compare_and_swap(name, expected, new)
+        if !matches!(self.queue, Some(Queue::Threads(_))) || self.repo.config.canary == Canary::WriteBehindSkipsDrain {
+            self.drain_before_publish()?;
+            return self.repo.store.compare_and_swap(name, expected, new);
+        }
+        let inline: Vec<StagedItem> = {
+            let buffered = self.buffered.lock().expect("write-behind buffer lock");
+            match buffered.len() <= INLINE_PUTS_MAX {
+                true => buffered.clone(),
+                false => Vec::new(),
+            }
+        };
+        if inline.is_empty() {
+            self.drain()?;
+            return self.repo.store.compare_and_swap(name, expected, new);
+        }
+        self.batch.drain()?;
+        let swapped = {
+            let _batch = enter_put_batch();
+            for (namespace, key, bytes) in &inline {
+                self.repo.store.put(*namespace, key, bytes)?;
+            }
+            self.repo.store.compare_and_swap(name, expected, new)?
+        };
+        let mut buffered = self.buffered.lock().expect("write-behind buffer lock");
+        let written = buffered.len() >= inline.len()
+            && buffered
+                .iter()
+                .zip(&inline)
+                .all(|(left, right)| left.0 == right.0 && left.1 == right.1);
+        if written {
+            buffered.drain(..inline.len());
+        }
+        Ok(swapped)
     }
 
     fn list_refs(&self, prefix: &str) -> Result<Vec<(String, Hash)>, StoreError> {

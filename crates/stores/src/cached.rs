@@ -210,7 +210,19 @@ impl<S: RefStore> RefStore for Cached<S> {
     }
 
     fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
-        self.inner.compare_and_swap(name, expected, new)
+        if !has_put_staged() {
+            return self.inner.compare_and_swap(name, expected, new);
+        }
+        match self.inner.compare_and_swap(name, expected, new) {
+            Ok(swapped) => {
+                self.commit_pending();
+                Ok(swapped)
+            }
+            Err(error) => {
+                self.discard_pending();
+                Err(error)
+            }
+        }
     }
 
     fn list_refs(&self, prefix: &str) -> Result<Vec<(String, Hash)>, StoreError> {

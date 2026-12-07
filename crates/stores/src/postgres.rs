@@ -1,5 +1,5 @@
 use crate::address::PostgresAddress;
-use crate::wire::{Connection, Outcome, Param, PostgresError};
+use crate::wire::{Connection, Outcome, Param, PostgresError, Step};
 use crate::{Config, check_ref_name};
 use nanoversion_core::{Hash, Namespace, ObjectStore, RefStore, StoreError};
 use std::collections::BTreeMap;
@@ -32,7 +32,7 @@ const UPDATE_SQL: &str = "UPDATE nv_ref SET hash = $3 WHERE name = $1 AND hash =
 const LIST_SQL: &str = "SELECT name, hash FROM nv_ref WHERE starts_with(name, $1) ORDER BY name COLLATE \"C\" LIMIT $2";
 
 thread_local! {
-    static STAGED_PUTS: std::cell::RefCell<Vec<(Namespace, Hash, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static STAGED_PUTS: std::cell::RefCell<Vec<StagedPut>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub const PUT_BATCH_ROWS_MAX: usize = 1024;
@@ -43,6 +43,23 @@ pub const PUT_LEADER_BACKLOG_MIN: usize = 128;
 
 fn addressed(namespace: Namespace) -> bool {
     matches!(namespace, Namespace::Blob | Namespace::Tree | Namespace::Changeset)
+}
+
+type StagedPut = (Namespace, Hash, Vec<u8>);
+
+fn take_staged() -> Vec<StagedPut> {
+    STAGED_PUTS.with(|cell| {
+        let staged = std::mem::take(&mut *cell.borrow_mut());
+        nanoversion_core::store::set_put_staged(false);
+        staged
+    })
+}
+
+fn pipelined(staged: &[StagedPut]) -> bool {
+    !staged.is_empty()
+        && staged.len() <= PUT_BATCH_ROWS_MAX
+        && staged.iter().all(|(namespace, _, _)| addressed(*namespace))
+        && staged.iter().map(|(_, _, bytes)| bytes.len()).sum::<usize>() <= PUT_BATCH_BYTES_MAX
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +179,11 @@ impl Lease<'_> {
     fn query_prepared(&mut self, name: &'static str, sql: &str, params: &[Param], rows_max: u64) -> Result<Outcome, StoreError> {
         let connection = self.connection.as_mut().expect("lease holds a connection until drop");
         connection.query_prepared(name, sql, params, rows_max).map_err(store_error)
+    }
+
+    fn pipeline(&mut self, steps: &[Step]) -> Result<Vec<Outcome>, StoreError> {
+        let connection = self.connection.as_mut().expect("lease holds a connection until drop");
+        connection.pipeline(steps).map_err(store_error)
     }
 }
 
@@ -410,12 +432,7 @@ impl PostgresStore {
 
 impl PostgresStore {
     fn flush_staged(&self, extra: Option<(Namespace, Hash, &[u8])>) -> Result<(), StoreError> {
-        let staged = STAGED_PUTS.with(|cell| {
-            let mut vec = cell.borrow_mut();
-            let out = std::mem::take(&mut *vec);
-            nanoversion_core::store::set_put_staged(false);
-            out
-        });
+        let staged = take_staged();
         if staged.is_empty() {
             return match extra {
                 Some((namespace, key, bytes)) => self.put_single_direct(namespace, &key, bytes),
@@ -451,6 +468,48 @@ impl PostgresStore {
             Some(existing) if existing == bytes || addressed(namespace) => Ok(()),
             _ => Err(StoreError::Corrupt { namespace, key: *key }),
         }
+    }
+
+    fn put_and_swap(&self, staged: &[StagedPut], name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
+        assert!(pipelined(staged));
+        let prefixes: Vec<NamespacePrefix> = staged.iter().map(|(namespace, _, _)| NamespacePrefix::of(*namespace)).collect();
+        let mut order: Vec<usize> = (0..staged.len()).collect();
+        order.sort_by(|&left, &right| {
+            (prefixes[left].as_str(), &staged[left].1.0[..]).cmp(&(prefixes[right].as_str(), &staged[right].1.0[..]))
+        });
+        order.dedup_by(|later, earlier| prefixes[*later].as_str() == prefixes[*earlier].as_str() && staged[*later].1 == staged[*earlier].1);
+        let ns_arr: Vec<&str> = order.iter().map(|&index| prefixes[index].as_str()).collect();
+        let key_arr: Vec<&[u8]> = order.iter().map(|&index| &staged[index].1.0[..]).collect();
+        let val_arr: Vec<&[u8]> = order.iter().map(|&index| staged[index].2.as_slice()).collect();
+        let put_params = [Param::TextArray(&ns_arr), Param::BytesArray(&key_arr), Param::BytesArray(&val_arr)];
+        let swap_params: Vec<Param> = match &expected {
+            None => vec![Param::Text(name), Param::Bytes(&new.0)],
+            Some(expected) => vec![Param::Text(name), Param::Bytes(&expected.0), Param::Bytes(&new.0)],
+        };
+        let (swap_name, swap_sql) = match expected {
+            None => (STMT_REF_CREATE, CREATE_SQL),
+            Some(_) => (STMT_REF_UPDATE, UPDATE_SQL),
+        };
+        let steps = [
+            Step {
+                name: STMT_PUT_MANY,
+                sql: PUT_MANY_SQL,
+                params: &put_params,
+                rows_max: 0,
+            },
+            Step {
+                name: swap_name,
+                sql: swap_sql,
+                params: &swap_params,
+                rows_max: 0,
+            },
+        ];
+        let mut lease = self.acquire()?;
+        let outcomes = lease.pipeline(&steps)?;
+        assert!(outcomes.len() == steps.len());
+        assert!(outcomes[0].affected <= order.len() as u64);
+        assert!(outcomes[1].affected <= 1, "a ref name is a primary key");
+        Ok(outcomes[1].affected == 1)
     }
 
     fn put_many_direct(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
@@ -555,7 +614,15 @@ impl RefStore for PostgresStore {
     fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
         check_ref_name(name, &self.config)?;
         if nanoversion_core::store::has_put_staged() {
-            self.flush_staged(None)?;
+            let staged = take_staged();
+            if pipelined(&staged) {
+                return self.put_and_swap(&staged, name, expected, new);
+            }
+            let refs: Vec<(Namespace, Hash, &[u8])> = staged
+                .iter()
+                .map(|(namespace, key, bytes)| (*namespace, *key, bytes.as_slice()))
+                .collect();
+            self.put_many_direct(&refs)?;
         }
         let mut lease = self.acquire()?;
         let outcome = match expected {

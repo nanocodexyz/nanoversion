@@ -42,6 +42,13 @@ pub struct Outcome {
     pub affected: u64,
 }
 
+pub struct Step<'a> {
+    pub name: &'static str,
+    pub sql: &'a str,
+    pub params: &'a [Param<'a>],
+    pub rows_max: u64,
+}
+
 enum Stream {
     Tcp(TcpStream),
     Tls(Box<nanoversion_http::tls::Stream>),
@@ -322,6 +329,77 @@ impl Connection {
             self.broken = true;
         }
         result
+    }
+
+    pub fn pipeline(&mut self, steps: &[Step]) -> Result<Vec<Outcome>, PostgresError> {
+        assert!(!steps.is_empty(), "a pipeline has at least one step");
+        let result = self.pipeline_unchecked(steps);
+        if matches!(&result, Err(error) if !matches!(error, PostgresError::Server { .. })) {
+            self.broken = true;
+        }
+        result
+    }
+
+    fn pipeline_unchecked(&mut self, steps: &[Step]) -> Result<Vec<Outcome>, PostgresError> {
+        let mut parsing: Vec<&'static str> = Vec::with_capacity(steps.len());
+        let mut request = Vec::with_capacity(256);
+        for step in steps {
+            assert!(!step.name.is_empty(), "prepared statement name must not be empty");
+            if !self.prepared.contains(step.name) && !parsing.contains(&step.name) {
+                push_parse_message(&mut request, step.name, step.sql, step.params);
+                parsing.push(step.name);
+            }
+            push_bind_message(&mut request, step.name, step.params);
+            request.extend_from_slice(&message(b'E', &[0, 0, 0, 0, 0]));
+        }
+        request.extend_from_slice(&message(b'S', &[]));
+        self.send(&request)?;
+        let mut outcomes: Vec<Outcome> = steps
+            .iter()
+            .map(|_| Outcome {
+                rows: Vec::new(),
+                affected: 0,
+            })
+            .collect();
+        let mut index = 0usize;
+        let mut parsed = 0usize;
+        let mut failure = None;
+        loop {
+            let (tag, body) = self.receive()?;
+            match tag {
+                b'1' => {
+                    if let Some(name) = parsing.get(parsed) {
+                        self.prepared.insert(name);
+                    }
+                    parsed += 1;
+                }
+                b'D' if failure.is_none() => {
+                    let Some(outcome) = outcomes.get_mut(index) else {
+                        failure = Some(protocol("row after the last pipeline step"));
+                        continue;
+                    };
+                    if outcome.rows.len() as u64 >= steps[index].rows_max {
+                        failure = Some(protocol(format!("rows over rows_max {}", steps[index].rows_max)));
+                        continue;
+                    }
+                    outcome.rows.push(parse_row(&body)?);
+                }
+                b'C' => {
+                    if let Some(outcome) = outcomes.get_mut(index) {
+                        outcome.affected = parse_affected(&body)?;
+                    }
+                    index += 1;
+                }
+                b'E' => failure = failure.or(Some(server_error(&body))),
+                b'Z' => {
+                    if failure.is_none() && index != steps.len() {
+                        failure = Some(protocol(format!("pipeline completed {index} of {} steps", steps.len())));
+                    }
+                    return failure.map_or(Ok(outcomes), Err);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn query_unchecked(
