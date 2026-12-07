@@ -171,7 +171,11 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
                 what: format!("object id scheme {scheme}, this server uses {}", Hash::SCHEME),
             });
         }
-        if let Some(response) = serve_objects(&*self.repo, request, &self.limits) {
+        let objects = match &self.combiner {
+            Some(combiner) => serve_objects(&combiner.view(), request, &self.limits),
+            None => serve_objects(&*self.repo, request, &self.limits),
+        };
+        if let Some(response) = objects {
             return response;
         }
         let result = if request.method == "POST" {
@@ -326,8 +330,14 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     }
 
     fn route_get(&self, request: &Request) -> Result<Vec<u8>, Refusal> {
+        match &self.combiner {
+            Some(combiner) => self.route_get_in(&combiner.view(), request),
+            None => self.route_get_in(&self.repo, request),
+        }
+    }
+
+    fn route_get_in<T: ObjectStore + RefStore>(&self, repo: &Repo<T>, request: &Request) -> Result<Vec<u8>, Refusal> {
         let (endpoint, rest) = split(request)?;
-        let repo = &self.repo;
         match endpoint {
             "health" => Ok(b"ok".to_vec()),
             "changeset" => Ok(repo.changeset(&hash_arg(rest)?)?.encode()),
@@ -381,8 +391,14 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     }
 
     fn route_post(&self, request: &Request) -> Result<Vec<u8>, Refusal> {
+        match &self.combiner {
+            Some(combiner) => self.route_post_in(&combiner.view(), request),
+            None => self.route_post_in(&self.repo, request),
+        }
+    }
+
+    fn route_post_in<T: ObjectStore + RefStore>(&self, repo: &Repo<T>, request: &Request) -> Result<Vec<u8>, Refusal> {
         let (endpoint, rest) = split(request)?;
-        let repo = &self.repo;
         let body = &request.body;
         match endpoint {
             "blob" => Ok(encode_hash(&repo.put_blob(body)?)),

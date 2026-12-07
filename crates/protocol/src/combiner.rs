@@ -2,15 +2,17 @@ use crate::behind::{WriteBehind, Writers};
 use nanoversion_core::combine::{LandSnapshot, LiveTrees, fast_prepare};
 use nanoversion_core::derived::DERIVED_ROOT_TREE;
 use nanoversion_core::{
-    Changeset, Hash, HistoryJob, LandLog, LandOutcome, Namespace, ObjectStore, Prepare, Prepared, RefStore, Refusal, Repo, StoreError,
+    Changeset, Hash, LandLog, LandOutcome, Namespace, ObjectStore, Prepare, Prepared, RefStore, Refusal, Repo, StoreError,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const TREE_PERSIST_COALESCE_MS: u64 = 5000;
+const TREE_PERSIST_WAIT_MS_MAX: u64 = 5000;
+const TREE_PERSIST_WAIT_RATIO: u32 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CombinerConfig {
@@ -51,47 +53,49 @@ struct LaneHandle {
     snapshot: Arc<RwLock<Arc<LandSnapshot>>>,
 }
 
+type LaneRoots = (Vec<(Hash, Hash)>, u64);
+
 #[derive(Default)]
 struct TreeQueue {
     state: Mutex<TreeQueueState>,
     ready: Condvar,
+    idle: Condvar,
 }
 
 #[derive(Default)]
 struct TreeQueueState {
-    pending: Option<HistoryJob>,
+    lanes: BTreeMap<u64, LaneRoots>,
+    busy: bool,
+    urgent: u64,
     closed: bool,
 }
 
 impl TreeQueue {
-    fn push(&self, job: HistoryJob) {
+    fn push(&self, lane: u64, top: Hash, root: Hash, seq: u64) {
         let mut state = self.state.lock().expect("tree queue lock");
-        match &mut state.pending {
-            Some(existing) if existing.top == job.head => {
-                existing.top = job.top;
-                existing.root = job.root;
-                existing.changes.extend(job.changes);
-            }
-            slot => *slot = Some(job),
-        }
+        let (roots, held) = state.lanes.entry(lane).or_default();
+        assert!(*held < seq);
+        roots.push((top, root));
+        *held = seq;
         self.ready.notify_one();
     }
 
-    fn take(&self) -> Option<HistoryJob> {
+    fn take(&self, wait: Duration) -> Option<BTreeMap<u64, LaneRoots>> {
         let mut state = self.state.lock().expect("tree queue lock");
+        state.busy = false;
+        self.idle.notify_all();
         loop {
-            if state.pending.is_some() {
-                if !state.closed {
-                    let deadline = Instant::now() + Duration::from_millis(TREE_PERSIST_COALESCE_MS);
-                    while !state.closed {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        state = self.ready.wait_timeout(state, deadline - now).expect("tree queue lock").0;
+            if !state.lanes.is_empty() {
+                let deadline = Instant::now() + wait;
+                while !state.closed && state.urgent == 0 {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
                     }
+                    state = self.ready.wait_timeout(state, deadline - now).expect("tree queue lock").0;
                 }
-                return state.pending.take();
+                state.busy = true;
+                return Some(std::mem::take(&mut state.lanes));
             }
             if state.closed {
                 return None;
@@ -100,10 +104,31 @@ impl TreeQueue {
         }
     }
 
+    fn restore(&self, failed: BTreeMap<u64, LaneRoots>) {
+        let mut state = self.state.lock().expect("tree queue lock");
+        for (lane, (mut roots, seq)) in failed {
+            let (pending, held) = state.lanes.entry(lane).or_default();
+            roots.append(pending);
+            *pending = roots;
+            *held = (*held).max(seq);
+        }
+    }
+
+    fn flush(&self) {
+        let mut state = self.state.lock().expect("tree queue lock");
+        state.urgent += 1;
+        self.ready.notify_all();
+        while !state.closed && (state.busy || !state.lanes.is_empty()) {
+            state = self.idle.wait(state).expect("tree queue lock");
+        }
+        state.urgent -= 1;
+    }
+
     fn close(&self) {
         let mut state = self.state.lock().expect("tree queue lock");
         state.closed = true;
         self.ready.notify_all();
+        self.idle.notify_all();
     }
 }
 
@@ -128,7 +153,7 @@ impl LaneStats {
     }
 }
 
-struct RootView<'a, S> {
+pub struct RootView<'a, S> {
     inner: &'a S,
     live_trees: &'a LiveTrees,
 }
@@ -161,6 +186,11 @@ impl<S: ObjectStore> ObjectStore for RootView<'_, S> {
     }
 
     fn get_frame(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        if namespace == Namespace::Tree
+            && let Some(bytes) = self.live_trees.get(key)
+        {
+            return Ok(Some(nanoversion_core::frame::raw(&bytes)));
+        }
         self.inner.get_frame(namespace, key)
     }
 }
@@ -184,8 +214,24 @@ pub struct Combiner<S> {
     repo: Arc<Repo<S>>,
     lanes: Mutex<BTreeMap<String, LaneHandle>>,
     writers: Mutex<Option<Arc<Writers>>>,
+    tree_queue: Arc<TreeQueue>,
+    tree_thread: Mutex<Option<JoinHandle<()>>>,
+    lane_threads: Mutex<Vec<JoinHandle<()>>>,
     live_trees: Arc<LiveTrees>,
     config: CombinerConfig,
+}
+
+impl<S> Drop for Combiner<S> {
+    fn drop(&mut self) {
+        self.lanes.lock().expect("combiner lanes lock").clear();
+        for thread in std::mem::take(&mut *self.lane_threads.lock().expect("combiner threads lock")) {
+            let _ = thread.join();
+        }
+        self.tree_queue.close();
+        if let Some(thread) = self.tree_thread.lock().expect("combiner tree thread lock").take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
@@ -197,33 +243,41 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
             repo,
             lanes: Mutex::new(BTreeMap::new()),
             writers: Mutex::new(None),
+            tree_queue: Arc::new(TreeQueue::default()),
+            tree_thread: Mutex::new(None),
+            lane_threads: Mutex::new(Vec::new()),
             live_trees: Arc::new(LiveTrees::new()),
             config,
         }
     }
 
-    fn prepare_with_roots(&self, ref_name: &str, changeset: &Hash) -> Prepare {
-        let view = Repo::sharing_cache(
+    pub fn view(&self) -> Repo<RootView<'_, S>> {
+        Repo::sharing_cache(
             RootView {
                 inner: &self.repo.store,
                 live_trees: &self.live_trees,
             },
             self.repo.config.clone(),
             Arc::clone(&self.repo.tree_cache),
-        );
-        view.land_prepare(ref_name, changeset)
+        )
+    }
+
+    fn prepare_with_roots(&self, ref_name: &str, changeset: &Hash) -> Prepare {
+        self.view().land_prepare(ref_name, changeset)
     }
 
     pub fn read_file_cached(&self, changeset: &Hash, path: &nanoversion_core::Path) -> Result<Option<Vec<u8>>, Refusal> {
-        let view = Repo::sharing_cache(
-            RootView {
-                inner: &self.repo.store,
-                live_trees: &self.live_trees,
-            },
-            self.repo.config.clone(),
-            Arc::clone(&self.repo.tree_cache),
-        );
-        view.read_file(changeset, path)
+        self.view().read_file(changeset, path)
+    }
+
+    pub fn live_trees_count(&self) -> (u64, u64) {
+        self.live_trees.len()
+    }
+
+    pub fn drain_trees(&self) {
+        if self.tree_thread.lock().expect("combiner tree thread lock").is_some() {
+            self.tree_queue.flush();
+        }
     }
 
     pub fn cached_root(&self, changeset: &Hash) -> Option<Hash> {
@@ -383,45 +437,44 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
         let writers = self.writers()?;
         let (sender, receiver) = sync_channel::<Job>(self.config.mailbox_lands_max as usize);
         let snapshot = Arc::new(RwLock::new(Arc::new(LandSnapshot::default())));
-        let config = self.repo.config.clone();
         let defer_trees = self.config.writers_count > 0 && self.repo.config.land_tree_cache_entries_max > 0;
         let lane_repo = Repo::sharing_cache(
             WriteBehind::new(Arc::clone(&self.repo), writers.as_deref()).with_deferred_trees(Arc::clone(&self.live_trees)),
-            config.clone(),
+            self.repo.config.clone(),
             Arc::clone(&self.repo.tree_cache),
         );
-        let tree_queue = if defer_trees {
-            let queue = Arc::new(TreeQueue::default());
-            let bg_queue = Arc::clone(&queue);
-            let bg_writers = Writers::start(&self.repo, 1, self.config.writer_queue_puts_max)
-                .map_err(|what| Refusal::Store(StoreError::Unavailable { what }))?;
-            let bg_repo = Repo::sharing_cache(
-                WriteBehind::new(Arc::clone(&self.repo), Some(&bg_writers)),
-                config,
-                Arc::clone(&self.repo.tree_cache),
-            );
-            let bg_live = Arc::clone(&self.live_trees);
-            spawn(format!("trees {ref_name}"), move || {
-                let _keep = bg_writers;
-                run_trees(&bg_repo, &bg_queue, &bg_live);
-            })?;
-            Some(queue)
+        let deferred = if defer_trees {
+            self.start_tree_thread()?;
+            Some(DeferredTrees {
+                live_trees: Arc::clone(&self.live_trees),
+                queue: Arc::clone(&self.tree_queue),
+                lane: self.live_trees.lane(),
+            })
         } else {
             None
         };
         let name = ref_name.to_string();
         let stats = Arc::clone(&self.stats);
         let lane_snapshot = Arc::clone(&snapshot);
-        let deferred = tree_queue.map(|queue| DeferredTrees {
-            live_trees: Arc::clone(&self.live_trees),
-            queue,
-        });
-        spawn(format!("land {ref_name}"), move || {
+        let lane = spawn(format!("land {ref_name}"), move || {
             run_lane(&lane_repo, &name, &receiver, &stats, &lane_snapshot, deferred)
         })?;
+        self.lane_threads.lock().expect("combiner threads lock").push(lane);
         let handle = LaneHandle { sender, snapshot };
         lanes.insert(ref_name.to_string(), handle.clone());
         Ok(handle)
+    }
+
+    fn start_tree_thread(&self) -> Result<(), Refusal> {
+        let mut thread = self.tree_thread.lock().expect("combiner tree thread lock");
+        if thread.is_some() {
+            return Ok(());
+        }
+        let repo = Arc::clone(&self.repo);
+        let queue = Arc::clone(&self.tree_queue);
+        let live_trees = Arc::clone(&self.live_trees);
+        *thread = Some(spawn("trees".to_string(), move || run_trees(&repo, &queue, &live_trees))?);
+        Ok(())
     }
 
     fn writers(&self) -> Result<Option<Arc<Writers>>, Refusal> {
@@ -438,33 +491,46 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
     }
 }
 
-fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<(), Refusal> {
-    std::thread::Builder::new().name(name).spawn(body).map(|_| ()).map_err(|error| {
+fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, Refusal> {
+    std::thread::Builder::new().name(name).spawn(body).map_err(|error| {
         Refusal::Store(StoreError::Unavailable {
             what: format!("spawn land lane: {error}"),
         })
     })
 }
 
-fn run_trees<S: ObjectStore + RefStore>(repo: &Repo<WriteBehind<S>>, queue: &TreeQueue, live_trees: &LiveTrees) {
-    let mut persisted: Option<(Hash, Hash)> = None;
-    while let Some(job) = queue.take() {
-        let base_root = match persisted {
-            Some((top, root)) if top == job.head => Some(root),
-            _ => None,
-        };
-        if let Ok(root) = repo.persist_trees(&job, base_root)
-            && repo.store.drain().is_ok()
-        {
-            persisted = Some((job.top, root));
-            live_trees.rotate();
+fn run_trees<S: ObjectStore + RefStore>(repo: &Repo<S>, queue: &TreeQueue, live_trees: &LiveTrees) {
+    let mut wait = Duration::ZERO;
+    let wait_max = Duration::from_millis(TREE_PERSIST_WAIT_MS_MAX);
+    while let Some(lanes) = queue.take(wait) {
+        let started = Instant::now();
+        let roots: Vec<(Namespace, Hash, &[u8])> = lanes
+            .values()
+            .flat_map(|(roots, _)| {
+                roots
+                    .iter()
+                    .map(|(top, root)| (Namespace::Derived(DERIVED_ROOT_TREE), *top, &root.0[..]))
+            })
+            .collect();
+        match repo.store.put_many(&roots) {
+            Ok(()) => {
+                for (lane, (_, seq)) in &lanes {
+                    live_trees.evict_through(*lane, *seq);
+                }
+            }
+            Err(_) => {
+                drop(roots);
+                queue.restore(lanes);
+            }
         }
+        wait = started.elapsed().saturating_mul(TREE_PERSIST_WAIT_RATIO).min(wait_max);
     }
 }
 
 struct DeferredTrees {
     live_trees: Arc<LiveTrees>,
     queue: Arc<TreeQueue>,
+    lane: u64,
 }
 
 fn run_lane<S: ObjectStore + RefStore>(
@@ -482,19 +548,14 @@ fn run_lane<S: ObjectStore + RefStore>(
         log.set_tree_cache(Arc::clone(&repo.tree_cache));
     }
     if let Some(deferred) = &deferred {
-        log.set_defer_trees(true, Arc::clone(&deferred.live_trees));
+        log.set_defer_trees(true, Arc::clone(&deferred.live_trees), deferred.lane);
     }
     let mut waiting: Vec<((Landed, Staged), Prepared)> = Vec::new();
     loop {
         if waiting.is_empty() {
             match receiver.recv() {
                 Ok(job) => waiting.push(((job.reply, job.staged), job.prepared)),
-                Err(_) => {
-                    if let Some(deferred) = &deferred {
-                        deferred.queue.close();
-                    }
-                    return;
-                }
+                Err(_) => return,
             }
         }
         while waiting.len() < batch_max {
@@ -530,7 +591,7 @@ fn run_lane<S: ObjectStore + RefStore>(
         if let Some(job) = round.history
             && let Some(deferred) = &deferred
         {
-            deferred.queue.push(job);
+            deferred.queue.push(deferred.lane, job.top, job.root, log.live_seq());
         }
         let next_snapshot = Arc::new(log.snapshot());
         *snapshot.write().expect("lane snapshot lock") = next_snapshot;

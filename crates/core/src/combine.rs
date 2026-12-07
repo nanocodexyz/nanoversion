@@ -9,8 +9,8 @@ use crate::store::{Namespace, ObjectStore, RefStore, StoreError};
 use crate::tree::{Edit, Flavor, Trees};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 const PATH_KEY_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const PATH_KEY_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -179,22 +179,48 @@ impl LandSnapshot {
 
 const LIVE_TREE_SHARDS: usize = 64;
 
-type LiveTreeMap = HashMap<Hash, Arc<[u8]>, crate::store::KeyHashed>;
+struct Held<V> {
+    value: V,
+    holders: Vec<(u64, u64)>,
+}
 
-type LiveRootMap = HashMap<Hash, Hash, crate::store::KeyHashed>;
+impl<V> Held<V> {
+    fn new(value: V, lane: u64, seq: u64) -> Held<V> {
+        Held {
+            value,
+            holders: vec![(lane, seq)],
+        }
+    }
+
+    fn hold(&mut self, lane: u64, seq: u64) {
+        match self.holders.iter_mut().find(|(holder, _)| *holder == lane) {
+            Some(found) => found.1 = found.1.max(seq),
+            None => self.holders.push((lane, seq)),
+        }
+    }
+
+    fn release(&mut self, lane: u64, seq: u64) -> bool {
+        self.holders.retain(|&(holder, held)| holder != lane || held > seq);
+        self.holders.is_empty()
+    }
+}
 
 #[derive(Default)]
 struct LiveTreeShard {
-    young: LiveTreeMap,
-    mid: LiveTreeMap,
-    old: LiveTreeMap,
-    roots_young: LiveRootMap,
-    roots_mid: LiveRootMap,
-    roots_old: LiveRootMap,
+    trees: HashMap<Hash, Held<Arc<[u8]>>, crate::store::KeyHashed>,
+    roots: HashMap<Hash, Held<Hash>, crate::store::KeyHashed>,
+}
+
+#[derive(Default)]
+struct LaneHeld {
+    trees: VecDeque<(u64, Hash)>,
+    roots: VecDeque<(u64, Hash)>,
 }
 
 pub struct LiveTrees {
     shards: Vec<RwLock<LiveTreeShard>>,
+    lanes: Mutex<BTreeMap<u64, LaneHeld>>,
+    lane_next: AtomicU64,
 }
 
 impl Default for LiveTrees {
@@ -207,51 +233,104 @@ impl LiveTrees {
     pub fn new() -> LiveTrees {
         LiveTrees {
             shards: (0..LIVE_TREE_SHARDS).map(|_| RwLock::new(LiveTreeShard::default())).collect(),
+            lanes: Mutex::new(BTreeMap::new()),
+            lane_next: AtomicU64::new(1),
         }
     }
 
+    pub fn lane(&self) -> u64 {
+        self.lane_next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn shard_index(key: &Hash) -> usize {
+        usize::from(key.0[0]) & (LIVE_TREE_SHARDS - 1)
+    }
+
     fn shard(&self, key: &Hash) -> &RwLock<LiveTreeShard> {
-        &self.shards[usize::from(key.0[0]) & (LIVE_TREE_SHARDS - 1)]
+        &self.shards[LiveTrees::shard_index(key)]
     }
 
-    pub fn insert(&self, key: Hash, bytes: &[u8]) {
+    pub fn insert(&self, lane: u64, seq: u64, key: Hash, bytes: &[u8]) {
         let mut shard = self.shard(&key).write().expect("live trees lock");
-        shard.young.entry(key).or_insert_with(|| Arc::from(bytes));
+        match shard.trees.get_mut(&key) {
+            Some(held) => held.hold(lane, seq),
+            None => {
+                shard.trees.insert(key, Held::new(Arc::from(bytes), lane, seq));
+            }
+        }
     }
 
-    pub fn insert_root(&self, changeset: Hash, root: Hash) {
-        let mut shard = self.shard(&changeset).write().expect("live trees lock");
-        shard.roots_young.insert(changeset, root);
+    pub fn track(&self, lane: u64, seq: u64, keys: Vec<Hash>, root: Option<(Hash, Hash)>) {
+        if let Some((changeset, tree)) = root {
+            let mut shard = self.shard(&changeset).write().expect("live trees lock");
+            match shard.roots.get_mut(&changeset) {
+                Some(held) => {
+                    held.value = tree;
+                    held.hold(lane, seq);
+                }
+                None => {
+                    shard.roots.insert(changeset, Held::new(tree, lane, seq));
+                }
+            }
+        }
+        let mut lanes = self.lanes.lock().expect("live trees lanes lock");
+        let held = lanes.entry(lane).or_default();
+        assert!(held.trees.back().is_none_or(|(last, _)| *last <= seq));
+        held.trees.extend(keys.into_iter().map(|key| (seq, key)));
+        if let Some((changeset, _)) = root {
+            held.roots.push_back((seq, changeset));
+        }
+    }
+
+    pub fn evict_through(&self, lane: u64, seq: u64) {
+        let (trees, roots) = {
+            let mut lanes = self.lanes.lock().expect("live trees lanes lock");
+            let Some(held) = lanes.get_mut(&lane) else {
+                return;
+            };
+            let trees_count = held.trees.iter().take_while(|(held_seq, _)| *held_seq <= seq).count();
+            let roots_count = held.roots.iter().take_while(|(held_seq, _)| *held_seq <= seq).count();
+            let trees: Vec<Hash> = held.trees.drain(..trees_count).map(|(_, key)| key).collect();
+            let roots: Vec<Hash> = held.roots.drain(..roots_count).map(|(_, key)| key).collect();
+            (trees, roots)
+        };
+        let mut by_shard: Vec<(usize, bool, Hash)> = Vec::with_capacity(trees.len() + roots.len());
+        by_shard.extend(trees.into_iter().map(|key| (LiveTrees::shard_index(&key), true, key)));
+        by_shard.extend(roots.into_iter().map(|key| (LiveTrees::shard_index(&key), false, key)));
+        by_shard.sort_unstable_by_key(|(index, _, _)| *index);
+        for group in by_shard.chunk_by(|a, b| a.0 == b.0) {
+            let mut shard = self.shards[group[0].0].write().expect("live trees lock");
+            for (_, tree, key) in group {
+                if *tree {
+                    if shard.trees.get_mut(key).is_some_and(|held| held.release(lane, seq)) {
+                        shard.trees.remove(key);
+                    }
+                } else if shard.roots.get_mut(key).is_some_and(|held| held.release(lane, seq)) {
+                    shard.roots.remove(key);
+                }
+            }
+        }
     }
 
     pub fn get(&self, key: &Hash) -> Option<Vec<u8>> {
         let shard = self.shard(key).read().expect("live trees lock");
-        shard
-            .young
-            .get(key)
-            .or_else(|| shard.mid.get(key))
-            .or_else(|| shard.old.get(key))
-            .map(|bytes| bytes.to_vec())
+        shard.trees.get(key).map(|held| held.value.to_vec())
     }
 
     pub fn get_root(&self, changeset: &Hash) -> Option<Hash> {
         let shard = self.shard(changeset).read().expect("live trees lock");
-        shard
-            .roots_young
-            .get(changeset)
-            .or_else(|| shard.roots_mid.get(changeset))
-            .or_else(|| shard.roots_old.get(changeset))
-            .copied()
+        shard.roots.get(changeset).map(|held| held.value)
     }
 
-    pub fn rotate(&self) {
+    pub fn len(&self) -> (u64, u64) {
+        let mut trees = 0u64;
+        let mut roots = 0u64;
         for lock in &self.shards {
-            let mut shard = lock.write().expect("live trees lock");
-            shard.old = std::mem::take(&mut shard.mid);
-            shard.mid = std::mem::take(&mut shard.young);
-            shard.roots_old = std::mem::take(&mut shard.roots_mid);
-            shard.roots_mid = std::mem::take(&mut shard.roots_young);
+            let shard = lock.read().expect("live trees lock");
+            trees += shard.trees.len() as u64;
+            roots += shard.roots.len() as u64;
         }
+        (trees, roots)
     }
 }
 
@@ -264,6 +343,8 @@ pub struct LandLog {
     ancestry: AncestryMap,
     trusted: bool,
     defer_trees: bool,
+    live_lane: u64,
+    live_seq: u64,
     root: Option<(Hash, Hash)>,
 }
 
@@ -284,9 +365,14 @@ impl LandLog {
         self.trees = Some(cache);
     }
 
-    pub fn set_defer_trees(&mut self, defer: bool, live_trees: Arc<LiveTrees>) {
+    pub fn set_defer_trees(&mut self, defer: bool, live_trees: Arc<LiveTrees>, lane: u64) {
         self.defer_trees = defer;
         self.live_trees = Some(live_trees);
+        self.live_lane = lane;
+    }
+
+    pub fn live_seq(&self) -> u64 {
+        self.live_seq
     }
 
     pub fn snapshot(&self) -> LandSnapshot {
@@ -459,71 +545,6 @@ impl<S: RefStore> RefStore for Overlay<'_, S> {
     }
 }
 
-struct TreeSink<'a, S> {
-    inner: &'a S,
-    live: &'a LiveTrees,
-}
-
-impl<S: ObjectStore> ObjectStore for TreeSink<'_, S> {
-    fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
-        if namespace == Namespace::Tree {
-            self.live.insert(*key, bytes);
-            return Ok(());
-        }
-        self.inner.put(namespace, key, bytes)
-    }
-
-    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
-        let mut keep: Vec<(Namespace, Hash, &[u8])> = Vec::new();
-        for &(namespace, key, bytes) in objects {
-            if namespace == Namespace::Tree {
-                self.live.insert(key, bytes);
-            } else {
-                keep.push((namespace, key, bytes));
-            }
-        }
-        if keep.is_empty() {
-            return Ok(());
-        }
-        self.inner.put_many(&keep)
-    }
-
-    fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        if namespace == Namespace::Tree
-            && let Some(bytes) = self.live.get(key)
-        {
-            return Ok(Some(bytes));
-        }
-        self.inner.get(namespace, key)
-    }
-
-    fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
-        if namespace == Namespace::Tree {
-            self.live.insert(*key, bytes);
-            return Ok(());
-        }
-        self.inner.put_delta(namespace, key, bytes, base)
-    }
-
-    fn get_frame(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        self.inner.get_frame(namespace, key)
-    }
-}
-
-impl<S: RefStore> RefStore for TreeSink<'_, S> {
-    fn get_ref(&self, name: &str) -> Result<Option<Hash>, StoreError> {
-        self.inner.get_ref(name)
-    }
-
-    fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
-        self.inner.compare_and_swap(name, expected, new)
-    }
-
-    fn list_refs(&self, prefix: &str) -> Result<Vec<(String, Hash)>, StoreError> {
-        self.inner.list_refs(prefix)
-    }
-}
-
 impl<S: ObjectStore + RefStore> Repo<S> {
     pub fn land_prepare(&self, ref_name: &str, candidate: &Hash) -> Prepare {
         let loaded = match self.changeset(candidate) {
@@ -574,6 +595,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
 
     pub fn land_round<T>(&self, ref_name: &str, items: Vec<(T, Prepared)>, log: &mut LandLog) -> Round<T> {
         assert!(items.len() as u64 <= self.config.land_batch_max);
+        log.live_seq += 1;
         let trees = Arc::clone(
             log.trees
                 .get_or_insert_with(|| Arc::new(TreeCache::new(self.config.land_tree_cache_entries_max))),
@@ -884,13 +906,8 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             && self.config.canary == Canary::None
             && let Some(live) = &log.live_trees
         {
-            let sink_repo = Repo::sharing_cache(
-                TreeSink { inner: &self.store, live },
-                self.config.clone(),
-                Arc::clone(&self.tree_cache),
-            );
-            let root = sink_repo.rewrite_root_parallel(&root, &edits)?;
-            live.insert_root(top, root);
+            let root = self.rewrite_root_parallel(&root, &edits)?;
+            live.track(log.live_lane, log.live_seq, Vec::new(), Some((top, root)));
             root
         } else {
             let root = self.rewrite_root_parallel(&root, &edits)?;
