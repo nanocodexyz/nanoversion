@@ -6,6 +6,15 @@ pub const OUTPUT_AHEAD_BYTES_MAX: usize = 1024 * 1024;
 const COMPACT_BYTES_MIN: usize = 4096;
 const FAST_HEAD_BYTES_MAX: usize = 4096;
 const FAST_REQUESTS_RESERVE_MAX: usize = 64;
+const SPARE_OUTPUT_BYTES_MAX: usize = 256 * 1024;
+const HASH_SEEDS: [u64; 4] = [
+    0x243f_6a88_85a3_08d3,
+    0x1319_8a2e_0370_7344,
+    0xa409_3822_299f_31d0,
+    0x082e_fa98_ec4e_6c89,
+];
+const HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+const HASH_FOLD: u64 = 0xff51_afd7_ed55_8ccd;
 
 enum Chunked {
     Size { bytes_left: u64 },
@@ -154,11 +163,27 @@ impl Conn {
     }
 
     pub fn wrote(&mut self, count: usize, now_ms: u64) {
+        let mut spare = Vec::new();
+        self.wrote_into(count, now_ms, &mut spare);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn lend_output(&mut self, spare: &mut Vec<u8>) {
+        if self.output.capacity() == 0 && spare.capacity() > 0 {
+            std::mem::swap(&mut self.output, spare);
+        }
+    }
+
+    pub(crate) fn wrote_into(&mut self, count: usize, now_ms: u64, spare: &mut Vec<u8>) {
         assert!(count <= self.output.len() - self.written);
         self.written += count;
         self.write_bytes = self.write_bytes.saturating_add(count as u64);
         self.last_write_ms = now_ms;
         if self.written == self.output.len() {
+            if self.output.capacity() > spare.capacity() && self.output.capacity() <= SPARE_OUTPUT_BYTES_MAX {
+                self.output.clear();
+                std::mem::swap(&mut self.output, spare);
+            }
             if self.output.capacity() > 0 {
                 self.output = Vec::new();
             }
@@ -166,6 +191,25 @@ impl Conn {
             if let Phase::Idle { since_ms } = &mut self.phase {
                 *since_ms = now_ms;
             }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn receive_fast<H: Handler + ?Sized>(&mut self, handler: &H, bytes: &[u8], now_ms: u64) {
+        if self.aborted || self.input_ended || self.unparsed() != 0 || !matches!(self.phase, Phase::Idle { .. }) {
+            self.receive(bytes, now_ms);
+            return;
+        }
+        let mut offset = 0;
+        while offset < bytes.len() && self.output.len() - self.written < OUTPUT_AHEAD_BYTES_MAX {
+            match self.fast_get(handler, &bytes[offset..], now_ms) {
+                Some(head_len) => offset += head_len,
+                None => break,
+            }
+        }
+        self.last_read_ms = now_ms;
+        if offset < bytes.len() {
+            self.receive(&bytes[offset..], now_ms);
         }
     }
 
@@ -195,7 +239,12 @@ impl Conn {
                         }
                         return None;
                     }
-                    if !self.fast_get(handler, now_ms) {
+                    let input = std::mem::take(&mut self.input);
+                    let fast = self.fast_get(handler, &input[self.consumed..], now_ms);
+                    self.input = input;
+                    if let Some(head_len) = fast {
+                        self.consumed += head_len;
+                    } else {
                         self.phase = Phase::Head(Box::new(HeadState {
                             start_ms: now_ms,
                             parser: HeadParser::default(),
@@ -235,71 +284,61 @@ impl Conn {
         }
     }
 
-    fn fast_get<H: Handler + ?Sized>(&mut self, handler: &H, now_ms: u64) -> bool {
+    fn fast_get<H: Handler + ?Sized>(&mut self, handler: &H, available: &[u8], now_ms: u64) -> Option<usize> {
         if self.config.limits.canary != HttpCanary::None || self.served + 1 >= self.config.requests_per_connection_max {
-            return false;
+            return None;
         }
         self.start_output(now_ms);
-        let available = &self.input[self.consumed..];
         if !available.starts_with(b"GET /") {
-            return false;
+            return None;
         }
         let window = &available[..available.len().min(FAST_HEAD_BYTES_MAX)];
-        let Some(head_len) = find_head_end(window) else {
-            return false;
-        };
+        let head_len = find_head_end(window)?;
+        let head = &window[..head_len];
+        let hash = head_hash(head);
         let blank = head_len - 4;
         let before = self.output.len();
-        if handler.fast_memo(&window[..head_len], &mut self.output) {
-            return self.fast_served(before, head_len);
+        if handler.fast_memo(head, hash, &mut self.output) {
+            return Some(self.fast_served(before, head_len, available.len()));
         }
-        let Some(line_end) = window[..head_len].iter().position(|byte| *byte == b'\r') else {
-            return false;
-        };
-        let Some(target) = window[4..line_end].strip_suffix(b" HTTP/1.1") else {
-            return false;
-        };
+        let line_end = head.iter().position(|byte| *byte == b'\r')?;
+        let target = window[4..line_end].strip_suffix(b" HTTP/1.1")?;
         if target.is_empty() || target.contains(&b' ') {
-            return false;
+            return None;
         }
         let headers = &window[line_end + 2..blank + 2];
         let mut rest = headers;
         let mut headers_count = 0u64;
         while !rest.is_empty() {
-            let Some(newline) = rest.iter().position(|byte| *byte == b'\n') else {
-                return false;
-            };
+            let newline = rest.iter().position(|byte| *byte == b'\n')?;
             if newline == 0 || rest[newline - 1] != b'\r' {
-                return false;
+                return None;
             }
-            let Some(colon) = rest[..newline - 1].iter().position(|byte| *byte == b':') else {
-                return false;
-            };
+            let colon = rest[..newline - 1].iter().position(|byte| *byte == b':')?;
             if colon == 0 || rest[..colon].iter().any(u8::is_ascii_whitespace) {
-                return false;
+                return None;
             }
             headers_count += 1;
             if headers_count > self.config.limits.headers_max {
-                return false;
+                return None;
             }
             rest = &rest[newline + 1..];
         }
-        if !handler.fast_get(&window[..head_len], target, headers, &mut self.output) {
+        if !handler.fast_get(head, hash, target, headers, &mut self.output) {
             assert_eq!(self.output.len(), before);
-            return false;
+            return None;
         }
-        self.fast_served(before, head_len)
+        Some(self.fast_served(before, head_len, available.len()))
     }
 
-    fn fast_served(&mut self, before: usize, head_len: usize) -> bool {
+    fn fast_served(&mut self, before: usize, head_len: usize, available: usize) -> usize {
         let produced = self.output.len() - before;
-        self.consumed += head_len;
         self.served += 1;
-        let more = (self.unparsed() / head_len).min(FAST_REQUESTS_RESERVE_MAX);
+        let more = ((available - head_len) / head_len).min(FAST_REQUESTS_RESERVE_MAX);
         if more > 0 {
             self.output.reserve(produced * more);
         }
-        true
+        head_len
     }
 
     fn parse_head<H: Handler + ?Sized>(&mut self, handler: &H, now_ms: u64) -> Parsed {
@@ -592,17 +631,35 @@ impl Conn {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn newline_mask(lane: &[u8; 16]) -> u32 {
+    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+    unsafe {
+        let bytes = _mm_loadu_si128(lane.as_ptr().cast::<__m128i>());
+        _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, _mm_set1_epi8(b'\n' as i8))) as u32
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn newline_mask(lane: &[u8; 16]) -> u32 {
+    let mut mask = 0u32;
+    for (index, byte) in lane.iter().enumerate() {
+        mask |= u32::from(*byte == b'\n') << index;
+    }
+    mask
+}
+
+fn head_end_at(window: &[u8], end: usize) -> bool {
+    end >= 3 && &window[end - 3..=end] == b"\r\n\r\n"
+}
+
 fn find_head_end(window: &[u8]) -> Option<usize> {
-    const LOW: u64 = 0x0101_0101_0101_0101;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    const NEWLINES: u64 = LOW * b'\n' as u64;
-    let (chunks, remainder) = window.as_chunks::<8>();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let xored = u64::from_le_bytes(*chunk) ^ NEWLINES;
-        let mut found = xored.wrapping_sub(LOW) & !xored & HIGH;
+    let (lanes, remainder) = window.as_chunks::<16>();
+    for (index, lane) in lanes.iter().enumerate() {
+        let mut found = newline_mask(lane);
         while found != 0 {
-            let end = index * 8 + (found.trailing_zeros() / 8) as usize;
-            if end >= 3 && &window[end - 3..=end] == b"\r\n\r\n" {
+            let end = index * 16 + found.trailing_zeros() as usize;
+            if head_end_at(window, end) {
                 return Some(end + 1);
             }
             found &= found - 1;
@@ -610,12 +667,33 @@ fn find_head_end(window: &[u8]) -> Option<usize> {
     }
     let base = window.len() - remainder.len();
     for (offset, byte) in remainder.iter().enumerate() {
-        let end = base + offset;
-        if *byte == b'\n' && end >= 3 && &window[end - 3..=end] == b"\r\n\r\n" {
-            return Some(end + 1);
+        if *byte == b'\n' && head_end_at(window, base + offset) {
+            return Some(base + offset + 1);
         }
     }
     None
+}
+
+pub fn head_hash(bytes: &[u8]) -> u64 {
+    let mut lanes = HASH_SEEDS;
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        for (lane, word) in lanes.iter_mut().zip(words) {
+            *lane = (*lane ^ u64::from_le_bytes(*word)).wrapping_mul(HASH_MIX).rotate_left(31);
+        }
+    }
+    let mut state = lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(29) ^ lanes[3].rotate_left(43);
+    let (words, tail) = rest.as_chunks::<8>();
+    for word in words {
+        state = (state ^ u64::from_le_bytes(*word)).wrapping_mul(HASH_MIX).rotate_left(31);
+    }
+    let mut last = [0u8; 8];
+    last[..tail.len()].copy_from_slice(tail);
+    state = (state ^ u64::from_le_bytes(last)).wrapping_mul(HASH_MIX);
+    state ^= bytes.len() as u64;
+    state = (state ^ (state >> 33)).wrapping_mul(HASH_FOLD);
+    state ^ (state >> 29)
 }
 
 fn empty_request() -> Request {

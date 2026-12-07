@@ -423,13 +423,11 @@ impl ReadCache {
         Some(entry)
     }
 
-    fn append_memo(&self, head: &[u8], out: &mut Vec<u8>) -> bool {
-        let hash = fast_hash_64(head);
+    fn append_memo(&self, head: &[u8], hash: u64, out: &mut Vec<u8>) -> bool {
         THREAD_MEMO.with(|memo| memo.borrow().append(self.id, hash, head, out))
     }
 
-    fn remember_head(&self, head: &[u8], entry: Arc<CachedResponse>) {
-        let hash = fast_hash_64(head);
+    fn remember_head(&self, head: &[u8], hash: u64, entry: Arc<CachedResponse>) {
         THREAD_MEMO.with(|memo| memo.borrow_mut().insert(self.id, hash, head, entry));
     }
 
@@ -606,14 +604,14 @@ impl<H: Handler> Handler for FastGet<H> {
         self.inner.admit(request)
     }
 
-    fn fast_memo(&self, head: &[u8], out: &mut Vec<u8>) -> bool {
+    fn fast_memo(&self, head: &[u8], hash: u64, out: &mut Vec<u8>) -> bool {
         match &self.cache {
-            Some(cache) => cache.append_memo(head, out),
+            Some(cache) => cache.append_memo(head, hash, out),
             None => false,
         }
     }
 
-    fn fast_get(&self, head: &[u8], target: &[u8], headers: &[u8], out: &mut Vec<u8>) -> bool {
+    fn fast_get(&self, head: &[u8], hash: u64, target: &[u8], headers: &[u8], out: &mut Vec<u8>) -> bool {
         let Some(cache) = &self.cache else {
             return false;
         };
@@ -627,7 +625,7 @@ impl<H: Handler> Handler for FastGet<H> {
             return false;
         };
         out.extend_from_slice(&entry.wire);
-        cache.remember_head(head, entry);
+        cache.remember_head(head, hash, entry);
         true
     }
 

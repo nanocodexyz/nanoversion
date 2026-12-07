@@ -132,6 +132,7 @@ struct EventLoop<H> {
     wheel_tick: u64,
     active: Arc<AtomicU64>,
     buffer: Vec<u8>,
+    spare: Vec<u8>,
 }
 
 fn token_of(index: u32, generation: u32) -> u64 {
@@ -365,7 +366,8 @@ impl<H: Handler> EventLoop<H> {
                         progressed = true;
                     }
                     Ok(count) => {
-                        slot.conn.receive(&self.buffer[..count], now_ms);
+                        slot.conn.lend_output(&mut self.spare);
+                        slot.conn.receive_fast(self.handler.as_ref(), &self.buffer[..count], now_ms);
                         slot.readable = slot.hangup || count == self.buffer.len();
                         progressed = true;
                     }
@@ -377,6 +379,7 @@ impl<H: Handler> EventLoop<H> {
                     }
                 }
             }
+            slot.conn.lend_output(&mut self.spare);
             while let Some(request) = slot.conn.next_request(self.handler.as_ref(), now_ms) {
                 progressed = true;
                 let shared = Arc::clone(&self.shared);
@@ -418,7 +421,7 @@ impl<H: Handler> EventLoop<H> {
                 let pending = slot.conn.output().len();
                 match (&slot.stream).write(slot.conn.output()) {
                     Ok(count) => {
-                        slot.conn.wrote(count, now_ms);
+                        slot.conn.wrote_into(count, now_ms, &mut self.spare);
                         slot.writable = count == pending;
                         progressed = true;
                     }
@@ -510,6 +513,7 @@ fn build_loop<H: Handler>(
         wheel_tick: 0,
         active,
         buffer: vec![0u8; READ_CHUNK_BYTES],
+        spare: Vec::new(),
     };
     Ok((shared, event_loop))
 }

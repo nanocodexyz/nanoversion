@@ -11,7 +11,7 @@ pub mod tls;
 mod wire;
 
 pub use client::{Client, ClientConfig};
-pub use conn::{Conn, OUTPUT_AHEAD_BYTES_MAX};
+pub use conn::{Conn, OUTPUT_AHEAD_BYTES_MAX, head_hash};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use event::stop_on_signals;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
