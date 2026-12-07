@@ -2,9 +2,12 @@ import { type DiffsThemeNames, getFiletypeFromFileName, registerCustomTheme } fr
 import { preloadFile, preloadMultiFileDiff } from "@pierre/diffs/ssr";
 import { codeToTokens, isSupportedLanguage } from "@pierre/highlights";
 import { themes } from "nds/highlight";
+import { DIFFS_CSS_HREF } from "./assets";
 
 const LIGHT_THEME = "nanocode-light";
 const DARK_THEME = "nanocode-dark";
+const CORE_STYLE = /<style data-core-css="">[\s\S]*?<\/style>/;
+const CORE_LINK = '<link rel="stylesheet" href="' + DIFFS_CSS_HREF + '">';
 const SHADOW_CSS = [
   ':host{--diffs-font-family:"CommitMono",monospace;--diffs-font-size:13px;--diffs-line-height:1.45;--diffs-bg:transparent;--diffs-gap-block:0;--diffs-gap-inline:0}',
   "pre{margin:0}",
@@ -27,7 +30,7 @@ function themePair(): { light: DiffsThemeNames; dark: DiffsThemeNames } {
 }
 
 function shadowWrap(html: string): string {
-  return '<diffs-container><template shadowrootmode="open">' + html + "</template></diffs-container>";
+  return '<diffs-container><template shadowrootmode="open">' + html.replace(CORE_STYLE, CORE_LINK) + "</template></diffs-container>";
 }
 
 function escapeHtml(input: string): string {

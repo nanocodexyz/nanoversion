@@ -5,6 +5,7 @@ export interface UiEnv {
   REPOS: DurableObjectNamespace<import("../repo").RepoObject>;
   OBJECTS: R2Bucket;
   HUB?: DurableObjectNamespace;
+  LANES?: string;
 }
 
 export type Inner = (request: Request) => Promise<Response>;

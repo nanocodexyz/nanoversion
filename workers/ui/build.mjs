@@ -1,8 +1,9 @@
 import { build } from "esbuild";
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, "build");
@@ -43,10 +44,15 @@ const siteBodyCss = cut > 0 ? siteFull.slice(0, cut) : siteFull;
 const swarmRaw = readFileSync(join(nds, "Swarm.js.css"), "utf8");
 const swarmCss = swarmRaw.replace(/^\.z-theme-nanocode-base\{[^}]*\}\.z_scheme-dark\{[^}]*\}\.z_scheme-light\{[^}]*\}\.z_scheme-light-dark\{[^}]*\}/, "");
 
+const diffsModule = await import(pathToFileURL(join(here, "../node_modules/@pierre/diffs/dist/style.js")).href);
+const diffsCss = "@layer base, theme, rendered, unsafe;\n" + diffsModule.default;
+const diffsHref = "/assets/diffs-" + createHash("sha256").update(diffsCss).digest("hex").slice(0, 10) + ".css";
+writeFileSync(join(out, diffsHref), diffsCss);
+
 const fontCss = '@font-face{font-family:"CommitMono";font-style:normal;font-weight:200 700;font-display:swap;src:url("' + fontHref + '") format("woff2")}';
 const appCss = [
-  "nav[hidden],template{display:none}",
-  "#view[aria-busy=true]{opacity:.72;transition:opacity 120ms ease-out}",
+  "template{display:none}",
+  "#app[aria-busy=true]>main{opacity:.72;transition:opacity 120ms ease-out}",
   ".nv-pill{display:inline-flex;align-items:center;gap:.5ch;padding:.15rem 1ch;border:1px solid var(--z-nanocode-color-rule);text-decoration:none;white-space:nowrap}",
   ".nv-pill:hover{background:var(--z-nanocode-color-accent);color:var(--z-nanocode-color-onAccent);border-color:var(--z-nanocode-color-accent)}",
   ".nv-pill[data-current=true]{background:var(--z-nanocode-color-text);color:var(--z-nanocode-color-bg);border-color:var(--z-nanocode-color-text)}",
@@ -68,17 +74,89 @@ const appCss = [
   "@media (prefers-color-scheme:dark){.nv-blame-code span[style*=\"--nv-t-dark\"]{color:var(--nv-t-dark)!important}}",
   ".nv-head-meta{margin-left:auto;display:inline-flex;align-items:center;gap:1ch;flex-shrink:0}",
   "@media (max-width:640px){.nv-blame-meta{width:16ch}}",
+  ".nv-heat{display:flex;flex-wrap:wrap;gap:2px;padding:.5rem 1ch;border:1px solid var(--z-nanocode-color-rule)}",
+  ".nv-heat>i{flex:1 1 0;min-width:.5rem;height:1rem;background:var(--z-nanocode-color-accent);opacity:.08;transition:opacity .25s ease-out}",
 ].join("");
 
-const criticalCss = fontCss + sharedCss + siteBodyCss + swarmCss + appCss;
+const sourceCss = fontCss + sharedCss + siteBodyCss + swarmCss + appCss;
+const themeBody = /\.z-theme-nanocode-base\{([^}]*)\}/.exec(sourceCss)?.[1] ?? "";
+const definedVars = new Set([...themeBody.matchAll(/(--z-nanocode-[\w-]+):/g)].map((match) => match[1]));
+
+function stripFallbacks(css) {
+  let out = "";
+  let at = 0;
+  for (;;) {
+    const start = css.indexOf("var(--z-nanocode-", at);
+    if (start < 0) return out + css.slice(at);
+    let end = start + 4;
+    while (/[\w-]/.test(css[end])) end++;
+    if (css[end] !== "," || !definedVars.has(css.slice(start + 4, end))) {
+      out += css.slice(at, end);
+      at = end;
+      continue;
+    }
+    let depth = 1;
+    let next = end + 1;
+    for (; next < css.length && depth > 0; next++) {
+      if (css[next] === "(") depth++;
+      else if (css[next] === ")") depth--;
+    }
+    out += css.slice(at, end) + ")";
+    at = next;
+  }
+}
+
+function topLevel(css) {
+  const items = [];
+  let depth = 0;
+  let start = 0;
+  let quote = "";
+  for (let at = 0; at < css.length; at++) {
+    const char = css[at];
+    if (quote !== "") {
+      if (char === quote) quote = "";
+      continue;
+    }
+    if (char === '"' || char === "'") quote = char;
+    else if (char === "{") depth++;
+    else if (char === "}" && --depth === 0) {
+      items.push(css.slice(start, at + 1));
+      start = at + 1;
+    }
+  }
+  return items;
+}
+
+const CLASS_TOKEN = /\.(-?[_a-zA-Z][\w-]*)/g;
+const ZYZZ_TOKEN = /^z[_-]/;
+const items = topLevel(stripFallbacks(sourceCss));
+const classMap = new Map();
+const classesOf = (item) => [...new Set([...item.replace(/"[^"]*"|'[^']*'/g, '""').matchAll(CLASS_TOKEN)].map((match) => match[1]))];
+for (const item of items) {
+  for (const token of classesOf(item)) if (ZYZZ_TOKEN.test(token) && !classMap.has(token)) classMap.set(token, "z" + classMap.size.toString(36));
+}
+const rename = (item) => item.replace(/\.(z[_-][\w-]*)/g, (whole, token) => (classMap.has(token) ? "." + classMap.get(token) : whole));
+let cssBase = "";
+const cssRules = [];
+for (const item of items) {
+  const classes = classesOf(item);
+  if (item.startsWith("@font-face") || item.startsWith("@keyframes") || classes.length === 0) cssBase += item;
+  else cssRules.push([classes.map((token) => classMap.get(token) ?? token).join(" "), rename(item)]);
+}
+const criticalCss = cssBase + cssRules.map((rule) => rule[1]).join("");
 const cssGzip = gzipSync(criticalCss).length;
+const assetVer = createHash("sha256").update(script).update(criticalCss).update(diffsHref).update(JSON.stringify([...classMap])).digest("hex").slice(0, 12);
 
 writeFileSync(join(out, "_headers"), "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n");
 
 const nextAssets = [
   "export const CLIENT_SCRIPT = " + JSON.stringify(script) + ";",
   "export const FONT_HREF = " + JSON.stringify(fontHref) + ";",
-  "export const CRITICAL_CSS = " + JSON.stringify(criticalCss) + ";",
+  "export const DIFFS_CSS_HREF = " + JSON.stringify(diffsHref) + ";",
+  "export const ASSET_VER = " + JSON.stringify(assetVer) + ";",
+  "export const CSS_BASE = " + JSON.stringify(cssBase) + ";",
+  "export const CSS_CLASSES: Readonly<Record<string, string>> = " + JSON.stringify(Object.fromEntries(classMap)) + ";",
+  "export const CSS_RULES: readonly (readonly [string, string])[] = " + JSON.stringify(cssRules) + ";",
   "",
 ].join("\n");
 

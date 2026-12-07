@@ -1,4 +1,4 @@
-import { FEED_LANDS_MAX, FLUSH_INTERVAL_MS, type LandEvent, type LiveItem, PERSIST_INTERVAL_MS, Ring, SERIES_SECONDS, broadcast, upgrade } from "./live";
+import { FEED_LANDS_MAX, LIVE_FLUSH_MS, type LandEvent, type LiveItem, PERSIST_INTERVAL_MS, Ring, SERIES_SECONDS, broadcast, upgrade } from "./live";
 
 const REPO_KEY_PREFIX = "repo/";
 const FEED_KEY = "feed";
@@ -105,7 +105,7 @@ export class HubObject implements DurableObject {
     } else {
       this.pending.set(item.repo, { ...item, heads: { ...item.heads }, lands: [...item.lands] });
     }
-    if (this.timer === null) this.timer = setTimeout(() => this.flush(), Math.max(0, this.lastFlush + FLUSH_INTERVAL_MS - Date.now()));
+    if (this.timer === null) this.timer = setTimeout(() => this.flush(), Math.max(0, this.lastFlush + LIVE_FLUSH_MS * 2 - Date.now()));
   }
 
   private flush(): void {

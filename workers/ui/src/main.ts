@@ -1,5 +1,5 @@
 import { instant } from "nds/instant";
-import { type Feed, type Item, type Socket, connect, feed, fill, flash, plural, rate, series, stamp, ticker } from "nds/live";
+import { type Feed, type Item, feed, fill, flash, plural, rate, series, stamp, ticker } from "nds/live";
 
 interface LandEvent {
   id: string;
@@ -19,7 +19,7 @@ interface LiveItem {
   heads: Record<string, string>;
   lands: LandEvent[];
   more: number;
-  stats?: { lands: number; rebased: number; conflicts: number; refused: number };
+  stats?: { lands: number; rebased: number; conflicts: number };
 }
 
 interface RepoRecord {
@@ -36,17 +36,73 @@ interface LiveMessage {
   feed?: LandEvent[];
   items?: LiveItem[];
   agents?: number;
+  lanes?: Record<string, number> | number[];
 }
 
 const FEED_ROWS_MAX = 80;
 const SERIES_SECONDS = 61;
+const HEAT_TAU_MS = 5000;
+const HEAT_FLOOR = 0.08;
+const HEAT_PAINT_MS = 250;
+const PING_MS = 25_000;
+const RETRY_MIN_MS = 300;
+const RETRY_MAX_MS = 8_000;
 
 let socketPath = "";
-let socket: Socket | null = null;
+let socket: WebSocket | null = null;
+let socketState = "connecting";
+let retryMs = RETRY_MIN_MS;
 let onMessage: ((msg: LiveMessage) => void) | null = null;
 let teardown: (() => void) | null = null;
 
 const firstLine = (s: string) => s.split("\n", 1)[0].trim() || "(no message)";
+const lands = (item: LiveItem) => (item.stats ? item.stats.lands : item.lands.length + item.more);
+
+function showState(state: string): void {
+  socketState = state;
+  for (const dot of document.querySelectorAll("[data-live]")) {
+    dot.setAttribute("data-state", state);
+    dot.setAttribute("title", state === "closed" ? "reconnecting" : "live");
+  }
+}
+
+function open(path: string): void {
+  if (path !== socketPath) return;
+  const url = new URL(path, location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(url);
+  socket = ws;
+  let ping: ReturnType<typeof setInterval> | undefined;
+  ws.onopen = () => {
+    retryMs = RETRY_MIN_MS;
+    showState("open");
+    ping = setInterval(() => ws.readyState === 1 && ws.send("ping"), PING_MS);
+  };
+  ws.onmessage = (event) => {
+    if (typeof event.data !== "string" || event.data === "pong") return;
+    showState("beat");
+    setTimeout(() => ws.readyState === 1 && showState("open"), 120);
+    onMessage?.(JSON.parse(event.data) as LiveMessage);
+  };
+  ws.onclose = () => {
+    clearInterval(ping);
+    if (socket !== ws) return;
+    socket = null;
+    showState("closed");
+    setTimeout(() => open(path), retryMs);
+    retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
+  };
+}
+
+function ensureSocket(path: string): void {
+  if (path === socketPath) return showState(socketState);
+  const old = socket;
+  socket = null;
+  old?.close();
+  socketPath = path;
+  retryMs = RETRY_MIN_MS;
+  if (path) open(path);
+}
 
 function landItems(land: LandEvent): Item[] {
   const items: Item[] = land.paths.map((p) => ({ deleted: p.op === "delete", text: p.path }));
@@ -71,67 +127,35 @@ function renderLand(tpl: HTMLTemplateElement, land: LandEvent, showRepo: boolean
   return el;
 }
 
-function syncChrome(page: Element): void {
-  const header = document.querySelector("header");
-  const crumbsRaw = page.getAttribute("data-crumbs");
-  if (header && crumbsRaw) {
-    const crumbs = JSON.parse(crumbsRaw) as { href: string; label: string }[];
-    const sample = header.querySelector("span:not([data-live])");
-    const crumbCls = header.getAttribute("data-crumb-cls") ?? sample?.className ?? "";
-    const sepCls = header.getAttribute("data-sep-cls") ?? sample?.firstElementChild?.className ?? "";
-    if (crumbCls) header.setAttribute("data-crumb-cls", crumbCls);
-    if (sepCls) header.setAttribute("data-sep-cls", sepCls);
-    const brand = header.firstElementChild;
-    const dot = header.querySelector("[data-live]");
-    if (brand && dot) {
-      for (const n of [...header.children]) if (n !== brand && n !== dot) n.remove();
-      for (const c of crumbs) {
-        const w = document.createElement("span");
-        w.className = crumbCls;
-        const s = document.createElement("span");
-        s.setAttribute("aria-hidden", "true");
-        s.className = sepCls;
-        s.textContent = "/";
-        const a = document.createElement("a");
-        a.href = c.href;
-        a.textContent = c.label;
-        w.append(s, a);
-        header.insertBefore(w, dot);
-      }
-    }
-  }
-  const nav = document.querySelector("nav");
-  if (!nav) return;
-  const navRaw = page.getAttribute("data-nav");
-  if (!navRaw) {
-    nav.hidden = true;
-    return;
-  }
-  const state = JSON.parse(navRaw) as { current: string; items: { href: string; label: string }[] };
-  const tabCls = nav.getAttribute("data-tab-cls") ?? nav.firstElementChild?.className ?? "";
-  if (tabCls) nav.setAttribute("data-tab-cls", tabCls);
-  nav.hidden = false;
-  nav.replaceChildren(
-    ...state.items.map((item) => {
-      const a = document.createElement("a");
-      a.href = item.href;
-      a.className = tabCls;
-      const cur = item.href === state.current;
-      a.setAttribute("data-current", String(cur));
-      if (cur) a.setAttribute("aria-current", "page");
-      a.textContent = item.label;
-      return a;
-    }),
-  );
-}
-
-function ensureSocket(path: string): void {
-  if (path === socketPath) return;
-  socket?.close();
-  socket = null;
-  socketPath = path;
-  if (!path) return;
-  socket = connect({ path, pingMs: 25_000, retryMinMs: 300, retryMaxMs: 8_000, onMessage: (raw) => onMessage?.(raw as LiveMessage) });
+function laneHeat(page: Element): ((lanes: LiveMessage["lanes"]) => void) | null {
+  const strip = page.querySelector<HTMLElement>("[data-heat]");
+  if (!strip) return null;
+  const cells = [...strip.children] as HTMLElement[];
+  const heat = (JSON.parse(strip.getAttribute("data-heat") ?? "[]") as number[]).slice(0, cells.length);
+  while (heat.length < cells.length) heat.push(0);
+  let at = Date.now();
+  let frame = 0;
+  const paint = () => {
+    frame = 0;
+    const now = Date.now();
+    const factor = Math.exp((at - now) / HEAT_TAU_MS);
+    at = now;
+    let max = 1;
+    for (let i = 0; i < heat.length; i++) max = Math.max(max, (heat[i] *= factor));
+    cells.forEach((cell, i) => (cell.style.opacity = (HEAT_FLOOR + (1 - HEAT_FLOOR) * Math.min(1, heat[i] / max)).toFixed(2)));
+  };
+  const timer = setInterval(paint, HEAT_PAINT_MS);
+  const prev = teardown;
+  teardown = () => {
+    clearInterval(timer);
+    cancelAnimationFrame(frame);
+    prev?.();
+  };
+  return (lanes) => {
+    if (!lanes || Array.isArray(lanes)) return;
+    for (const [lane, count] of Object.entries(lanes)) if (Number(lane) < heat.length) heat[Number(lane)] += count;
+    if (frame === 0 && !document.hidden) frame = requestAnimationFrame(paint);
+  };
 }
 
 function mount(root: Element): void {
@@ -139,20 +163,17 @@ function mount(root: Element): void {
   teardown = null;
   onMessage = null;
   const page = root.querySelector("[data-page]");
-  if (!page) {
-    ensureSocket("");
-    return;
-  }
-  syncChrome(page);
-  const mode = page.getAttribute("data-mode") ?? "static";
-  ensureSocket(page.getAttribute("data-live-path") ?? "");
-  if (mode === "static") return;
+  ensureSocket(page?.getAttribute("data-live-path") ?? "");
+  const mode = page?.getAttribute("data-mode") ?? "static";
+  if (!page || mode === "static") return;
 
   const list = page.querySelector<HTMLElement>('[data-stream="lands"]');
   const landTpl = page.querySelector<HTMLTemplateElement>('template[data-tpl="land"]');
   const moreTpl = page.querySelector<HTMLTemplateElement>('template[data-tpl="more"]');
   const seen = new Set<string>();
   list?.querySelectorAll("[data-id]").forEach((r) => seen.add(r.getAttribute("data-id") ?? ""));
+  let newest = 0;
+  list?.querySelectorAll("time[data-ms]").forEach((t) => (newest = Math.max(newest, Number(t.getAttribute("data-ms")))));
   const liveFeed: Feed<LandEvent> | null =
     list && landTpl
       ? feed<LandEvent>({
@@ -162,11 +183,10 @@ function mount(root: Element): void {
           more: moreTpl ? (n) => stamp(moreTpl, { count: "+" + n, label: n === 1 ? "more land" : "more lands" }) : undefined,
         })
       : null;
-
-  const pushLands = (lands: LandEvent[], more: number) => {
+  const pushLands = (items: LandEvent[], more: number, after = 0) => {
     if (!liveFeed) return;
-    const fresh = lands.filter((l) => {
-      if (seen.has(l.id)) return false;
+    const fresh = items.filter((l) => {
+      if (l.time < after || seen.has(l.id)) return false;
       seen.add(l.id);
       if (seen.size > FEED_ROWS_MAX * 4) seen.delete(seen.values().next().value as string);
       return true;
@@ -176,119 +196,97 @@ function mount(root: Element): void {
       liveFeed.push(fresh, more);
     }
   };
+  const seed = JSON.parse(page.getAttribute("data-series") ?? "{}");
+  let paint: (msg?: LiveMessage) => void;
+  let take: (item: LiveItem, now: number) => void;
 
   if (mode === "repo") {
-    const seed = JSON.parse(page.getAttribute("data-series") ?? "{}") as { lands?: number[]; rebased?: number[]; conflicts?: number[] };
     const landsR = series(SERIES_SECONDS, seed.lands ?? []);
     const rebasedR = series(SERIES_SECONDS, seed.rebased ?? []);
     const conflictsR = series(SERIES_SECONDS, seed.conflicts ?? []);
-    const paint = (agents?: number) => {
+    const heat = laneHeat(page);
+    paint = (msg) => {
       const now = Date.now();
-      const lpm = Math.round(landsR.rate(now, 60) * 60);
-      const rpm = Math.round(rebasedR.rate(now, 60) * 60);
+      const lpm = landsR.rate(now, 60);
       fill(page, {
         rate: rate(landsR.rate(now, 5)),
         spark: { values: landsR.values(now) },
-        agents: agents === undefined ? undefined : String(agents),
-        rebased: lpm > 0 ? Math.round((rpm / lpm) * 100) + "%" : "0%",
+        agents: msg?.agents === undefined ? undefined : String(msg.agents),
+        rebased: lpm > 0 ? Math.round((rebasedR.rate(now, 60) / lpm) * 100) + "%" : "0%",
         conflicts: String(Math.round(conflictsR.rate(now, 60) * 60)),
       });
+      heat?.(msg?.lanes);
     };
-    const decay = setInterval(() => paint(), 1_000);
-    onMessage = (msg) => {
+    take = (item, now) => {
+      landsR.add(lands(item), now);
+      rebasedR.add(item.stats?.rebased ?? 0, now);
+      conflictsR.add(item.stats?.conflicts ?? 0, now);
+      for (const [ref, hash] of Object.entries(item.heads)) {
+        const el = page.querySelector('[data-ref-head="' + CSS.escape(ref) + '"]');
+        if (el) el.textContent = hash.slice(0, 8);
+      }
+    };
+  } else {
+    const globalR = series(SERIES_SECONDS, Array.isArray(seed) ? seed : []);
+    const reposList = page.querySelector<HTMLElement>('[data-stream="repos"]');
+    const repoTpl = page.querySelector<HTMLTemplateElement>('template[data-tpl="repo"]');
+    const totals = new Map<string, number>();
+    const upsert = (r: RepoRecord, create: boolean) => {
+      totals.set(r.name, r.lands);
+      if (!reposList) return;
+      const rates = r.rates ?? [];
+      const vals = {
+        name: r.name,
+        lands: plural(r.lands, "land"),
+        rate: rate(rates[rates.length - 1] ?? 0),
+        spark: { values: rates },
+        time: r.updated > 0 ? { ms: r.updated } : undefined,
+        last: r.last ? r.last.author + ": " + firstLine(r.last.message) : "",
+      };
+      let card = reposList.querySelector<HTMLElement>('[data-key="' + CSS.escape(r.name) + '"]');
+      if (card) fill(card, vals);
+      else if (create && repoTpl) {
+        card = stamp(repoTpl, vals);
+        card.setAttribute("data-key", r.name);
+        card.querySelector("a")?.setAttribute("href", "/" + r.name);
+        reposList.querySelector("[data-empty]")?.remove();
+        reposList.prepend(card);
+      }
+      if (card && create) flash(card);
+    };
+    paint = (msg) => {
+      msg?.repos?.forEach((r) => upsert(r, msg.type === "lands"));
       const now = Date.now();
-      if (msg.type === "hello") {
-        if (msg.feed) pushLands(msg.feed, 0);
-        paint(msg.agents);
-        return;
-      }
-      for (const item of msg.items ?? []) {
-        const s = item.stats;
-        landsR.add(s ? s.lands : item.lands.length + item.more, now);
-        if (s) {
-          rebasedR.add(s.rebased, now);
-          conflictsR.add(s.conflicts, now);
-        }
-        pushLands(item.lands, item.more);
-        for (const [ref, hash] of Object.entries(item.heads)) {
-          const el = page.querySelector('[data-ref-head="' + CSS.escape(ref) + '"]');
-          if (el) el.textContent = hash.slice(0, 8);
-        }
-      }
-      paint(msg.agents);
+      let sum = 0;
+      for (const n of totals.values()) sum += n;
+      fill(page, { repos: String(totals.size), lands: sum.toLocaleString("en-US"), rate: rate(globalR.rate(now, 5)), spark: { values: globalR.values(now) } });
     };
-    teardown = () => {
-      clearInterval(decay);
-      liveFeed?.destroy();
-    };
-    return;
+    take = (item, now) => globalR.add(lands(item), now);
   }
 
-  const globalR = series(SERIES_SECONDS, JSON.parse(page.getAttribute("data-series") ?? "[]") as number[]);
-  const reposList = page.querySelector<HTMLElement>('[data-stream="repos"]');
-  const repoTpl = page.querySelector<HTMLTemplateElement>('template[data-tpl="repo"]');
-  const totals = new Map<string, number>();
-  reposList?.querySelectorAll("[data-key]").forEach((c) => totals.set(c.getAttribute("data-key")!, Number(c.getAttribute("data-lands") ?? "0")));
-  const paintHub = () => {
-    const now = Date.now();
-    let sum = 0;
-    for (const n of totals.values()) sum += n;
-    fill(page, { repos: String(totals.size), lands: sum.toLocaleString("en-US"), rate: rate(globalR.rate(now, 5)), spark: { values: globalR.values(now) } });
-  };
-  const upsertRepo = (r: RepoRecord) => {
-    totals.set(r.name, r.lands);
-    if (!reposList) return;
-    const rates = r.rates ?? [];
-    const vals = {
-      name: r.name,
-      lands: plural(r.lands, "land"),
-      rate: rate(rates[rates.length - 1] ?? 0),
-      spark: { values: rates },
-      time: r.updated > 0 ? { ms: r.updated } : undefined,
-      last: r.last ? r.last.author + ": " + firstLine(r.last.message) : "",
-    };
-    let card = reposList.querySelector<HTMLElement>('[data-key="' + CSS.escape(r.name) + '"]');
-    if (!card && repoTpl) {
-      card = stamp(repoTpl, vals);
-      card.setAttribute("data-key", r.name);
-      card.querySelector("a")?.setAttribute("href", "/" + r.name);
-      reposList.querySelector("[data-empty]")?.remove();
-      reposList.prepend(card);
-    } else if (card) {
-      fill(card, vals);
-    }
-    if (card) {
-      card.setAttribute("data-lands", String(r.lands));
-      flash(card);
-    }
-  };
-  const decay = setInterval(paintHub, 1_000);
+  const decay = setInterval(() => paint(), 1_000);
   onMessage = (msg) => {
     const now = Date.now();
-    if (msg.type === "hello") {
-      msg.repos?.forEach(upsertRepo);
-      if (msg.feed) pushLands(msg.feed, 0);
-      paintHub();
-      return;
-    }
+    if (msg.type === "hello") pushLands(msg.feed ?? [], 0, newest);
     for (const item of msg.items ?? []) {
-      globalR.add(item.stats ? item.stats.lands : item.lands.length + item.more, now);
+      take(item, now);
       pushLands(item.lands, item.more);
     }
-    msg.repos?.forEach(upsertRepo);
-    paintHub();
+    paint(msg);
   };
+  const prev = teardown as (() => void) | null;
   teardown = () => {
     clearInterval(decay);
     liveFeed?.destroy();
+    prev?.();
   };
 }
 
 ticker(document, 15_000);
-const viewRoot = document.getElementById("view");
-if (viewRoot) mount(viewRoot);
+const app = document.getElementById("app");
+if (app) mount(app);
 instant({
-  root: "#view",
+  root: "#app",
   entriesMax: 32,
   freshMs: 15_000,
   hoverMs: 65,

@@ -2,11 +2,13 @@ import { type ReactNode, Suspense, use } from "react";
 import { renderToReadableStream } from "react-dom/server";
 import { styles as siteStyles } from "nds/site";
 import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, Nav, Repo as RepoCard, type RepoItem, Repos, Row, Rows, Section, Sparkline, Stat, Stats, Stream, Time, Toolbar, ago, plural, rate } from "nds/swarm";
-import { CLIENT_SCRIPT, CRITICAL_CSS, FONT_HREF } from "./assets";
+import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF, FONT_HREF } from "./assets";
+import { CSS_SLOT, styled } from "./css";
 import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
 import { highlightLinesHtml, isBinaryBytes, renderDiffHtml, renderFileHtml } from "./highlight";
 import { type HubSnapshot, type RepoRecord } from "./hub";
-import { type LandEvent, type Snapshot } from "./live";
+import { LANES_MAX } from "../lanes";
+import { LIVE_PATH, type LandEvent, type Snapshot } from "./live";
 
 const FRAGMENT_HEADER = "x-nds-fragment";
 const TITLE_HEADER = "x-nds-title";
@@ -15,15 +17,21 @@ const CACHE_STATUS_HEADER = "x-nv-cache";
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const FRESH = "no-store";
 const SSR_FRESH_SECONDS = 2;
-const SSR_STALE_SECONDS = 30;
+const SSR_STALE_SECONDS = 60;
 const SSR_CACHE_SECONDS = SSR_FRESH_SECONDS + SSR_STALE_SECONDS;
 const SSR_CACHE_CONTROL = "public, max-age=" + SSR_FRESH_SECONDS + ", stale-while-revalidate=" + SSR_STALE_SECONDS;
 const SSR_STORE_CACHE_CONTROL = "public, max-age=" + SSR_CACHE_SECONDS;
 const SSR_REFRESHING_MAX = 256;
-const DEFAULT_VARY = FRAGMENT_HEADER + ", sec-ch-ua-mobile, user-agent";
-const HUB_REPOS_SSR_MAX = 24;
-const HUB_FEED_SSR_MAX = 12;
-const REPO_FEED_SSR_MAX = 24;
+const DEFAULT_VARY = FRAGMENT_HEADER;
+const DEVICE_VARY = FRAGMENT_HEADER + ", sec-ch-ua-mobile, user-agent";
+const HUB_REPOS_SSR_MAX = 12;
+const HUB_FEED_SSR_MAX = 10;
+const REPO_FEED_SSR_MAX = 16;
+const HEAT_FLOOR = 0.08;
+const LANES_KEY = "/_nv_lanes";
+const SHELL_END = 'src="' + CLIENT_SCRIPT + '"';
+const LINK_HEADER = "<" + CLIENT_SCRIPT + ">; rel=modulepreload, <" + FONT_HREF + ">; rel=preload; as=font; type=font/woff2; crossorigin";
+const CODE_HEADERS = { link: LINK_HEADER + ", <" + DIFFS_CSS_HREF + ">; rel=preload; as=style" };
 const MOBILE_UA = /Mobile|Android|iPhone|iPod|Mobi/i;
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
 const README_NAME = /^readme(\.(md|markdown|txt|rst))?$/i;
@@ -33,7 +41,6 @@ const DIFF_FILES_HIGHLIGHT_MAX = 40;
 const BLOB_FETCH_PARALLEL = 12;
 const LOG_PAGE = 40;
 const HISTORY_PAGE = 60;
-const ASSET_VER = CLIENT_SCRIPT.slice(CLIENT_SCRIPT.lastIndexOf("-") + 1, CLIENT_SCRIPT.lastIndexOf(".")) || "1";
 const utf8 = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 const refreshing = new Set<string>();
 
@@ -237,11 +244,11 @@ function detectDiffView(request: Request, url: URL): { view: "unified" | "split"
   return { view: isMobileDevice(request) ? "unified" : "split", explicit: false };
 }
 
-function ssrCacheKey(url: URL, isFragment: boolean, isMobile: boolean): Request {
+function ssrCacheKey(url: URL, isFragment: boolean, device: string): Request {
   const key = new URL(url.origin + "/__ssr" + url.pathname);
   const params = new URLSearchParams(url.search);
   params.set("__frag", isFragment ? "1" : "0");
-  params.set("__dev", isMobile ? "m" : "d");
+  if (device !== "") params.set("__dev", device);
   params.set("__v", ASSET_VER);
   key.search = params.toString();
   return new Request(key.toString(), { method: "GET" });
@@ -290,7 +297,7 @@ async function serveCachedSsr(
     return response;
   }
   const edge = caches.default;
-  const cacheKey = ssrCacheKey(url, isFragment, isMobileDevice(request));
+  const cacheKey = ssrCacheKey(url, isFragment, vary === DEVICE_VARY ? (isMobileDevice(request) ? "m" : "d") : "");
   const clientCacheControl = immutable ? IMMUTABLE : SSR_CACHE_CONTROL;
   const storeCacheControl = immutable ? IMMUTABLE : SSR_STORE_CACHE_CONTROL;
   const hit = await edge.match(cacheKey);
@@ -343,28 +350,23 @@ async function serveCachedSsr(
   return new Response(clientBody, { status: response.status, headers });
 }
 
-function PageBox(props: { meta: PageMeta; children: ReactNode }) {
+function Chrome(props: { meta: PageMeta; children: ReactNode }) {
   const { meta, children } = props;
   return (
-    <Main>
-      <div
-        data-page=""
-        data-mode={meta.mode}
-        data-live-path={meta.livePath}
-        data-crumbs={JSON.stringify(meta.crumbs)}
-        data-nav={meta.nav ? JSON.stringify(meta.nav) : undefined}
-        data-series={meta.series}
-        style={{ display: "contents" }}
-      >
-        {children}
-      </div>
-    </Main>
+    <>
+      <Bar home={{ href: "/", label: "nanoversion" }} crumbs={meta.crumbs} />
+      {meta.nav && <Nav current={meta.nav.current} items={meta.nav.items} label="repository" />}
+      <Main>
+        <div data-page="" data-mode={meta.mode} data-live-path={meta.livePath} data-series={meta.series} style={{ display: "contents" }}>
+          {children}
+        </div>
+      </Main>
+    </>
   );
 }
 
 function Document(props: { meta: PageMeta; children: ReactNode }) {
   const { meta, children } = props;
-  const dummyNav: NavSpec = meta.nav ?? { current: "", items: [{ href: "/", label: "" }] };
   return (
     <html lang="en" className="z-theme-nanocode-base z_scheme-light-dark">
       <head>
@@ -378,16 +380,12 @@ function Document(props: { meta: PageMeta; children: ReactNode }) {
           href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23ea4c0a'/%3E%3C/svg%3E"
         />
         <link rel="preload" href={FONT_HREF} as="font" type="font/woff2" crossOrigin="anonymous" />
-        <style dangerouslySetInnerHTML={{ __html: CRITICAL_CSS }} />
+        <style dangerouslySetInnerHTML={{ __html: CSS_SLOT }} />
         <link rel="modulepreload" href={CLIENT_SCRIPT} />
       </head>
       <body className={siteStyles.body().className}>
-        <Bar home={{ href: "/", label: "nanoversion" }} crumbs={meta.crumbs} />
-        <div style={meta.nav ? undefined : { display: "none" }}>
-          <Nav current={dummyNav.current} items={dummyNav.items} label="repository" />
-        </div>
-        <div id="view">
-          <PageBox meta={meta}>{children}</PageBox>
+        <div id="app">
+          <Chrome meta={meta}>{children}</Chrome>
         </div>
         <script type="module" src={CLIENT_SCRIPT} />
       </body>
@@ -484,8 +482,29 @@ function HubView(props: { snapshot: HubSnapshot }) {
   );
 }
 
-function RepoLiveView(props: { repo: string; snapshot: Snapshot; refs: { name: string; id: string }[] }) {
-  const { repo, snapshot, refs } = props;
+function heatOpacity(value: number, max: number): number {
+  return Math.round((HEAT_FLOOR + (1 - HEAT_FLOOR) * Math.min(1, value / max)) * 100) / 100;
+}
+
+function LaneHeat(props: { heat: readonly number[]; lanes: number }) {
+  const { heat, lanes } = props;
+  const seed = Array.from({ length: lanes }, (_, lane) => Math.round((heat[lane] ?? 0) * 100) / 100);
+  const max = Math.max(1, ...seed);
+  let busiest = 0;
+  for (let lane = 1; lane < lanes; lane++) if (seed[lane] > seed[busiest]) busiest = lane;
+  return (
+    <Section title="Lanes" meta={plural(lanes, "lane") + (seed[busiest] > 0 ? " · hottest #" + busiest : "")}>
+      <div className="nv-heat" data-heat={JSON.stringify(seed)} aria-hidden="true">
+        {seed.map((value, lane) => (
+          <i key={lane} style={value > 0 ? { opacity: heatOpacity(value, max) } : undefined} />
+        ))}
+      </div>
+    </Section>
+  );
+}
+
+function RepoLiveView(props: { repo: string; snapshot: Snapshot; refs: { name: string; id: string }[]; lanes: number }) {
+  const { repo, snapshot, refs, lanes } = props;
   const now = snapshot.now;
   const landsPerMin = snapshot.series.lands.reduce((a, b) => a + b, 0);
   const rebasedPerMin = snapshot.series.rebased.reduce((a, b) => a + b, 0);
@@ -503,6 +522,7 @@ function RepoLiveView(props: { repo: string; snapshot: Snapshot; refs: { name: s
         <Stat label="Rebased" slot="rebased" tone="accent" value={rebasedPct} />
         <Stat label="Conflicts (1m)" slot="conflicts" tone="middle" value={conflictsPerMin.toLocaleString("en-US")} />
       </Stats>
+      {lanes > 1 && <LaneHeat heat={snapshot.lanes ?? []} lanes={lanes} />}
       {heads.length > 0 && (
         <Toolbar>
           {heads.slice(0, 12).map((ref) => (
@@ -981,8 +1001,8 @@ async function streamHtml(
   cacheControl: string,
   extraHeaders: Record<string, string> = {},
 ): Promise<Response> {
-  const root = isFragment ? <PageBox meta={meta}>{element}</PageBox> : <Document meta={meta}>{element}</Document>;
-  const stream = await renderToReadableStream(root);
+  const root = isFragment ? <Chrome meta={meta}>{element}</Chrome> : <Document meta={meta}>{element}</Document>;
+  const stream = styled(await renderToReadableStream(root), isFragment, SHELL_END);
   const headers = new Headers({
     "content-type": "text/html; charset=utf-8",
     "cache-control": cacheControl,
@@ -992,8 +1012,16 @@ async function streamHtml(
   if (isFragment) {
     headers.set(FRAGMENT_HEADER, "1");
     headers.set(TITLE_HEADER, encodeURIComponent(meta.title));
-  }
+  } else if (!headers.has("link")) headers.set("link", LINK_HEADER);
   return new Response(stream, { status, headers });
+}
+
+async function laneTotal(env: UiEnv, origin: string, repo: string, seen: number): Promise<number> {
+  const hit = await caches.default.match(new Request(origin + "/" + repo + LANES_KEY)).catch(() => undefined);
+  const cached = hit ? Number(await hit.text()) : Number.NaN;
+  const configured = Number(env.LANES ?? 1);
+  const lanes = Number.isInteger(cached) && cached >= 1 ? cached : Number.isInteger(configured) && configured >= 1 ? configured : 1;
+  return Math.min(LANES_MAX, Math.max(lanes, seen));
 }
 
 function emptyRepoSnapshot(repoName: string, now: number): Snapshot {
@@ -1004,6 +1032,7 @@ function emptyRepoSnapshot(repoName: string, now: number): Snapshot {
     feed: [],
     series: { lands: [], rebased: [], conflicts: [], refused: [] },
     agents: 0,
+    lanes: [],
     now,
   };
 }
@@ -1051,7 +1080,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
         if (presence.hub !== null) Object.assign(mergedHeads, presence.hub.heads);
         if (presence.exists) {
           const stub = env.REPOS.get(env.REPOS.idFromName(repoName));
-          const liveResp = await stub.fetch(new Request(url.origin + "/" + repoName + "/v1/ui/live")).catch(() => null);
+          const liveResp = await stub.fetch(new Request(url.origin + "/" + repoName + LIVE_PATH)).catch(() => null);
           if (liveResp !== null && liveResp.ok) {
             snapshot = (await liveResp.json()) as Snapshot;
             Object.assign(mergedHeads, snapshot.heads);
@@ -1065,6 +1094,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
         }
         const refs = headsToRefs(mergedHeads);
         const defRef = pickDefaultRef(refs)?.name ?? "main";
+        const lanes = await laneTotal(env, url.origin, repoName, snapshot.lanes?.length ?? 0);
         const meta: PageMeta = {
           title: repoName + " · nanoversion",
           crumbs: [{ href: "/" + repoName, label: repoName }],
@@ -1073,7 +1103,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
           mode: "repo",
           series: JSON.stringify(snapshot.series),
         };
-        return streamHtml(<RepoLiveView repo={repoName} snapshot={snapshot} refs={refs} />, meta, isFragment, 200, SSR_CACHE_CONTROL);
+        return streamHtml(<RepoLiveView repo={repoName} snapshot={snapshot} refs={refs} lanes={lanes} />, meta, isFragment, 200, SSR_CACHE_CONTROL);
       });
     }
 
@@ -1081,7 +1111,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
       const id = rest[0] ?? "";
       if (!HEX.test(id)) throw new ApiError(400, "invalid changeset id");
       const { view: diffView, explicit } = detectDiffView(request, url);
-      const vary = explicit ? FRAGMENT_HEADER : DEFAULT_VARY;
+      const vary = explicit ? FRAGMENT_HEADER : DEVICE_VARY;
       return await serveCachedSsr(request, context, url, isFragment, true, vary, async () => {
         const now = Date.now();
         const [diff, presence] = await Promise.all([diffData(repo, id), lookupRepoPresence(env, repoName)]);
@@ -1098,7 +1128,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
           livePath: "/api/r/" + repoName + "/live",
           mode: "static",
         };
-        return streamHtml(<ChangesetView repo={repoName} diff={diff} view={diffView} rendered={rendered} now={now} />, meta, isFragment, 200, IMMUTABLE);
+        return streamHtml(<ChangesetView repo={repoName} diff={diff} view={diffView} rendered={rendered} now={now} />, meta, isFragment, 200, IMMUTABLE, CODE_HEADERS);
       });
     }
 
@@ -1222,6 +1252,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
             isFragment,
             200,
             cache,
+            readme ? CODE_HEADERS : {},
           );
         }
         const blobPromise = renderBlobContent(repo, resolved.id, resolved.path, located);
@@ -1236,7 +1267,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
           livePath: "/api/r/" + repoName + "/live",
           mode: "static",
         };
-        return streamHtml(<BlobView repo={repoName} resolved={resolved} file={located} rendered={rendered} />, meta, isFragment, 200, cache);
+        return streamHtml(<BlobView repo={repoName} resolved={resolved} file={located} rendered={rendered} />, meta, isFragment, 200, cache, CODE_HEADERS);
       });
     }
 

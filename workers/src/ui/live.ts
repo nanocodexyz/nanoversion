@@ -1,10 +1,13 @@
 import { type Answer, toHex } from "../codec";
+import { LANE_NAME_SEPARATOR } from "../lanes";
 import { type Call } from "../steps";
 import { HUB_NAME, type Summary, summarize } from "./api";
 import { Reader, decodeChangeset, decodeLand, decodeWriteResponse, writeLandRef } from "./wire";
 
 export const LIVE_PATH = "/v1/ui/live";
-export const FLUSH_INTERVAL_MS = 100;
+export const LIVE_FLUSH_MS = 25;
+export const HUB_PUBLISH_MS = 100;
+export const HEAT_TAU_MS = 5000;
 export const DETAIL_LANDS_MAX = 12;
 export const RELAY_LANDS_MAX = 24;
 export const FEED_LANDS_MAX = 60;
@@ -38,6 +41,7 @@ export interface LiveItem {
   lands: LandEvent[];
   more: number;
   stats?: LiveStats;
+  lane?: number;
 }
 
 export interface Snapshot {
@@ -47,6 +51,7 @@ export interface Snapshot {
   feed: LandEvent[];
   series: { lands: number[]; rebased: number[]; conflicts: number[]; refused: number[] };
   agents: number;
+  lanes: number[];
   now: number;
 }
 
@@ -72,6 +77,46 @@ export function broadcast(state: DurableObjectState, message: unknown): void {
     try {
       socket.send(text);
     } catch {}
+  }
+}
+
+export function mergeItem(into: LiveItem | null, item: LiveItem, landsMax: number): LiveItem {
+  const out = into ?? { repo: item.repo, heads: {}, lands: [], more: 0, stats: emptyStats() };
+  Object.assign(out.heads, item.heads);
+  out.lands.push(...item.lands);
+  out.more += item.more;
+  addStats(out.stats!, item.stats ?? { ...emptyStats(), lands: item.lands.length + item.more });
+  if (out.lands.length > landsMax) {
+    out.more += out.lands.length - landsMax;
+    out.lands.splice(0, out.lands.length - landsMax);
+  }
+  return out;
+}
+
+export function laneOfName(name: string | undefined): number {
+  const at = name === undefined ? -1 : name.lastIndexOf(LANE_NAME_SEPARATOR);
+  if (at < 0) return 0;
+  const lane = Number(name!.slice(at + LANE_NAME_SEPARATOR.length));
+  return Number.isInteger(lane) && lane >= 0 ? lane : 0;
+}
+
+export class Heat {
+  private values: number[] = [];
+  private at = 0;
+  private decay(now: number): void {
+    if (now <= this.at) return;
+    const factor = Math.exp((this.at - now) / HEAT_TAU_MS);
+    for (let lane = 0; lane < this.values.length; lane++) this.values[lane] *= factor;
+    this.at = now;
+  }
+  add(lane: number, count: number, now: number): void {
+    this.decay(now);
+    while (this.values.length <= lane) this.values.push(0);
+    this.values[lane] += count;
+  }
+  snapshot(now: number): number[] {
+    this.decay(now);
+    return this.values.map((value) => Math.round(value * 100) / 100);
   }
 }
 
@@ -152,7 +197,13 @@ export class RepoLive {
   private relayedHeads = new Map<string, string>();
   private outbox: LiveItem | null = null;
   private outboxTimer: ReturnType<typeof setTimeout> | null = null;
+  private outLanes: Record<number, number> = {};
   private lastSend = 0;
+  private hubOut: LiveItem | null = null;
+  private hubTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastHub = 0;
+  private heat = new Heat();
+  private lane: number;
   private series = { lands: new Ring(SERIES_SECONDS), rebased: new Ring(SERIES_SECONDS), conflicts: new Ring(SERIES_SECONDS), refused: new Ring(SERIES_SECONDS) };
   private agents = new Map<string, number>();
   readonly totals = { published: 0, flushes: 0, lands: 0, detailed: 0, hubErrors: 0, relayed: 0, sends: 0 };
@@ -164,7 +215,9 @@ export class RepoLive {
     private hub: DurableObjectNamespace | undefined,
     private read: (call: Call) => Promise<Answer>,
     private relay: ((item: LiveItem) => void) | null = null,
-  ) {}
+  ) {
+    this.lane = laneOfName(state.id?.name);
+  }
 
   async accept(request: Request): Promise<Response> {
     const hello = await this.snapshot();
@@ -187,6 +240,7 @@ export class RepoLive {
       feed,
       series: { lands: this.series.lands.values(now), rebased: this.series.rebased.values(now), conflicts: this.series.conflicts.values(now), refused: this.series.refused.values(now) },
       agents,
+      lanes: this.heat.snapshot(now),
       now,
     };
   }
@@ -198,7 +252,7 @@ export class RepoLive {
     } catch {
       return;
     }
-    if (this.timer === null) this.timer = setTimeout(() => void this.flush(), Math.max(0, this.lastFlush + FLUSH_INTERVAL_MS - Date.now()));
+    if (this.timer === null) this.timer = setTimeout(() => void this.flush(), Math.max(0, this.lastFlush + LIVE_FLUSH_MS - Date.now()));
   }
 
   private heads(): Record<string, string> {
@@ -241,23 +295,28 @@ export class RepoLive {
         });
       }
       const detailed = landed.slice(-DETAIL_LANDS_MAX);
+      const answers = await Promise.all(
+        detailed.map(({ land }) => this.read({ method: "GET", target: "/v1/changeset/" + land.id, body: new Uint8Array(0) }).catch(() => null)),
+      );
       const lands: LandEvent[] = [];
-      for (const { ref, land } of detailed) {
-        const answer = await this.read({ method: "GET", target: "/v1/changeset/" + land.id, body: new Uint8Array(0) });
-        if (answer.status !== 200) continue;
-        const summary = summarize(decodeChangeset(land.id, answer.body));
-        if (stats.authors.length < ITEM_AUTHORS_MAX && !stats.authors.includes(summary.author)) stats.authors.push(summary.author);
-        lands.push({ ...summary, repo: this.repo, ref, previous: land.previous, rebased: land.rebased, attempts: land.attempts });
-      }
+      detailed.forEach(({ ref, land }, index) => {
+        const answer = answers[index];
+        if (answer === null || answer.status !== 200) return;
+        try {
+          const summary = summarize(decodeChangeset(land.id, answer.body));
+          if (stats.authors.length < ITEM_AUTHORS_MAX && !stats.authors.includes(summary.author)) stats.authors.push(summary.author);
+          lands.push({ ...summary, repo: this.repo, ref, previous: land.previous, rebased: land.rebased, attempts: land.attempts });
+        } catch {}
+      });
       this.totals.flushes++;
       this.totals.lands += landed.length;
       this.totals.detailed += lands.length;
-      const item: LiveItem = { repo: this.repo, heads, lands, more: landed.length - lands.length, stats };
+      const item: LiveItem = { repo: this.repo, heads, lands, more: landed.length - lands.length, stats, lane: this.lane };
       if (this.relay !== null) this.relay(item);
       else await this.relayed(item);
     } finally {
       this.timer = null;
-      if (this.pending.length > 0) this.timer = setTimeout(() => void this.flush(), FLUSH_INTERVAL_MS);
+      if (this.pending.length > 0) this.timer = setTimeout(() => void this.flush(), Math.max(0, this.lastFlush + LIVE_FLUSH_MS - Date.now()));
     }
   }
 
@@ -273,41 +332,47 @@ export class RepoLive {
     this.series.refused.add(stats.refused, now);
     if (this.agents.size > AGENTS_MAX) this.agents.clear();
     for (const author of stats.authors) this.agents.set(author, now);
-    if (this.outbox === null) this.outbox = { repo: item.repo, heads: { ...item.heads }, lands: [...item.lands], more: item.more, stats: { ...emptyStats(), authors: [] } };
-    else {
-      Object.assign(this.outbox.heads, item.heads);
-      this.outbox.lands.push(...item.lands);
-      this.outbox.more += item.more;
+    const lane = item.lane ?? this.lane;
+    if (stats.lands > 0) {
+      this.heat.add(lane, stats.lands, now);
+      this.outLanes[lane] = (this.outLanes[lane] ?? 0) + stats.lands;
     }
-    addStats(this.outbox.stats!, stats);
-    if (this.outbox.lands.length > RELAY_LANDS_MAX) {
-      this.outbox.more += this.outbox.lands.length - RELAY_LANDS_MAX;
-      this.outbox.lands.splice(0, this.outbox.lands.length - RELAY_LANDS_MAX);
-    }
+    this.outbox = mergeItem(this.outbox, { repo: item.repo, heads: item.heads, lands: item.lands, more: item.more, stats }, RELAY_LANDS_MAX);
     const feed = await this.loadFeed();
     feed.push(...item.lands);
     if (feed.length > FEED_LANDS_MAX) feed.splice(0, feed.length - FEED_LANDS_MAX);
     if (item.lands.length > 0) this.persistSoon();
-    if (this.outboxTimer === null) this.outboxTimer = setTimeout(() => this.send(), Math.max(0, this.lastSend + FLUSH_INTERVAL_MS - Date.now()));
+    if (this.outboxTimer === null) this.outboxTimer = setTimeout(() => this.send(), Math.max(0, this.lastSend + LIVE_FLUSH_MS - Date.now()));
   }
 
   private send(): void {
     this.outboxTimer = null;
     this.lastSend = Date.now();
     const item = this.outbox;
+    const lanes = this.outLanes;
     this.outbox = null;
+    this.outLanes = {};
     if (item === null) return;
     this.totals.sends++;
     let agents = 0;
     for (const seen of this.agents.values()) if (this.lastSend - seen <= AGENT_WINDOW_MS) agents++;
-    broadcast(this.state, { type: "lands", items: [item], agents });
-    if (this.hub) {
-      const stub = this.hub.get(this.hub.idFromName(HUB_NAME));
-      stub
-        .fetch("https://hub/hub/publish", { method: "POST", body: JSON.stringify(item) })
-        .then((response) => response.body?.cancel())
-        .catch(() => this.totals.hubErrors++);
-    }
+    broadcast(this.state, { type: "lands", items: [item], agents, lanes });
+    if (!this.hub) return;
+    this.hubOut = mergeItem(this.hubOut, item, RELAY_LANDS_MAX);
+    if (this.hubTimer === null) this.hubTimer = setTimeout(() => this.publishHub(), Math.max(0, this.lastHub + HUB_PUBLISH_MS - Date.now()));
+  }
+
+  private publishHub(): void {
+    this.hubTimer = null;
+    this.lastHub = Date.now();
+    const item = this.hubOut;
+    this.hubOut = null;
+    if (item === null || !this.hub) return;
+    const stub = this.hub.get(this.hub.idFromName(HUB_NAME));
+    stub
+      .fetch("https://hub/hub/publish", { method: "POST", body: JSON.stringify(item) })
+      .then((response) => response.body?.cancel())
+      .catch(() => this.totals.hubErrors++);
   }
 
   private persistSoon(): void {
