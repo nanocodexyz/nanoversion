@@ -70,6 +70,10 @@ export class Engine {
     this.exports.nv_reset();
   }
 
+  memoryBytes(): number {
+    return this.exports.memory.buffer.byteLength;
+  }
+
   unavailable(message: string): Outcome {
     return decodeOutcome(this.call("nv_unavailable", new TextEncoder().encode(message)));
   }

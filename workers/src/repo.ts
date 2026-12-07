@@ -1207,6 +1207,7 @@ export class RepoObject extends DurableObject<Env> {
     const combiner = this.open(scope);
     const lines = Object.entries(this.counts).map(([key, value]) => "repo_" + key + " " + value);
     lines.push("repo_ws_inflight " + this.wsInflight, "repo_ws_inflight_bytes " + this.wsInflightBytes);
+    lines.push("repo_wasm_bytes_max " + engines().memoryBytes(), "repo_seed_cache_bytes_max " + seedCacheBytes, "repo_log_ram_bytes_max " + this.logRamBytes);
     for (const [method, count] of Object.entries(this.rpcs)) lines.push("repo_rpc_" + method + " " + count);
     return combiner.stats() + lines.join("\n") + "\n" + (this.live?.stats() ?? "");
   }
