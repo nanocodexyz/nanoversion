@@ -68,6 +68,13 @@ const seedManifests = new Map<string, SeedManifest>();
 const seedLoads = new Map<string, Promise<SeedManifest | null>>();
 let seedCacheBytes = 0;
 let repoCache: ObjectCache | null = null;
+let isolateLogRamBytes = 0;
+let isolateLogRamBytesMax = 0;
+
+function trackLogRam(delta: number): void {
+  isolateLogRamBytes += delta;
+  isolateLogRamBytesMax = Math.max(isolateLogRamBytesMax, isolateLogRamBytes);
+}
 
 function isolateRepoCache(bytesMax: number): ObjectCache {
   repoCache ??= new ObjectCache(Math.min(bytesMax, REPO_CACHE_BYTES_CAP));
@@ -625,6 +632,7 @@ export class RepoObject extends DurableObject<Env> {
     this.counts.walBytesMax = Math.max(this.counts.walBytesMax, this.logBytes);
     if (batch.bytes !== null) {
       this.logRamBytes += batch.bytes.length;
+      trackLogRam(batch.bytes.length);
       for (const entry of batch.entries) {
         this.logObjects.set(entry.id, batch.bytes.subarray(entry.offset, entry.offset + entry.length));
         this.logSpilled.delete(entry.id);
@@ -646,6 +654,7 @@ export class RepoObject extends DurableObject<Env> {
       const held = batch.bytes;
       batch.bytes = null;
       this.logRamBytes -= held.length;
+      trackLogRam(-held.length);
       for (const entry of batch.entries) {
         const current = this.logObjects.get(entry.id);
         if (current !== undefined && current.buffer === held.buffer) {
@@ -924,7 +933,10 @@ export class RepoObject extends DurableObject<Env> {
         this.log.delete(batch.seq);
         this.usedSlots.delete(batch.slot);
         this.logBytes -= batch.byteLength;
-        if (batch.bytes !== null) this.logRamBytes -= batch.bytes.length;
+        if (batch.bytes !== null) {
+          this.logRamBytes -= batch.bytes.length;
+          trackLogRam(-batch.bytes.length);
+        }
         for (const entry of batch.entries) {
           if (batch.bytes !== null) {
             const held = this.logObjects.get(entry.id);
@@ -1214,7 +1226,7 @@ export class RepoObject extends DurableObject<Env> {
     const combiner = this.open(scope);
     const lines = Object.entries(this.counts).map(([key, value]) => "repo_" + key + " " + value);
     lines.push("repo_ws_inflight " + this.wsInflight, "repo_ws_inflight_bytes " + this.wsInflightBytes);
-    lines.push("repo_wasm_bytes_max " + engines().memoryBytes(), "repo_seed_cache_bytes_max " + seedCacheBytes, "repo_log_ram_bytes_max " + this.logRamBytes);
+    lines.push("repo_wasm_bytes_max " + engines().memoryBytes(), "repo_seed_cache_bytes_max " + seedCacheBytes, "repo_log_ram_bytes_max " + isolateLogRamBytesMax);
     for (const [method, count] of Object.entries(this.rpcs)) lines.push("repo_rpc_" + method + " " + count);
     return combiner.stats() + lines.join("\n") + "\n" + (this.live?.stats() ?? "");
   }
