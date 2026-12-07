@@ -50,6 +50,20 @@ const CONNS_SETTLE_MS: u64 = 200;
 const CONNS_PROGRESS_STEP: u64 = 50_000;
 const CONNS_RETRIES_MAX: u32 = 5;
 const CONNS_PROBE_THREADS: u64 = 8;
+const SERVER_STOP_WAIT_MS: u64 = 120_000;
+const SERVER_STOP_POLL_MS: u64 = 5;
+const SIGTERM: i32 = 15;
+
+unsafe extern "C" {
+    fn kill(pid: i32, signum: i32) -> i32;
+}
+
+fn has_exited(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next()) == Some('Z'),
+        Err(_) => true,
+    }
+}
 
 pub const COLUMNS: [&str; 11] = [
     "servers",
@@ -95,6 +109,21 @@ pub struct FleetPlan<'a> {
 pub struct Fleet {
     pub urls: Vec<String>,
     local: Vec<Process>,
+}
+
+impl Drop for Fleet {
+    fn drop(&mut self) {
+        for process in &self.local {
+            assert!(process.pid > 0 && process.pid <= i32::MAX as u32);
+            unsafe { kill(process.pid as i32, SIGTERM) };
+        }
+        let deadline = Instant::now() + Duration::from_millis(SERVER_STOP_WAIT_MS);
+        for process in &self.local {
+            while !has_exited(process.pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(SERVER_STOP_POLL_MS));
+            }
+        }
+    }
 }
 
 impl Fleet {
