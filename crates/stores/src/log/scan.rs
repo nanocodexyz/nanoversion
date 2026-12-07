@@ -377,9 +377,10 @@ impl LogStore {
         {
             let mut peer_pools = self.pack.peer_pools.lock().expect("log peer pools lock");
             peer_pools.sync_instance(&segments_dir, &owner)?;
+            let pool = peer_pools.pool(&segments_dir, &owner)?;
             let mut index = self.index.write().expect("log index lock");
             for (namespace, key_id, block_idx, slot) in decoded.entries {
-                let hash = peer_pools.hash(&segments_dir, &owner, key_id)?;
+                let hash = pool.hash(key_id)?;
                 index.insert(
                     tag(namespace, &hash),
                     Location {

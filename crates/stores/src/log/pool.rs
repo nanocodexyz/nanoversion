@@ -159,7 +159,7 @@ impl OwnPool {
     }
 }
 
-struct PeerPool {
+pub struct PeerPool {
     path: PathBuf,
     file: File,
     hashes: Vec<Hash>,
@@ -175,6 +175,17 @@ impl PeerPool {
         };
         pool.sync()?;
         Ok(pool)
+    }
+
+    #[inline]
+    pub fn hash(&mut self, id: u32) -> Result<Hash, StoreError> {
+        if let Some(hash) = self.hashes.get(id as usize) {
+            return Ok(*hash);
+        }
+        self.sync()?;
+        self.hashes.get(id as usize).copied().ok_or_else(|| StoreError::Protocol {
+            what: format!("hash id {id} missing from peer pool {}", self.path.display()),
+        })
     }
 
     fn sync(&mut self) -> Result<(), StoreError> {
@@ -203,21 +214,17 @@ pub struct PeerPools {
 }
 
 impl PeerPools {
-    pub fn hash(&mut self, segments_dir: &std::path::Path, instance: &str, id: u32) -> Result<Hash, StoreError> {
-        let pool = match self.pools.get_mut(instance) {
-            Some(pool) => pool,
-            None => {
-                let path = segments_dir.join(format!("{instance}{HASHES_SUFFIX}"));
-                let opened = PeerPool::open(path)?;
-                self.pools.entry(instance.to_string()).or_insert(opened)
-            }
-        };
-        if (id as usize) >= pool.hashes.len() {
-            pool.sync()?;
+    pub fn pool(&mut self, segments_dir: &std::path::Path, instance: &str) -> Result<&mut PeerPool, StoreError> {
+        if !self.pools.contains_key(instance) {
+            let path = segments_dir.join(format!("{instance}{HASHES_SUFFIX}"));
+            let opened = PeerPool::open(path)?;
+            self.pools.insert(instance.to_string(), opened);
         }
-        pool.hashes.get(id as usize).copied().ok_or_else(|| StoreError::Protocol {
-            what: format!("hash id {id} missing from peer pool {instance}"),
-        })
+        Ok(self.pools.get_mut(instance).expect("pool just opened"))
+    }
+
+    pub fn hash(&mut self, segments_dir: &std::path::Path, instance: &str, id: u32) -> Result<Hash, StoreError> {
+        self.pool(segments_dir, instance)?.hash(id)
     }
 
     pub fn sync_instance(&mut self, segments_dir: &std::path::Path, instance: &str) -> Result<(), StoreError> {

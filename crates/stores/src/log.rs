@@ -387,9 +387,8 @@ impl LogStore {
                     })?)
                 } else {
                     let mut peer_pools = self.pack.peer_pools.lock().expect("log peer pools lock");
-                    Arc::new(decode_solid_block(&pack.file, meta, &self.root, |id| {
-                        peer_pools.hash(&self.segments_dir, &pack.owner_instance, id)
-                    })?)
+                    let pool = peer_pools.pool(&self.segments_dir, &pack.owner_instance)?;
+                    Arc::new(decode_solid_block(&pack.file, meta, &self.root, |id| pool.hash(id))?)
                 };
                 self.pack
                     .block_cache
