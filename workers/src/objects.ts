@@ -38,6 +38,9 @@ class Pool {
       this.bytes -= entryCost(oldest, evicted);
     }
   }
+  has(id: string): boolean {
+    return this.entries.has(id);
+  }
   get size(): number {
     return this.entries.size;
   }
@@ -75,6 +78,7 @@ export class ObjectCache implements SharedCache {
     return found;
   }
   set(id: string, bytes: Uint8Array): void {
+    if (this.small.has(id) || this.large.has(id)) return;
     (bytes.length <= SMALL_OBJECT_BYTES_MAX ? this.small : this.large).set(id, bytes);
   }
   scoped(prefix: string): CacheView {

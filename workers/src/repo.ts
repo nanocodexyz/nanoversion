@@ -461,6 +461,7 @@ export class RepoObject extends DurableObject<Env> {
       writeBatch: (objects, refs, generation) => this.writeBatch(objects, refs, generation),
       readIndexed: (ids) => this.readEverywhere(ids),
       mirror: () => {},
+      stored: (id) => this.stored(id),
     };
   }
 
@@ -634,12 +635,12 @@ export class RepoObject extends DurableObject<Env> {
       this.logRamBytes += batch.bytes.length;
       trackLogRam(batch.bytes.length);
       for (const entry of batch.entries) {
+        if (this.logObjects.has(entry.id) || this.logSpilled.has(entry.id)) continue;
         this.logObjects.set(entry.id, batch.bytes.subarray(entry.offset, entry.offset + entry.length));
-        this.logSpilled.delete(entry.id);
       }
     } else {
       for (const entry of batch.entries) {
-        this.logObjects.delete(entry.id);
+        if (this.logObjects.has(entry.id) || this.logSpilled.has(entry.id)) continue;
         this.logSpilled.set(entry.id, { seq: batch.seq, slot: batch.slot, offset: entry.offset, length: entry.length });
       }
     }
@@ -1002,9 +1003,15 @@ export class RepoObject extends DurableObject<Env> {
     return loaded;
   }
 
+  private stored(id: string): boolean {
+    if (this.logObjects.has(id) || this.logSpilled.has(id)) return true;
+    for (const seq of this.loadIndex().candidates(id)) if (findIn(this.packIndex(seq).index, id) !== null) return true;
+    return false;
+  }
+
   private locate(id: string): { key: string; offset: number; length: number } | null {
     const index = this.loadIndex();
-    for (const seq of index.candidates(id)) {
+    for (const seq of index.candidates(id).sort((left, right) => left - right)) {
       const pack = this.packIndex(seq);
       const found = findIn(pack.index, id);
       if (found !== null) return { key: pack.key, ...found };
@@ -1012,7 +1019,7 @@ export class RepoObject extends DurableObject<Env> {
     if (index.oldestPack > 0) {
       this.counts.oldPackScans++;
       for (const row of this.ctx.storage.sql.exec<{ key: string; fingerprints: ArrayBuffer; entries: ArrayBuffer }>(
-        "SELECT key, fingerprints, entries FROM packindex WHERE seq < ? ORDER BY seq DESC",
+        "SELECT key, fingerprints, entries FROM packindex WHERE seq < ? ORDER BY seq",
         index.oldestPack,
       )) {
         const found = findIn({ fingerprints: new Uint8Array(row.fingerprints), entries: new Uint8Array(row.entries) }, id);

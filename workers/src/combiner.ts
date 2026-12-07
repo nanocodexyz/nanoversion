@@ -21,6 +21,7 @@ export interface RepoStorage {
   writeBatch(objects: Pending[], refs: Map<string, Uint8Array>, generation: number): Promise<void>;
   readIndexed: Lookaside;
   mirror(changes: Map<string, Uint8Array>): void;
+  stored?(id: string): boolean;
 }
 
 export interface Seed {
@@ -322,8 +323,10 @@ export class Combiner {
     context.fresh = this.created;
     for (const call of batch) {
       for (const seed of call.seeds) {
+        if (context.fetched.has(seed.id)) continue;
         context.fetched.set(seed.id, seed.bytes);
         this.remember(seed.id);
+        if (this.held.has(seed.id) || this.storage.stored?.(seed.id) === true) continue;
         written.set(seed.id, seed);
         this.cache.set(seed.id, seed.bytes);
       }
@@ -347,12 +350,13 @@ export class Combiner {
       this.resolveFailed(batch, "an earlier batch failed");
       return;
     }
-    for (const object of context.pending.values()) written.set(object.id, object);
-    const objects = [...written.values()];
-    for (const object of objects) {
-      this.inflight.set(object.id, object.bytes);
+    for (const object of context.pending.values()) {
       if (object.id.startsWith("changeset/")) this.remember(object.id);
+      if (written.has(object.id) || this.held.has(object.id) || this.storage.stored?.(object.id) === true) continue;
+      written.set(object.id, object);
     }
+    const objects = [...written.values()];
+    for (const object of objects) this.inflight.set(object.id, object.bytes);
     for (const [name, hash] of overlay.changes) this.speculative.set(name, hash);
     if ((target === TRAIN_PATH || target === ADOPT_PATH) && overlay.changes.size === 0) this.samples.requested = false;
     const flushed = this.writeBatch(objects, overlay.changes, generation);
