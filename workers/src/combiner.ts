@@ -1,6 +1,6 @@
 import { type Answer, decodeAnswers, encodeCalls, encodeWants } from "./codec";
 import { type Context } from "./engine";
-import { type ObjectCache, type Pending } from "./objects";
+import { type Pending, type SharedCache } from "./objects";
 import { DICTIONARY_REF, RefOverlay } from "./refs";
 import { type Bucket, type Call, type Engines, type Held, type Lookaside, newContext, run, unavailable } from "./steps";
 import { Histogram, type LandTiming } from "./timing";
@@ -138,7 +138,7 @@ export class Combiner {
     private bucket: Bucket,
     private storage: RepoStorage,
     readonly published: Map<string, Uint8Array>,
-    readonly cache: ObjectCache,
+    readonly cache: SharedCache,
     readonly repo: string,
   ) {
     this.speculative = new Map(published);
@@ -433,7 +433,7 @@ export class Combiner {
 
   stats(): string {
     const lines = Object.entries(this.totals).map(([key, value]) => "repo_" + key + " " + Math.round(value));
-    lines.push("repo_refs " + this.published.size, "repo_cache_objects " + this.cache.size, "repo_cache_bytes " + this.cache.bytesHeld);
+    lines.push("repo_refs " + this.published.size, "repo_cache_objects_max " + this.cache.size, "repo_cache_bytes_max " + this.cache.bytesHeld);
     for (const [phase, histogram] of Object.entries(this.histograms)) lines.push(...histogram.lines("repo_land_" + phase + "_ms"));
     lines.push("repo_cache_hits " + this.cache.hits, "repo_cache_misses " + this.cache.misses, "repo_dictionary " + (this.dictionary() === null ? 0 : 1));
     return lines.join("\n") + "\n";

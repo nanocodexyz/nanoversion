@@ -47,6 +47,7 @@ export const WS_INFLIGHT_BYTES_MAX = 16 * 1024 * 1024;
 export const SEED_KEY_SUFFIX = "/seed-bundle";
 export const SEED_INLINE_BYTES_MAX = 8 * 1024 * 1024;
 export const SEED_CACHE_BYTES_MAX = 32 * 1024 * 1024;
+export const REPO_CACHE_BYTES_CAP = 24 * 1024 * 1024;
 export const SEED_RECHECK_MS = 1000;
 
 const RECORD_OVERHEAD_BYTES = RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES;
@@ -66,6 +67,12 @@ interface PackSlice {
 const seedManifests = new Map<string, SeedManifest>();
 const seedLoads = new Map<string, Promise<SeedManifest | null>>();
 let seedCacheBytes = 0;
+let repoCache: ObjectCache | null = null;
+
+function isolateRepoCache(bytesMax: number): ObjectCache {
+  repoCache ??= new ObjectCache(Math.min(bytesMax, REPO_CACHE_BYTES_CAP));
+  return repoCache;
+}
 
 function seedBytes(manifest: SeedManifest): number {
   return manifest.index.fingerprints.length + manifest.index.entries.length + (manifest.pack?.length ?? 0);
@@ -406,7 +413,7 @@ export class RepoObject extends DurableObject<Env> {
     }
     this.repo = repo;
     if (scope.lanes > 1 && scope.hint !== scope.lane) void this.seedManifest();
-    const cache = new ObjectCache(Number(this.env.REPO_CACHE_BYTES_MAX));
+    const cache = isolateRepoCache(Number(this.env.REPO_CACHE_BYTES_MAX)).shared(repo + "\n");
     for (const object of this.warmed) cache.set(object.id, object.bytes);
     this.warmed = [];
     const combiner = new Combiner(engines, retryingBucket(this.env.OBJECTS), this.storage(), this.refs, cache, repo);
