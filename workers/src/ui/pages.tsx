@@ -4,7 +4,7 @@ import { styles as siteStyles } from "nds/site";
 import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, Nav, Repo as RepoCard, type RepoItem, Repos, Row, Rows, Section, Sparkline, Stat, Stats, Stream, Time, Toolbar, ago, plural, rate } from "nds/swarm";
 import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF } from "./assets";
 import { CSS_SLOT, RawHtml, styled } from "./css";
-import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
+import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, HUB_CACHE_TTL_MS, HUB_STALE_MS, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
 import { type EdgeHandle, type RenderedDiff, blameLinesHtml, changedLineSpan, escapeHtml, isBinaryBytes, plainFileHtml, recallBlameLines, recallDiffHtml, recallFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
 import { type HubSnapshot, type RepoRecord } from "./hub";
 import { LANES_MAX } from "../lanes";
@@ -1129,7 +1129,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
   try {
     if (parts.length === 0) {
       return await serveCachedSsr(request, context, url, isFragment, false, DEFAULT_VARY, async () => {
-        const snapshot = await hubSnapshot(env, 0, context);
+        const snapshot = await hubSnapshot(env, HUB_CACHE_TTL_MS, context, HUB_STALE_MS);
         const globalSeries = combineRates(snapshot.repos);
         const meta: PageMeta = {
           title: "nanoversion",

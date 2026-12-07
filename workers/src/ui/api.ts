@@ -32,7 +32,8 @@ const MEMO_BYTES_MAX = 48 * 1024 * 1024;
 const MEMO_ENTRY_OVERHEAD = 96;
 const FETCH_PARALLEL_MAX = 16;
 const R2_LIST_REPOS_MAX = 1000;
-const HUB_CACHE_TTL_MS = 2000;
+export const HUB_CACHE_TTL_MS = 2000;
+export const HUB_STALE_MS = 30_000;
 const LADDER_STEP_CHANGESETS = 8;
 const BLAME_WARM_CHANGESETS_MAX = 1000;
 const LADDER_PROBES_MAX = 4096;
@@ -654,13 +655,24 @@ async function fetchHubSnapshot(env: UiEnv, waiter?: Waiter): Promise<HubCacheEn
   return entry;
 }
 
-export async function hubSnapshot(env: UiEnv, maxAgeMs = 0, waiter?: Waiter): Promise<HubSnapshot> {
-  if (maxAgeMs > 0 && hubCache !== null && Date.now() - hubCache.atMs <= maxAgeMs) return hubCache.snapshot;
-  if (hubInflight !== null) return (await hubInflight).snapshot;
+function refreshHubSnapshot(env: UiEnv, waiter?: Waiter): Promise<HubCacheEntry> {
+  if (hubInflight !== null) return hubInflight;
   hubInflight = fetchHubSnapshot(env, waiter).finally(() => {
     hubInflight = null;
   });
-  return (await hubInflight).snapshot;
+  return hubInflight;
+}
+
+export async function hubSnapshot(env: UiEnv, maxAgeMs = 0, waiter?: Waiter, staleMs = 0): Promise<HubSnapshot> {
+  if (hubCache !== null && maxAgeMs > 0) {
+    const age = Date.now() - hubCache.atMs;
+    if (age <= maxAgeMs) return hubCache.snapshot;
+    if (age <= staleMs && waiter !== undefined) {
+      waiter.waitUntil(refreshHubSnapshot(env, waiter).catch(() => undefined));
+      return hubCache.snapshot;
+    }
+  }
+  return (await refreshHubSnapshot(env, waiter)).snapshot;
 }
 
 export async function lookupRepoPresence(env: UiEnv, repoName: string): Promise<RepoPresence> {
