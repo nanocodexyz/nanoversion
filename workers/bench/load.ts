@@ -8,6 +8,8 @@ import { Worker, isMainThread, parentPort, workerData } from "node:worker_thread
 
 const HASH_BYTES = 32;
 const FRAMES_WANTS_MAX = 4096;
+const WS_FRAMES_TAG = 0xffffffff;
+const WS_FRAME_HEADER_BYTES = 10;
 const TREE_VERSION = 1;
 const DIRECTORY_TAG = 0;
 const FNV_OFFSET = 0x811c9dc5;
@@ -581,6 +583,7 @@ class WsWriteClient {
 
   sendWrite(body: Uint8Array): Promise<{ status: number; body: Uint8Array }> {
     if (this.closed) return Promise.reject(new Error("websocket closed"));
+    if (this.nextTag >>> 0 === WS_FRAMES_TAG) this.nextTag = 1;
     const tag = this.nextTag >>> 0;
     this.nextTag = (this.nextTag + 1) >>> 0;
     const payload = Buffer.allocUnsafe(4 + body.length);
@@ -691,17 +694,37 @@ class WsWriteClient {
       if (message.length < 6) continue;
       cost.bytesIn += message.length;
       const tag = message.readUInt32LE(0);
-      const status = message.readUInt16LE(4);
-      const body = new Uint8Array(message.subarray(6));
-      const waiter = this.pending.get(tag);
-      if (waiter !== undefined) {
-        this.pending.delete(tag);
-        waiter.resolve({ status, body });
+      if (tag === WS_FRAMES_TAG) {
+        this.answerFrames(message);
+        continue;
       }
+      this.answer(tag, message.readUInt16LE(4), new Uint8Array(message.subarray(6)));
     }
     if (this.offset === this.buf.length) {
       this.buf = Buffer.alloc(0);
       this.offset = 0;
+    }
+  }
+
+  private answer(tag: number, status: number, body: Uint8Array): void {
+    const waiter = this.pending.get(tag);
+    if (waiter === undefined) return;
+    this.pending.delete(tag);
+    waiter.resolve({ status, body });
+  }
+
+  private answerFrames(message: Buffer): void {
+    const count = message.readUInt32LE(4);
+    let offset = 8;
+    for (let index = 0; index < count; index++) {
+      if (message.length - offset < WS_FRAME_HEADER_BYTES) return;
+      const tag = message.readUInt32LE(offset);
+      const status = message.readUInt16LE(offset + 4);
+      const length = message.readUInt32LE(offset + 6);
+      offset += WS_FRAME_HEADER_BYTES;
+      if (message.length - offset < length) return;
+      this.answer(tag, status, new Uint8Array(message.subarray(offset, offset + length)));
+      offset += length;
     }
   }
 
