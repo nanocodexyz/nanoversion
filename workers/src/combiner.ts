@@ -15,7 +15,7 @@ export const ADOPT_PATH = "/v1/edge/adopt";
 export const TRAIN_RETRY_MS = 60_000;
 export const TRAIN_CLASS_BYTES = 699_050;
 export const TRAIN_CLASS_SAMPLES_MAX = 2048;
-export const CREATED_CHANGESETS_MAX = 65536;
+export const CREATED_GENERATION_MAX = 4096;
 
 export interface RepoStorage {
   writeBatch(objects: Pending[], refs: Map<string, Uint8Array>, generation: number): Promise<void>;
@@ -90,6 +90,24 @@ const NO_SEEDS: Seed[] = [];
 const CLASS_BLOB = 0;
 const CLASS_OTHER = 1;
 
+export class Recent {
+  private current = new Set<string>();
+  private previous = new Set<string>();
+  constructor(readonly generationMax: number) {
+    if (!(generationMax > 0)) throw new Error("recent generation max must be positive");
+  }
+  add(id: string): void {
+    if (this.current.size >= this.generationMax) {
+      this.previous = this.current;
+      this.current = new Set();
+    }
+    this.current.add(id);
+  }
+  has(id: string): boolean {
+    return this.current.has(id) || this.previous.has(id);
+  }
+}
+
 export class Combiner {
   readonly totals = {
     calls: 0,
@@ -130,7 +148,7 @@ export class Combiner {
   private chain: Promise<void> = Promise.resolve();
   private commits = new Set<Promise<void>>();
   private generation = 0;
-  private created = new Set<string>();
+  private created = new Recent(CREATED_GENERATION_MAX);
   private samples = { bytes: [0, 0], counts: [0, 0], ids: [] as string[], requested: false, requestedMs: 0 };
 
   constructor(
@@ -393,7 +411,6 @@ export class Combiner {
   }
 
   private remember(id: string): void {
-    if (this.created.size >= CREATED_CHANGESETS_MAX) this.created.clear();
     this.created.add(id);
   }
 
