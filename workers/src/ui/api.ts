@@ -1,4 +1,4 @@
-import { HUB_REPOS_MAX, type HubSnapshot, type RepoRecord } from "./hub";
+import { HUB_LIST_PAGE_MAX, HUB_REPOS_MAX, type HubPage, type HubSnapshot, type RepoRecord } from "./hub";
 import { BINARY_TYPE } from "../codec";
 import { type ChangesetJson, type EntryJson, type FileKind, type WriteEditInput, decodeBlame, decodeBool, decodeChangeset, decodeHash, decodeHashes, decodeLand, decodeOptionHash, decodeRefs, decodeTree, decodeWriteResult, encodeCas, encodeMergeRequest, encodeWriteRequest } from "./wire";
 
@@ -294,7 +294,7 @@ export async function handleUi(request: Request, env: UiEnv, context: ExecutionC
   const url = new URL(request.url);
   const parts = url.pathname.split("/").slice(2);
   try {
-    if (parts[0] === "repos" && parts.length === 1) return await repos(env);
+    if (parts[0] === "repos" && parts.length === 1) return await repos(env, url);
     if (parts[0] === "live" && parts.length === 1) {
       if (!env.HUB) return json({ error: "no hub binding" }, FRESH, 501);
       return env.HUB.get(env.HUB.idFromName(HUB_NAME)).fetch(new Request(url.origin + "/hub/live", request));
@@ -541,11 +541,11 @@ async function raw(request: Request, context: ExecutionContext, repo: Repo, id: 
   return response;
 }
 
-async function fetchHubSnapshot(env: UiEnv, all = false): Promise<HubCacheEntry> {
+async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
   const [hubData, r2Prefixes] = await Promise.all([
     env.HUB
       ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
-          .fetch(all ? "https://hub/hub/live?all=1" : "https://hub/hub/live")
+          .fetch("https://hub/hub/live")
           .then(async (response) => (response.ok ? ((await response.json()) as HubSnapshot) : null))
           .catch(() => null)
       : Promise.resolve(null),
@@ -577,9 +577,9 @@ async function fetchHubSnapshot(env: UiEnv, all = false): Promise<HubCacheEntry>
     repoCount = listed.size;
   }
   const sorted = [...listed.values()].sort((left, right) => right.updated - left.updated || left.name.localeCompare(right.name));
-  const reposList = all ? sorted : sorted.slice(0, HUB_REPOS_MAX);
+  const reposList = sorted.slice(0, HUB_REPOS_MAX);
   const entry: HubCacheEntry = { snapshot: { type: "hello", repos: reposList, repoCount, landsTotal, feed, now }, byName: listed, atMs: Date.now() };
-  if (!all) hubCache = entry;
+  hubCache = entry;
   return entry;
 }
 
@@ -618,9 +618,33 @@ export async function lookupRepoPresence(env: UiEnv, repoName: string): Promise<
   return { exists: hasR2, hub: null };
 }
 
-async function repos(env: UiEnv): Promise<Response> {
-  const snapshot = (await fetchHubSnapshot(env, true)).snapshot;
-  return json({ repos: snapshot.repos }, FRESH);
+async function repos(env: UiEnv, url: URL): Promise<Response> {
+  const limit = Math.min(HUB_LIST_PAGE_MAX, Math.max(1, Math.trunc(Number(url.searchParams.get("limit"))) || HUB_LIST_PAGE_MAX));
+  const after = url.searchParams.get("after");
+  const query = "limit=" + limit + (after === null ? "" : "&after=" + encodeURIComponent(after));
+  const [hubPage, r2Prefixes] = await Promise.all([
+    env.HUB
+      ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
+          .fetch("https://hub/hub/list?" + query)
+          .then(async (response) => (response.ok ? ((await response.json()) as HubPage) : null))
+          .catch(() => null)
+      : Promise.resolve(null),
+    after === null
+      ? env.OBJECTS.list({ delimiter: "/", limit: R2_LIST_REPOS_MAX })
+          .then((objects) => objects.delimitedPrefixes)
+          .catch(() => [] as string[])
+      : Promise.resolve([] as string[]),
+  ]);
+  const listed = new Map<string, RepoRecord>();
+  for (const repo of hubPage?.repos ?? []) listed.set(repo.name, repo);
+  if (hubPage?.next === undefined) {
+    for (const prefix of r2Prefixes) {
+      const name = prefix.replace(/\/$/, "");
+      if (REPO_NAME.test(name) && !listed.has(name)) listed.set(name, { name, heads: {}, lands: 0, updated: 0, last: null, rates: [] });
+    }
+  }
+  const sorted = [...listed.values()].sort((left, right) => right.updated - left.updated || left.name.localeCompare(right.name));
+  return json(hubPage?.next === undefined ? { repos: sorted } : { repos: sorted, next: hubPage.next }, FRESH);
 }
 
 async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
