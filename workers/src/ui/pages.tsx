@@ -17,7 +17,7 @@ const CACHE_STATUS_HEADER = "x-nv-cache";
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const FRESH = "no-store";
 const SSR_FRESH_SECONDS = 2;
-const SSR_STALE_SECONDS = 60;
+const SSR_STALE_SECONDS = 86400;
 const SSR_CACHE_SECONDS = SSR_FRESH_SECONDS + SSR_STALE_SECONDS;
 const SSR_CACHE_CONTROL = "public, max-age=" + SSR_FRESH_SECONDS + ", stale-while-revalidate=" + SSR_STALE_SECONDS;
 const SSR_STORE_CACHE_CONTROL = "public, max-age=" + SSR_CACHE_SECONDS;
@@ -170,7 +170,11 @@ async function resolveRef(env: UiEnv, repo: Repo, rest: string[]): Promise<Resol
   if (rest.length > 0 && HEX.test(rest[0])) {
     return { ref: null, id: rest[0], path: rest.slice(1).join("/"), rev: rest[0] };
   }
-  const presence = await lookupRepoPresence(env, repo.name);
+  const [presence, direct] = await Promise.all([
+    lookupRepoPresence(env, repo.name),
+    rest.length > 0 ? repo.ref(rest[0]).catch(() => null) : Promise.resolve(null),
+  ]);
+  if (direct !== null) return { ref: rest[0], id: direct, path: rest.slice(1).join("/"), rev: rest[0] };
   if (!presence.exists) {
     throw new ApiError(404, rest.length === 0 ? "repository has no refs" : "no ref or changeset named " + rest[0]);
   }
@@ -187,8 +191,6 @@ async function resolveRef(env: UiEnv, repo: Repo, rest: string[]): Promise<Resol
     if (!def) throw new ApiError(404, "repository has no refs");
     return { ref: def.name, id: def.id, path: "", rev: def.name };
   }
-  const direct = await repo.ref(rest[0]).catch(() => null);
-  if (direct !== null) return { ref: rest[0], id: direct, path: rest.slice(1).join("/"), rev: rest[0] };
   if (rest.length > 1 && presence.hub !== null) {
     const hubNames = Object.keys(presence.hub.heads)
       .filter((name) => !name.startsWith("nv/"))
@@ -617,7 +619,7 @@ function TreeView(props: {
           History
         </a>
       </Toolbar>
-      <Section title={resolved.path || "Files"} meta={plural(sorted.length, "entry")}>
+      <Section title={resolved.path || "Files"} meta={plural(sorted.length, "item")}>
         <Rows>
           {resolved.path !== "" && (
             <Row

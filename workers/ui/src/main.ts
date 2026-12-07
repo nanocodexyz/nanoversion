@@ -282,14 +282,35 @@ function mount(root: Element): void {
   };
 }
 
+const PREFETCH_LINKS_MAX = 8;
+
 ticker(document, 15_000);
 const app = document.getElementById("app");
-if (app) mount(app);
-instant({
+const nav = instant({
   root: "#app",
   entriesMax: 32,
-  freshMs: 15_000,
+  freshMs: 60_000,
   hoverMs: 65,
   accept: (url) => !/^\/(api|v1|assets)\//.test(url.pathname),
-  onSwap: mount,
+  onSwap: (root) => {
+    mount(root);
+    prefetchNav();
+  },
 });
+
+function prefetchNav(): void {
+  const idle = window.requestIdleCallback ?? ((run: () => void) => setTimeout(run, 200));
+  idle(() => {
+    const seen = new Set<string>([location.pathname]);
+    for (const link of document.querySelectorAll<HTMLAnchorElement>("nav a[href^='/'], header a[href^='/']")) {
+      const url = new URL(link.href, location.href);
+      if (seen.has(url.pathname) || /^\/(api|v1|assets)\//.test(url.pathname)) continue;
+      seen.add(url.pathname);
+      nav.prefetch(url.href);
+      if (seen.size > PREFETCH_LINKS_MAX) break;
+    }
+  });
+}
+
+if (app) mount(app);
+prefetchNav();

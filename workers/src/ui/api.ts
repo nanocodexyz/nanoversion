@@ -31,6 +31,8 @@ const LADDER_STEP_CHANGESETS = 8;
 const BLAME_WARM_CHANGESETS_MAX = 1000;
 const LADDER_PROBES_MAX = 4096;
 const ROUNDS_FULL = /rounds_max/;
+const LOG_EDGE_STEPS_MAX = 8;
+const EDGE_PROTO_TARGET = /^\/v1\/(history|blame)\/[0-9a-f]{64}\//;
 
 export interface Summary {
   id: string;
@@ -135,12 +137,29 @@ export async function parallel<T, R>(items: T[], limit: number, work: (item: T) 
 export class Repo {
   constructor(
     readonly name: string,
-    private origin: string,
+    readonly origin: string,
     private inner: Inner,
     private authorization: string | null,
   ) {}
 
+  get shared(): boolean {
+    return this.authorization === null;
+  }
+
   async proto(target: string): Promise<Uint8Array> {
+    if (!this.shared || !EDGE_PROTO_TARGET.test(target)) return this.fetchProto(target);
+    const memoKey = this.name + "/p" + target;
+    const held = memo.get(memoKey) as Uint8Array | undefined;
+    if (held) return held;
+    const edgeKey = new Request(this.origin + "/__nv_proto/" + this.name + target);
+    const hit = await caches.default.match(edgeKey).catch(() => undefined);
+    if (hit) return remember(memoKey, new Uint8Array(await hit.arrayBuffer()));
+    const bytes = await this.fetchProto(target);
+    await caches.default.put(edgeKey, new Response(bytes, { headers: { "cache-control": IMMUTABLE } })).catch(() => undefined);
+    return remember(memoKey, bytes);
+  }
+
+  private async fetchProto(target: string): Promise<Uint8Array> {
     const headers: Record<string, string> = this.authorization === null ? {} : { authorization: this.authorization };
     const response = await this.inner(new Request(this.origin + "/" + this.name + target, { headers }));
     const bytes = new Uint8Array(await response.arrayBuffer());
@@ -302,9 +321,47 @@ async function cached(repo: Repo, endpoint: string, rest: string[], url: URL): P
   throw new ApiError(404, "no endpoint " + endpoint);
 }
 
+function logEdgeKey(repo: Repo, id: string, limit: number): Request {
+  return new Request(repo.origin + "/__nv_log/" + repo.name + "/" + id + "?limit=" + limit);
+}
+
+async function cachedLog(repo: Repo, id: string, limit: number): Promise<LogResult | null> {
+  const hit = await caches.default.match(logEdgeKey(repo, id, limit)).catch(() => undefined);
+  return hit ? ((await hit.json()) as LogResult) : null;
+}
+
+function spliceLog(head: Summary[], tail: LogResult, limit: number): LogResult {
+  const entries = head.concat(tail.entries).slice(0, limit);
+  if (entries.length < limit) return { entries, next: tail.next };
+  return { entries, next: entries[entries.length - 1].parents[0] ?? null };
+}
+
 export async function logData(repo: Repo, id: string, limit: number): Promise<LogResult> {
-  const entries: Summary[] = [];
+  if (!repo.shared) return walkLog(repo, id, limit, []);
+  const head: Summary[] = [];
   let cursor: string | null = id;
+  let result: LogResult | null = null;
+  while (cursor !== null && head.length < LOG_EDGE_STEPS_MAX) {
+    const [hit, changeset]: [LogResult | null, ChangesetJson] = await Promise.all([cachedLog(repo, cursor, limit), repo.changeset(cursor)]);
+    if (hit !== null) {
+      result = spliceLog(head, hit, limit);
+      break;
+    }
+    head.push(summarize(changeset));
+    cursor = changeset.parents[0] ?? null;
+  }
+  result ??= await walkLog(repo, cursor, limit, head);
+  if (head.length > 0) {
+    const body = JSON.stringify(result);
+    await caches.default
+      .put(logEdgeKey(repo, id, limit), new Response(body, { headers: { "content-type": "application/json", "cache-control": IMMUTABLE } }))
+      .catch(() => undefined);
+  }
+  return result;
+}
+
+async function walkLog(repo: Repo, start: string | null, limit: number, entries: Summary[]): Promise<LogResult> {
+  let cursor: string | null = start;
   while (cursor !== null && entries.length < limit) {
     const changeset: ChangesetJson = await repo.changeset(cursor);
     entries.push(summarize(changeset));
