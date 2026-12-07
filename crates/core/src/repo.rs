@@ -277,18 +277,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     }
 
     pub fn commit_for_land(&self, changeset: Changeset) -> Result<Hash, Refusal> {
-        self.check_limits(&changeset)?;
-        for parent in &changeset.parents {
-            if self.store.get(Namespace::Changeset, parent)?.is_none() {
-                return Err(Refusal::Missing {
-                    what: "changeset",
-                    key: *parent,
-                });
-            }
-        }
-        self.check_blobs(&changeset, |hash| {
-            Ok(self.store.get(Namespace::Blob, hash)?.map(|bytes| bytes.len()))
-        })?;
+        self.check_commit(&changeset)?;
         let bytes = changeset.encode();
         let id = Hash::of(&bytes);
         self.store.put(Namespace::Changeset, &id, &bytes)?;
@@ -298,9 +287,16 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     fn check_commit(&self, changeset: &Changeset) -> Result<(), Refusal> {
         self.check_limits(changeset)?;
         for parent in &changeset.parents {
-            self.changeset(parent)?;
+            if self.store.get(Namespace::Changeset, parent)?.is_none() {
+                return Err(Refusal::Missing {
+                    what: "changeset",
+                    key: *parent,
+                });
+            }
         }
-        self.check_blobs(changeset, |hash| Ok(Some(self.get_blob(hash)?.len())))
+        self.check_blobs(changeset, |hash| {
+            Ok(self.store.get(Namespace::Blob, hash)?.map(|bytes| bytes.len()))
+        })
     }
 
     fn check_blobs(&self, changeset: &Changeset, length: impl Fn(&Hash) -> Result<Option<usize>, Refusal>) -> Result<(), Refusal> {
