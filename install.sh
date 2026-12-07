@@ -93,9 +93,9 @@ for bin in nv nv-server; do
     printf 'nv installer: expected binary %s missing from archive\n' "$bin" >&2
     exit 1
   fi
-  cp "${tmp}/extract/${bin}" "${NV_INSTALL_DIR}/.${bin}.tmp.$$"
-  chmod 755 "${NV_INSTALL_DIR}/.${bin}.tmp.$$"
-  mv -f "${NV_INSTALL_DIR}/.${bin}.tmp.$$" "${NV_INSTALL_DIR}/${bin}"
+  cp "${tmp}/extract/${bin}" "${NV_INSTALL_DIR}/.${bin}.tmp"
+  chmod 755 "${NV_INSTALL_DIR}/.${bin}.tmp"
+  mv -f "${NV_INSTALL_DIR}/.${bin}.tmp" "${NV_INSTALL_DIR}/${bin}"
 done
 
 printf 'Installed nv and nv-server to %s\n' "$NV_INSTALL_DIR"
