@@ -27,6 +27,33 @@ nice -n 19 target/release/nanoversion-bench --markdown --sections scale --scale-
 
 `--sizes` adds commit-cost rows at 10,000 and 1,000,000 files; `--help` lists the other knobs. The conntrack, backlog and process limits matter on small VMs: with a conntrack table of 1,024 entries loopback SYNs are dropped under connection churn, and 1,024 agents against four servers need about 9,500 threads. The default sections take about 11 minutes here, fleet 2, fanout 2.5, and scale 3 minutes to import 10,000,000 files and 32 more to reach 1,000,000 changesets (`--framed` stores a third of the bytes and builds about 2.5x slower).
 
+### Live production & 96-core measurements (85613e2)
+
+Measured on commit `85613e2` with full denominators (every attempted request counted; failures and conflicts listed beside throughput).
+
+**Live Cloudflare Worker + Durable Objects (`https://nanoversion.nanocode.xyz`, 128 lanes):**
+
+| workload | passed / attempted | throughput | latency (full run) | latency (steady-state) | notes |
+| --- | --- | --- | --- | --- | --- |
+| Single hot ref (`512` agents x `40` lands, WS) | `20,480 / 20,480` (200 OK) | `3,959 lands/s` | `p50 111.7 ms`, `p99 229.7 ms` | `p50 111.5 ms`, `p99 229.7 ms` | `0` failed batches, `0` direct R2 packs, `$0.0166/M` excl. CPU/GB-s |
+| Single hot ref (`1,024` agents x `20` lands, WS, 1k seed files) | `20,000 / 20,480` (`480` path 409s) | `4,147 lands/s` | `p50 225.2 ms`, `p99 471.3 ms` | `p50 225.2 ms`, `p99 471.4 ms` | `0` disconnects, `0` failed batches, `$0.0131/M` excl. CPU/GB-s |
+| Multi-ref (`2,048` agents x `256` refs x `20` lands, WS, 8 workers) | `40,960 / 40,960` (200 OK) | `9,728 lands/s` | `p50 26.7 ms`, `p99 2,968 ms` | `p50 26.3 ms`, `p99 41.8 ms` | Full-run p99 reflects cold boot of 128 DOs; `0` failed batches |
+| Edge pack checkout cold-herd (`2,000` x `1,001` files, `64` parallel) | `2,000 / 2,000` | `532,303 files/s` (`49.5 MB/s`) | `p50 102 ms`, `p99 360 ms` | -- | `99.4%` edge cache hit (`1,988` edge / `12` store) |
+| Edge SSR UI (`/`, `/{repo}/live`) | -- | -- | Keep-alive TTFB `17.0-17.2 ms` p50 | Mobile 4x CPU / 150 ms RTT: `/live` `248 ms` LCP, `/` `472 ms` cold / `64 ms` warm | `4.89 KB gz` client JS, `3.48 KB gz` full CSS (pruned per response), shared immutable diff CSS |
+
+**Quiet 96-core bare metal (`Intel Xeon Platinum 8488C`, 188 GiB RAM, real PostgreSQL 16 `synchronous_commit=on`, local ext4):**
+
+| workload | throughput / size | latency / time | failures / caveats |
+| --- | --- | --- | --- |
+| PG 16 hot ref (`1` server, `128` agents, 100k files) | `7,979 lands/s` (`79,895` lands) | `p50 14.3 ms`, `p99 37.8 ms` | `57` conflicts, `0` refused, `0` retries |
+| PG 16 hot ref (`1` server, `1,024` agents, 100k files) | `13,086 lands/s` (`131,434` lands) | `p50 37.0 ms`, `p99 196 ms` | `662` conflicts, `0` refused, `0` retries |
+| PG 16 `team:256` (`1` server, `1,024` / `8,192` agents, 100k files) | `5,557 /s` / `5,113 /s` | `p50 24.6 ms` (`p99 334 ms`) / `p50 384 ms` (`p99 832 ms`) | `2` / `6` conflicts, `0` refused, `0` missing trees |
+| PG 16 reads (`8` servers, `1,024` agents, `NV_READ_PIPELINE=1` unpipelined) | `5,251,675 ops/s` (`42.0M` ops) | `p50 120 us`, `p99 2.1 ms` | `0` refused, `11.3 MiB` RSS |
+| PG 16 reads (`8` servers, `1,024` agents, `NV_READ_PIPELINE=16` pipelined) | `32,838,134 ops/s` (`262.8M` ops) | `p50 383 us`, `p99 2.5 ms` | `0` refused, `13.6 MiB` RSS, `1.3 ms` server CPU / 1k ops |
+| 100k-file full cold clone (default combiner on, ext4) | `69,914 files/s` (`31.4 MiB` wire) | `1,430 ms` full cold, `32.3 ms` sparse warm (`6,250` files) | `4/4` checkout rows passed |
+| 100k-file + 20k-changeset `log:` store (`--framed` vs raw) | `61.4 MiB` (`62.2 MiB` end) vs `657.0 MiB` raw (`128.2 MiB` git pack) | `7.4 s` framed vs `6.4 s` raw (`1.16x` wall) | Includes AVX-512 row-lane BLAKE3 (`563c2f3`) and 256 KiB solid blocks (`16558f0`) |
+| Single `nv-server` keep-alive connection capacity (`1bc03c4`) | `1,000,000 / 1,000,000` connections | `343,597` live `/v1/health` probes/s at `30 us` p99 while holding 1M open | `167.8 B/conn` RSS (`168.8 MiB` total, `96` threads) |
+
 ### This wave against the previous measurement
 
 | | previous (cfc0e67) | now |
