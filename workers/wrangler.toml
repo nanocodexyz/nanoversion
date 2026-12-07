@@ -15,6 +15,9 @@ run_worker_first = ["/*", "!/assets/*"]
 "shiki/langs" = "./src/ui/shiki-langs.ts"
 "@pierre/theming/themes" = "./src/ui/theme-catalog.ts"
 "@pierre/highlights/themes/loader" = "./src/ui/zed-theme-catalog.ts"
+"shiki/engine/oniguruma" = "./src/ui/shiki-engine.ts"
+"shiki/engine/javascript" = "./src/ui/shiki-engine.ts"
+"shiki/wasm" = "./src/ui/shiki-engine.ts"
 
 [[rules]]
 type = "CompiledWasm"
