@@ -71,23 +71,81 @@ export interface EncodedIndex {
   entries: Uint8Array;
 }
 
+const RADIX_SMALL_COUNT = 1024;
+
+function sortedByPrint(prints: Uint32Array, entries: PackEntry[]): Uint32Array {
+  const count = prints.length;
+  let from = new Uint32Array(count);
+  let to = new Uint32Array(count);
+  let keys = new Uint32Array(prints);
+  let keysNext = new Uint32Array(count);
+  for (let index = 0; index < count; index++) from[index] = index;
+  const bits = count < RADIX_SMALL_COUNT ? 8 : 11;
+  const passes = Math.ceil(32 / bits);
+  const mask = (1 << bits) - 1;
+  const buckets = new Uint32Array(1 << bits);
+  for (let pass = 0; pass < passes; pass++) {
+    const shift = pass * bits;
+    buckets.fill(0);
+    for (let index = 0; index < count; index++) buckets[(keys[index] >>> shift) & mask]++;
+    let total = 0;
+    for (let bucket = 0; bucket <= mask; bucket++) {
+      const size = buckets[bucket];
+      buckets[bucket] = total;
+      total += size;
+    }
+    for (let index = 0; index < count; index++) {
+      const key = keys[index];
+      const at = buckets[(key >>> shift) & mask]++;
+      keysNext[at] = key;
+      to[at] = from[index];
+    }
+    const swap = from;
+    from = to;
+    to = swap;
+    const swapKeys = keys;
+    keys = keysNext;
+    keysNext = swapKeys;
+  }
+  let start = 0;
+  while (start < count) {
+    const print = prints[from[start]];
+    let end = start + 1;
+    while (end < count && prints[from[end]] === print) end++;
+    if (end - start > 1) {
+      const run = Array.from(from.subarray(start, end));
+      run.sort((left, right) => (entries[left].id < entries[right].id ? -1 : entries[left].id > entries[right].id ? 1 : 0));
+      from.set(run, start);
+    }
+    start = end;
+  }
+  return from;
+}
+
 export function encodeIndex(entries: PackEntry[]): EncodedIndex {
   const count = entries.length;
-  const keyed = new Array<{ entry: PackEntry; print: number; first: number; second: number; hexStart: number }>(count);
+  const prints = new Uint32Array(count);
+  const firsts = new Uint8Array(count);
+  const seconds = new Uint8Array(count);
+  const starts = new Uint8Array(count);
   for (let index = 0; index < count; index++) {
-    const entry = entries[index];
-    const { first, second, hexStart } = parseTag(entry.id);
-    keyed[index] = { entry, print: fingerprintOf(entry.id, first, second, hexStart), first, second, hexStart };
+    const { first, second, hexStart } = parseTag(entries[index].id);
+    prints[index] = fingerprintOf(entries[index].id, first, second, hexStart);
+    firsts[index] = first;
+    seconds[index] = second;
+    starts[index] = hexStart;
   }
-  keyed.sort((left, right) => left.print - right.print || (left.entry.id < right.entry.id ? -1 : left.entry.id > right.entry.id ? 1 : 0));
+  const order = sortedByPrint(prints, entries);
   const fingerprints = new Uint8Array(count * 4);
   const out = new Uint8Array(count * INDEX_ENTRY_BYTES);
   for (let index = 0; index < count; index++) {
-    const { entry, print, first, second, hexStart } = keyed[index];
+    const item = order[index];
+    const entry = entries[item];
+    const hexStart = starts[item];
     const at = index * INDEX_ENTRY_BYTES;
-    writeU32LE(fingerprints, index * 4, print);
-    out[at] = first;
-    out[at + 1] = second;
+    writeU32LE(fingerprints, index * 4, prints[item]);
+    out[at] = firsts[item];
+    out[at + 1] = seconds[item];
     for (let byte = 0; byte < HASH_BYTES; byte++) {
       const high = HEX_VALUE[entry.id.charCodeAt(hexStart + byte * 2)];
       const low = HEX_VALUE[entry.id.charCodeAt(hexStart + byte * 2 + 1)];
