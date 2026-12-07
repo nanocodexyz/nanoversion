@@ -37,6 +37,29 @@ enum Segment {
 
 type ActiveMap = HashMap<(Namespace, Hash), Arc<[u8]>, KeyHashed>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Missing,
+    Same,
+    Different,
+}
+
+impl Found {
+    fn compared(equal: bool) -> Found {
+        match equal {
+            true => Found::Same,
+            false => Found::Different,
+        }
+    }
+}
+
+struct Candidate {
+    location: Location,
+    object: usize,
+    rank: usize,
+    outcome: Result<Option<Found>, StoreError>,
+}
+
 struct PackState {
     own_pool: RwLock<OwnPool>,
     peer_pools: Mutex<PeerPools>,
@@ -308,6 +331,17 @@ impl LogStore {
         namespace: Namespace,
         key: &Hash,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.visit_pack_record(pack, location, namespace, key, <[u8]>::to_vec)
+    }
+
+    fn visit_pack_record<T>(
+        &self,
+        pack: &PackSegment,
+        location: Location,
+        namespace: Namespace,
+        key: &Hash,
+        visit: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, StoreError> {
         let block_idx = location.offset as u32;
         let slot = location.length_hint as usize;
         let Some(&meta) = pack.blocks.get(block_idx as usize) else {
@@ -337,7 +371,7 @@ impl LogStore {
             if self.resolve_hash(pack, entry.key_id)? != *key {
                 return Ok(None);
             }
-            return reconstruct_passthrough_frame(&pack.file, &header, entry, &self.root).map(Some);
+            return reconstruct_passthrough_frame(&pack.file, &header, entry, &self.root).map(|frame| Some(visit(&frame)));
         }
         let cached = self.pack.block_cache.lock().expect("log cache lock").get_solid(cache_key);
         let decoded = match cached {
@@ -373,7 +407,152 @@ impl LogStore {
         }
         let start = entry.start as usize;
         let end = start + entry.len as usize;
-        Ok(Some(decoded.arena[start..end].to_vec()))
+        Ok(Some(visit(&decoded.arena[start..end])))
+    }
+
+    fn find_many(&self, objects: &[(Namespace, Hash, &[u8])], found: &mut [Found]) -> Result<(), StoreError> {
+        assert_eq!(objects.len(), found.len());
+        let mut pending = Vec::new();
+        {
+            let active = self.active.read().expect("log active lock");
+            for (object, &(namespace, key, bytes)) in objects.iter().enumerate() {
+                if found[object] != Found::Missing {
+                    continue;
+                }
+                match active.get(&(namespace, key)) {
+                    Some(existing) => found[object] = Found::compared(existing[..] == bytes[..]),
+                    None => pending.push(object),
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(pending.len());
+        {
+            let index = self.index.read().expect("log index lock");
+            let mut locations = Vec::new();
+            for &object in &pending {
+                let (namespace, key, _) = objects[object];
+                locations.clear();
+                index.find(tag(namespace, &key), &mut locations);
+                for (rank, &location) in locations.iter().enumerate() {
+                    candidates.push(Candidate {
+                        location,
+                        object,
+                        rank,
+                        outcome: Ok(None),
+                    });
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        candidates.sort_unstable_by_key(|candidate| {
+            (
+                candidate.location.segment,
+                candidate.location.offset,
+                candidate.object,
+                candidate.rank,
+            )
+        });
+        self.compare_candidates(objects, &mut candidates);
+        candidates.sort_unstable_by_key(|candidate| (candidate.object, candidate.rank));
+        let mut decided = usize::MAX;
+        for candidate in candidates {
+            if candidate.object == decided {
+                continue;
+            }
+            match candidate.outcome {
+                Ok(None) => {}
+                Ok(Some(outcome)) => {
+                    found[candidate.object] = outcome;
+                    decided = candidate.object;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn compare_candidates(&self, objects: &[(Namespace, Hash, &[u8])], candidates: &mut [Candidate]) {
+        let header_bytes = RECORD_HEADER_BYTES as usize;
+        let mut buffer = Vec::new();
+        let mut start = 0;
+        while start < candidates.len() {
+            let first = candidates[start].location;
+            let segment = self.segment_entry(first.segment);
+            let mut end = start + 1;
+            match &segment {
+                Segment::Log(file) if first.length_hint < LENGTH_INLINE_MAX => {
+                    let base = first.offset;
+                    let mut extent = first.offset + RECORD_HEADER_BYTES + first.length_hint;
+                    while end < candidates.len() {
+                        let next = candidates[end].location;
+                        let next_extent = next.offset + RECORD_HEADER_BYTES + next.length_hint;
+                        if next.segment != first.segment
+                            || next.length_hint >= LENGTH_INLINE_MAX
+                            || next.offset > extent + RECORD_TRAILER_BYTES
+                            || next_extent - base > SCAN_CHUNK_BYTES
+                        {
+                            break;
+                        }
+                        extent = extent.max(next_extent);
+                        end += 1;
+                    }
+                    buffer.clear();
+                    buffer.resize((extent - base) as usize, 0);
+                    if let Err(error) = file.read_exact_at(&mut buffer, base) {
+                        let error = unavailable("read", &self.root, &error);
+                        for candidate in &mut candidates[start..end] {
+                            candidate.outcome = Err(error.clone());
+                        }
+                        start = end;
+                        continue;
+                    }
+                    for candidate in &mut candidates[start..end] {
+                        let (namespace, key, bytes) = objects[candidate.object];
+                        let at = (candidate.location.offset - base) as usize;
+                        let header = parse_header(&buffer[at..at + header_bytes]);
+                        candidate.outcome = match (
+                            header.namespace == Some(namespace) && header.key == key,
+                            header.length == candidate.location.length_hint,
+                        ) {
+                            (false, _) => Ok(None),
+                            (true, false) => Err(StoreError::Corrupt { namespace, key }),
+                            (true, true) => {
+                                let body = &buffer[at + header_bytes..at + header_bytes + header.length as usize];
+                                Ok(Some(Found::compared(body == bytes)))
+                            }
+                        };
+                    }
+                }
+                Segment::Log(file) => {
+                    let candidate = &mut candidates[start];
+                    let (namespace, key, bytes) = objects[candidate.object];
+                    candidate.outcome = self
+                        .read_log_record(file, candidate.location, namespace, &key)
+                        .map(|body| body.map(|body| Found::compared(body[..] == bytes[..])));
+                }
+                Segment::Pack(pack) => {
+                    while end < candidates.len() && candidates[end].location.segment == first.segment {
+                        end += 1;
+                    }
+                    for candidate in &mut candidates[start..end] {
+                        let (namespace, key, bytes) = objects[candidate.object];
+                        candidate.outcome =
+                            self.visit_pack_record(pack, candidate.location, namespace, &key, |body| Found::compared(body == bytes));
+                    }
+                }
+                Segment::Reserved => {
+                    while end < candidates.len() && candidates[end].location.segment == first.segment {
+                        end += 1;
+                    }
+                }
+            }
+            start = end;
+        }
     }
 }
 
@@ -392,25 +571,20 @@ impl LogStore {
     }
 
     fn put_batch(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
-        let mut found: Vec<Option<Vec<u8>>> = Vec::with_capacity(objects.len());
-        for (namespace, key, _) in objects {
-            found.push(self.lookup(*namespace, key)?);
-        }
-        let missing = found.iter().any(Option::is_none);
+        let mut found = vec![Found::Missing; objects.len()];
+        self.find_many(objects, &mut found)?;
+        let missing = found.contains(&Found::Missing);
         if missing && self.config.canary != StoreCanary::LogSkipsPeerRefresh && self.refresh()? {
-            for (slot, (namespace, key, _)) in found.iter_mut().zip(objects) {
-                if slot.is_none() {
-                    *slot = self.lookup(*namespace, key)?;
-                }
-            }
+            self.find_many(objects, &mut found)?;
         }
         let mut fresh: Vec<(Namespace, Hash, &[u8])> = Vec::with_capacity(objects.len());
         let mut placed: HashMap<(Namespace, Hash), usize, KeyHashed> =
             HashMap::with_capacity_and_hasher(objects.len(), KeyHashed::default());
         for (existing, &(namespace, key, bytes)) in found.iter().zip(objects) {
             let matches = match existing {
-                Some(existing) => existing[..] == bytes[..],
-                None => match placed.get(&(namespace, key)) {
+                Found::Same => true,
+                Found::Different => false,
+                Found::Missing => match placed.get(&(namespace, key)) {
                     Some(&index) => fresh[index].2 == bytes,
                     None => {
                         placed.insert((namespace, key), fresh.len());
