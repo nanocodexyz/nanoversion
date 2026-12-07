@@ -48,6 +48,19 @@ pub trait Cache: Send + Sync {
     fn lookup(&self, namespace: Namespace, key: &Hash) -> Option<Vec<u8>>;
     fn insert(&self, namespace: Namespace, key: &Hash, bytes: &[u8]);
     fn usage(&self) -> Usage;
+
+    /// One answer per key, in order. Caches that guard their state with one lock override this to take it once per
+    /// batch instead of once per object.
+    fn lookup_many(&self, keys: &[Key]) -> Vec<Option<Vec<u8>>> {
+        keys.iter().map(|(namespace, key)| self.lookup(*namespace, key)).collect()
+    }
+
+    /// Same effect as inserting each item in order.
+    fn insert_many(&self, items: &[(Key, &[u8])]) {
+        for ((namespace, key), bytes) in items {
+            self.insert(*namespace, key, bytes);
+        }
+    }
 }
 
 struct Lru<V> {
@@ -139,6 +152,24 @@ impl Cache for MemoryCache {
     fn usage(&self) -> Usage {
         self.lru.lock().expect("cache lock").usage()
     }
+
+    fn lookup_many(&self, keys: &[Key]) -> Vec<Option<Vec<u8>>> {
+        // Touch every entry under one lock hold, then copy the bytes out with the lock released.
+        let held: Vec<Option<Arc<[u8]>>> = {
+            let mut lru = self.lru.lock().expect("cache lock");
+            keys.iter().map(|key| lru.touch(key)).collect()
+        };
+        held.into_iter().map(|bytes| bytes.map(|bytes| bytes.to_vec())).collect()
+    }
+
+    fn insert_many(&self, items: &[(Key, &[u8])]) {
+        // Copy into shared buffers before taking the lock so it is held only for the index updates.
+        let copies: Vec<(Key, Arc<[u8]>)> = items.iter().map(|(key, bytes)| (*key, Arc::from(*bytes))).collect();
+        let mut lru = self.lru.lock().expect("cache lock");
+        for (key, bytes) in copies {
+            let _ = lru.admit(key, bytes.len() as u64, bytes);
+        }
+    }
 }
 
 struct Flight {
@@ -195,35 +226,39 @@ impl<C: Cache> Tier<C> {
         )
     }
 
-    fn claim(&self, key: Key) -> (Arc<Flight>, bool) {
+    /// Claim every key under one hold of the flights lock. A key already in flight (including one claimed earlier in
+    /// this same batch) joins that flight instead of leading it.
+    fn claim_many(&self, keys: &[Key]) -> Vec<(Arc<Flight>, bool)> {
         let mut flights = self.flights.lock().expect("flights lock");
-        if let Some(flight) = flights.get(&key) {
-            return (Arc::clone(flight), false);
-        }
-        let flight = Arc::new(Flight {
-            done: Mutex::new(None),
-            ready: Condvar::new(),
-        });
-        flights.insert(key, Arc::clone(&flight));
-        (flight, true)
+        keys.iter()
+            .map(|key| {
+                if let Some(flight) = flights.get(key) {
+                    return (Arc::clone(flight), false);
+                }
+                let flight = Arc::new(Flight {
+                    done: Mutex::new(None),
+                    ready: Condvar::new(),
+                });
+                flights.insert(*key, Arc::clone(&flight));
+                (flight, true)
+            })
+            .collect()
     }
 
-    fn finish(&self, key: Key, flight: &Flight, fetched: Fetched) {
-        if let Ok(Some(bytes)) = &fetched {
-            Counters::add(&self.counters.upstream_objects, 1);
-            Counters::add(&self.counters.upstream_bytes, bytes.len() as u64);
-            self.cache.insert(key.0, &key.1, bytes);
+    /// Take the keys out of the flights table in one lock hold. Nobody can join a removed flight, so afterwards a
+    /// flight whose Arc is shared has waiters and an unshared one has none.
+    fn release(&self, keys: &[Key]) {
+        let mut flights = self.flights.lock().expect("flights lock");
+        for key in keys {
+            flights.remove(key);
         }
-        *flight.done.lock().expect("flight lock") = Some(fetched);
-        flight.ready.notify_all();
-        self.flights.lock().expect("flights lock").remove(&key);
     }
 
-    fn served(&self, found: &Option<Vec<u8>>) {
-        if let Some(bytes) = found {
-            Counters::add(&self.counters.served_objects, 1);
-            Counters::add(&self.counters.served_bytes, bytes.len() as u64);
-        }
+    fn served(&self, found: &[Option<Vec<u8>>]) {
+        let objects = found.iter().flatten().count() as u64;
+        let bytes: u64 = found.iter().flatten().map(|bytes| bytes.len() as u64).sum();
+        Counters::add(&self.counters.served_objects, objects);
+        Counters::add(&self.counters.served_bytes, bytes);
     }
 }
 
@@ -244,17 +279,41 @@ impl<C: Cache> Tier<C> {
             }
             Ok(frames)
         });
-        for (position, (index, flight)) in led.iter().enumerate() {
-            let one = match &fetched {
-                Ok(found) => Ok(found[position].clone()),
-                Err(error) => Err(error.clone()),
-            };
-            if let Ok(found) = &one {
-                answers[*index] = Some(found.clone());
+        match fetched {
+            Ok(frames) => {
+                // Cache the whole batch first, then leave the flights table, so a caller that no longer finds a
+                // flight finds the objects in the cache.
+                let found: Vec<(Key, &[u8])> = batch
+                    .iter()
+                    .zip(&frames)
+                    .filter_map(|(key, frame)| frame.as_deref().map(|frame| (*key, frame)))
+                    .collect();
+                Counters::add(&self.counters.upstream_objects, found.len() as u64);
+                Counters::add(
+                    &self.counters.upstream_bytes,
+                    found.iter().map(|(_, frame)| frame.len() as u64).sum(),
+                );
+                self.cache.insert_many(&found);
+                drop(found);
+                self.release(&batch);
+                for ((index, flight), frame) in led.iter().zip(frames) {
+                    if Arc::strong_count(flight) > 1 {
+                        *flight.done.lock().expect("flight lock") = Some(Ok(frame.clone()));
+                        flight.ready.notify_all();
+                    }
+                    answers[*index] = Some(frame);
+                }
+                Ok(())
             }
-            self.finish(wants[*index], flight, one);
+            Err(error) => {
+                self.release(&batch);
+                for (_, flight) in led {
+                    *flight.done.lock().expect("flight lock") = Some(Err(error.clone()));
+                    flight.ready.notify_all();
+                }
+                Err(error)
+            }
         }
-        fetched.map(|_| ())
     }
 }
 
@@ -270,31 +329,30 @@ impl<C: Cache> ObjectSource for Tier<C> {
     }
 
     fn get_frames(&self, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-        let mut answers: Vec<Option<Option<Vec<u8>>>> = vec![None; wants.len()];
-        let mut led = Vec::new();
-        let mut waiting = Vec::new();
-        for (index, want) in wants.iter().enumerate() {
-            if let Some(frame) = self.cache.lookup(want.0, &want.1) {
-                Counters::add(&self.counters.hits, 1);
-                answers[index] = Some(Some(frame));
-                continue;
+        let mut answers: Vec<Option<Option<Vec<u8>>>> = self.cache.lookup_many(wants).into_iter().map(|frame| frame.map(Some)).collect();
+        let hits = answers.iter().filter(|answer| answer.is_some()).count();
+        Counters::add(&self.counters.hits, hits as u64);
+        if hits < wants.len() {
+            let missing: Vec<usize> = (0..wants.len()).filter(|index| answers[*index].is_none()).collect();
+            let keys: Vec<Key> = missing.iter().map(|index| wants[*index]).collect();
+            let mut led = Vec::new();
+            let mut waiting = Vec::new();
+            for (index, (flight, leader)) in missing.into_iter().zip(self.claim_many(&keys)) {
+                match leader {
+                    true => led.push((index, flight)),
+                    false => waiting.push((index, flight)),
+                }
             }
-            let (flight, leader) = self.claim(*want);
-            if leader {
-                led.push((index, flight));
-            } else {
-                Counters::add(&self.counters.coalesced, 1);
-                waiting.push((index, flight));
+            Counters::add(&self.counters.coalesced, waiting.len() as u64);
+            if !led.is_empty() {
+                self.fetch(&led, wants, &mut answers)?;
             }
-        }
-        if !led.is_empty() {
-            self.fetch(&led, wants, &mut answers)?;
-        }
-        for (index, flight) in waiting {
-            answers[index] = Some(flight.wait()?);
+            for (index, flight) in waiting {
+                answers[index] = Some(flight.wait()?);
+            }
         }
         let answers: Vec<Option<Vec<u8>>> = answers.into_iter().map(|answer| answer.expect("every want answered")).collect();
-        answers.iter().for_each(|found| self.served(found));
+        self.served(&answers);
         Ok(answers)
     }
 }
