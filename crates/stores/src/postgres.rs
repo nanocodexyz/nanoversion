@@ -3,6 +3,7 @@ use crate::wire::{Connection, Outcome, Param, PostgresError, Step};
 use crate::{Config, check_ref_name};
 use nanoversion_core::{Hash, Namespace, ObjectStore, RefStore, StoreError};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,10 @@ const UPDATE_SQL: &str = "UPDATE nv_ref SET hash = $3 WHERE name = $1 AND hash =
 const LIST_SQL: &str = "SELECT name, hash FROM nv_ref WHERE starts_with(name, $1) ORDER BY name COLLATE \"C\" LIMIT $2";
 
 thread_local! {
-    static STAGED_PUTS: std::cell::RefCell<Vec<StagedPut>> = const { std::cell::RefCell::new(Vec::new()) };
+    static STAGED_PUTS: std::cell::RefCell<Vec<(u64, Vec<StagedPut>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+static STORE_IDS: AtomicU64 = AtomicU64::new(0);
 
 pub const PUT_BATCH_ROWS_MAX: usize = 1024;
 pub const PUT_BATCH_BYTES_MAX: usize = 16 << 20;
@@ -47,12 +50,36 @@ fn addressed(namespace: Namespace) -> bool {
 
 type StagedPut = (Namespace, Hash, Vec<u8>);
 
-fn take_staged() -> Vec<StagedPut> {
+fn take_staged(store: u64) -> Vec<StagedPut> {
     STAGED_PUTS.with(|cell| {
-        let staged = std::mem::take(&mut *cell.borrow_mut());
-        nanoversion_core::store::set_put_staged(false);
+        let mut stores = cell.borrow_mut();
+        let staged = match stores.iter().position(|(id, _)| *id == store) {
+            Some(index) => stores.swap_remove(index).1,
+            None => Vec::new(),
+        };
+        nanoversion_core::store::set_put_staged(!stores.is_empty());
         staged
     })
+}
+
+fn stage(store: u64, item: StagedPut) -> usize {
+    STAGED_PUTS.with(|cell| {
+        let mut stores = cell.borrow_mut();
+        let index = match stores.iter().position(|(id, _)| *id == store) {
+            Some(index) => index,
+            None => {
+                stores.push((store, Vec::new()));
+                stores.len() - 1
+            }
+        };
+        stores[index].1.push(item);
+        nanoversion_core::store::set_put_staged(true);
+        stores[index].1.len()
+    })
+}
+
+fn has_staged(store: u64) -> bool {
+    nanoversion_core::store::has_put_staged() && STAGED_PUTS.with(|cell| cell.borrow().iter().any(|(id, _)| *id == store))
 }
 
 fn pipelined(staged: &[StagedPut]) -> bool {
@@ -107,6 +134,7 @@ impl NamespacePrefix {
 }
 
 pub struct PostgresStore {
+    id: u64,
     address: PostgresAddress,
     config: Config,
     pool: Mutex<Pool>,
@@ -200,6 +228,7 @@ impl PostgresStore {
             }
         }
         Ok(PostgresStore {
+            id: STORE_IDS.fetch_add(1, Ordering::Relaxed),
             address,
             config,
             pool: Mutex::new(Pool {
@@ -432,7 +461,7 @@ impl PostgresStore {
 
 impl PostgresStore {
     fn flush_staged(&self, extra: Option<(Namespace, Hash, &[u8])>) -> Result<(), StoreError> {
-        let staged = take_staged();
+        let staged = take_staged(self.id);
         if staged.is_empty() {
             return match extra {
                 Some((namespace, key, bytes)) => self.put_single_direct(namespace, &key, bytes),
@@ -558,18 +587,12 @@ impl ObjectStore for PostgresStore {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
         if nanoversion_core::store::is_put_batching() && !matches!(namespace, Namespace::Derived(200)) && bytes.len() <= PUT_BATCH_BYTES_MAX
         {
-            let should_flush = STAGED_PUTS.with(|cell| {
-                let mut vec = cell.borrow_mut();
-                vec.push((namespace, *key, bytes.to_vec()));
-                nanoversion_core::store::set_put_staged(true);
-                vec.len() >= PUT_BATCH_ROWS_MAX
-            });
-            if should_flush {
+            if stage(self.id, (namespace, *key, bytes.to_vec())) >= PUT_BATCH_ROWS_MAX {
                 return self.flush_staged(None);
             }
             return Ok(());
         }
-        if nanoversion_core::store::has_put_staged() {
+        if has_staged(self.id) {
             return self.flush_staged(Some((namespace, *key, bytes)));
         }
         self.put_single_direct(namespace, key, bytes)
@@ -577,12 +600,12 @@ impl ObjectStore for PostgresStore {
 
     fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
         if objects.is_empty() {
-            if nanoversion_core::store::has_put_staged() {
+            if has_staged(self.id) {
                 return self.flush_staged(None);
             }
             return Ok(());
         }
-        if nanoversion_core::store::has_put_staged() {
+        if has_staged(self.id) {
             self.flush_staged(None)?;
         }
         if objects.len() == 1 {
@@ -593,7 +616,7 @@ impl ObjectStore for PostgresStore {
     }
 
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
-        if nanoversion_core::store::has_put_staged() {
+        if has_staged(self.id) {
             self.flush_staged(None)?;
         }
         let mut lease = self.acquire()?;
@@ -613,8 +636,8 @@ impl RefStore for PostgresStore {
     }
     fn compare_and_swap(&self, name: &str, expected: Option<Hash>, new: Hash) -> Result<bool, StoreError> {
         check_ref_name(name, &self.config)?;
-        if nanoversion_core::store::has_put_staged() {
-            let staged = take_staged();
+        if has_staged(self.id) {
+            let staged = take_staged(self.id);
             if pipelined(&staged) {
                 return self.put_and_swap(&staged, name, expected, new);
             }
