@@ -13,6 +13,8 @@ run_worker_first = ["/*", "!/assets/*"]
 
 [alias]
 "shiki/langs" = "./src/ui/shiki-langs.ts"
+"@pierre/theming/themes" = "./src/ui/theme-catalog.ts"
+"@pierre/highlights/themes/loader" = "./src/ui/zed-theme-catalog.ts"
 
 [[rules]]
 type = "CompiledWasm"
