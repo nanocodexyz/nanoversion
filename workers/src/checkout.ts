@@ -2,7 +2,7 @@ import { type Answer, BINARY_TYPE, toHex } from "./codec";
 import { toResponse } from "./serve";
 
 export const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
-export const RESPONSE_CACHE_BYTES_MAX = 16 * 1024 * 1024;
+export const RESPONSE_CACHE_BYTES_MAX = 32 * 1024 * 1024;
 const ZERO_COST = "do=0,r2-reads=0,r2-writes=0";
 const PACK_CHANGESET_PREFIX = "/v1/pack/changeset/";
 const PACK_TAG_TREE = 3;
@@ -12,6 +12,7 @@ interface CachedEntry {
   body: Uint8Array;
   contentType: string;
   etag?: string;
+  edgeHeaders?: Record<string, string>;
 }
 
 class ResponseCache {
@@ -78,6 +79,11 @@ function cachedHeaders(entry: CachedEntry, cache: string, cost: string): Record<
   };
   if (entry.etag !== undefined) headers.etag = entry.etag;
   return headers;
+}
+
+function edgeHeadersOf(entry: CachedEntry): Record<string, string> {
+  if (entry.edgeHeaders === undefined) entry.edgeHeaders = cachedHeaders(entry, "edge", ZERO_COST);
+  return entry.edgeHeaders;
 }
 
 function edgeStoreResponse(entry: CachedEntry): Response {
@@ -153,7 +159,7 @@ async function resolveCached(
   if (local !== undefined) {
     counters.responseHits++;
     deps.recordEdgeHit();
-    return new Response(local.body, { status: 200, headers: cachedHeaders(local, "edge", ZERO_COST) });
+    return new Response(local.body, { status: 200, headers: edgeHeadersOf(local) });
   }
   const existing = inflight.get(cacheKey);
   if (existing !== undefined) {
@@ -161,7 +167,7 @@ async function resolveCached(
     if (joined.kind === "cached") {
       counters.coalesced++;
       deps.recordEdgeHit();
-      return new Response(joined.entry.body, { status: 200, headers: cachedHeaders(joined.entry, "edge", ZERO_COST) });
+      return new Response(joined.entry.body, { status: 200, headers: edgeHeadersOf(joined.entry) });
     }
     if (joined.kind === "answer") {
       return toResponse(joined.answer, { "x-nv-cost": ZERO_COST });
