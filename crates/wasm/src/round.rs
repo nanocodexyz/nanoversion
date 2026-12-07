@@ -1,9 +1,9 @@
 use crate::host::Host;
 use crate::shared::{EdgeService, EdgeStore, Shared};
-use crate::stack::{Moved, Stacks};
+use crate::stack::{Keys, Moved, Stacks};
 use crate::write::commit_for_land;
 use nanoversion_core::codec::{DecodeError, Reader, Writer};
-use nanoversion_core::{Canary, Hash, LandLog, LandOutcome, Prepare, Prepared, RefStore, Refusal, Repo, Touched};
+use nanoversion_core::{Canary, Hash, LandLog, LandOutcome, Prepare, Prepared, RefStore, Refusal, Repo};
 use nanoversion_http::{Handler, Request, Response};
 use nanoversion_protocol::wire::{Limits, WriteRequest, WriteResponse, encode_land};
 use nanoversion_protocol::{BINARY_TYPE, percent_decode, ref_name_check, refusal_response};
@@ -103,7 +103,7 @@ pub fn round<H: Host>(service: &EdgeService<H>, calls: Vec<Request>, stacks: &St
             true => service.repo.store.get_ref(&name).ok().flatten(),
             false => None,
         };
-        let mut landed: Vec<(Option<Hash>, Hash, Touched)> = Vec::new();
+        let mut landed: Vec<(Option<Hash>, Hash, Keys)> = Vec::new();
         for ((index, id, write), result) in land_all(&service.repo, &name, before, candidates, stacks, &mut landed) {
             responses[index] = Some(land_response(id, write, result));
         }
@@ -163,11 +163,11 @@ fn land_all<H: Host>(
     head: Option<Hash>,
     candidates: Vec<Candidate>,
     stacks: &Stacks,
-    landed: &mut Vec<(Option<Hash>, Hash, Touched)>,
+    landed: &mut Vec<(Option<Hash>, Hash, Keys)>,
 ) -> Vec<Landed> {
     let mut done: Vec<Landed> = Vec::new();
     let mut ready: Vec<(Candidate, Prepared)> = Vec::new();
-    let mut proposed: BTreeMap<usize, Touched> = BTreeMap::new();
+    let mut proposed: BTreeMap<usize, Keys> = BTreeMap::new();
     for candidate in candidates {
         let prepared = match unchanged_prepare(repo, name, head, &candidate.1, stacks) {
             Some(prepared) => Prepare::Ready(prepared),
@@ -175,7 +175,7 @@ fn land_all<H: Host>(
         };
         match prepared {
             Prepare::Ready(prepared) => {
-                proposed.insert(candidate.0, Touched::of(&prepared.loaded.changes));
+                proposed.insert(candidate.0, Keys::of(&prepared.loaded.changes));
                 ready.push((candidate, prepared));
             }
             Prepare::Done(result) => done.push((candidate, result)),
