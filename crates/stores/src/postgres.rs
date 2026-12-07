@@ -41,6 +41,10 @@ pub const PUT_LEADERS_MAX: u32 = 16;
 pub const PUT_COALESCE_WAIT_US: u64 = 150;
 pub const PUT_LEADER_BACKLOG_MIN: usize = 128;
 
+fn addressed(namespace: Namespace) -> bool {
+    matches!(namespace, Namespace::Blob | Namespace::Tree | Namespace::Changeset)
+}
+
 #[derive(Clone, Copy)]
 struct NamespacePrefix {
     bytes: [u8; 12],
@@ -291,7 +295,7 @@ impl PostgresStore {
                 && prefixes[prev].as_str() == prefixes[index].as_str()
                 && objects[prev].1 == objects[index].1
             {
-                if objects[prev].2 != objects[index].2 {
+                if objects[prev].2 != objects[index].2 && !addressed(objects[index].0) {
                     duplicate_conflict = true;
                 }
                 continue;
@@ -336,7 +340,7 @@ impl PostgresStore {
             .zip(&prefixes)
             .map(
                 |((namespace, key, bytes), prefix)| match existing.get(&(prefix.as_str().as_bytes().to_vec(), key.0)) {
-                    Some(found) if found.as_slice() == *bytes => Ok(()),
+                    Some(found) if found.as_slice() == *bytes || addressed(*namespace) => Ok(()),
                     _ => Err(StoreError::Corrupt {
                         namespace: *namespace,
                         key: *key,
@@ -444,7 +448,7 @@ impl PostgresStore {
             return Ok(());
         }
         match self.read_object(&mut lease, namespace, key)? {
-            Some(existing) if existing == bytes => Ok(()),
+            Some(existing) if existing == bytes || addressed(namespace) => Ok(()),
             _ => Err(StoreError::Corrupt { namespace, key: *key }),
         }
     }
