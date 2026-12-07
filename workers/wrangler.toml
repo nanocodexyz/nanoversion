@@ -11,6 +11,9 @@ directory = "ui/build"
 binding = "ASSETS"
 run_worker_first = ["/*", "!/assets/*"]
 
+[alias]
+"shiki/langs" = "./src/ui/shiki-langs.ts"
+
 [[rules]]
 type = "CompiledWasm"
 globs = ["**/*.wasm"]
