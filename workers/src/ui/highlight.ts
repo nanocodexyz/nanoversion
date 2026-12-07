@@ -29,8 +29,52 @@ function themePair(): { light: DiffsThemeNames; dark: DiffsThemeNames } {
   };
 }
 
+const TOKEN_OPEN = '<span style="--diffs-token-dark:';
+const TOKEN_STYLE_END = '">';
+const TOKEN_CLOSE = "</span>";
+
+export function mergeTokens(html: string): string {
+  let out = "";
+  let copied = 0;
+  let from = 0;
+  let style = "";
+  let text = "";
+  let end = -1;
+  for (;;) {
+    const open = html.indexOf(TOKEN_OPEN, from);
+    if (open < 0) break;
+    from = open + TOKEN_OPEN.length;
+    const styleStart = open + 13;
+    const styleEnd = html.indexOf(TOKEN_STYLE_END, from);
+    if (styleEnd < 0) break;
+    const textStart = styleEnd + TOKEN_STYLE_END.length;
+    const textEnd = html.indexOf("<", textStart);
+    if (textEnd < 0 || !html.startsWith(TOKEN_CLOSE, textEnd)) continue;
+    const tokenStyle = html.slice(styleStart, styleEnd);
+    const tokenText = html.slice(textStart, textEnd);
+    const tokenEnd = textEnd + TOKEN_CLOSE.length;
+    from = tokenEnd;
+    if (end === open && tokenStyle === style) {
+      text += tokenText;
+      end = tokenEnd;
+      continue;
+    }
+    if (end >= 0) {
+      out += '<span style="' + style + '">' + text + TOKEN_CLOSE;
+      copied = end;
+    }
+    out += html.slice(copied, open);
+    copied = open;
+    style = tokenStyle;
+    text = tokenText;
+    end = tokenEnd;
+  }
+  if (end < 0) return html;
+  return out + '<span style="' + style + '">' + text + TOKEN_CLOSE + html.slice(end);
+}
+
 function shadowWrap(html: string): string {
-  return '<diffs-container><template shadowrootmode="open">' + html.replace(CORE_STYLE, CORE_LINK) + "</template></diffs-container>";
+  return '<diffs-container><template shadowrootmode="open">' + mergeTokens(html.replace(CORE_STYLE, CORE_LINK)) + "</template></diffs-container>";
 }
 
 function escapeHtml(input: string): string {
