@@ -456,9 +456,7 @@ function HubView(props: { snapshot: HubSnapshot }) {
             </li>
           ) : (
             visibleRepos.map((record) => (
-              <div key={record.name} data-lands={record.lands} style={{ display: "contents" }}>
-                <RepoCard repo={toRepoItem(record)} now={now} />
-              </div>
+              <RepoCard key={record.name} repo={toRepoItem(record)} now={now} />
             ))
           )}
         </Repos>
@@ -471,9 +469,7 @@ function HubView(props: { snapshot: HubSnapshot }) {
             </li>
           ) : (
             recent.map((land) => (
-              <div key={land.id} data-id={land.id} style={{ display: "contents" }}>
-                <Land land={toLandItem(land, true)} now={now} />
-              </div>
+              <Land key={land.id} land={toLandItem(land, true)} now={now} />
             ))
           )}
         </Stream>
@@ -550,9 +546,7 @@ function RepoLiveView(props: { repo: string; snapshot: Snapshot; refs: { name: s
             </li>
           ) : (
             recent.map((land) => (
-              <div key={land.id} data-id={land.id} style={{ display: "contents" }}>
-                <Land land={toLandItem(land, false)} now={now} />
-              </div>
+              <Land key={land.id} land={toLandItem(land, false)} now={now} />
             ))
           )}
         </Stream>
