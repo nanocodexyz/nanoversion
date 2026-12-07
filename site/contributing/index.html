@@ -76,7 +76,7 @@
     <span class="nv-code-label">Simulator CLI</span>
     <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
   </div>
-  <pre><code>nanoversion-sim [--seed N | --seeds A..B] [--steps M] [--canary NAME | --store-canary NAME | --canaries] [--verbose]</code></pre>
+  <pre><code><span style="color:#141414;--nv-t-dark:#e8e6e1">nanoversion-sim [--seed N | --seeds A..B] [--steps M] [--canary NAME | --store-canary NAME | --canaries] [--verbose]</span></code></pre>
 </div>
 <ul><li>Runs every seed <strong>twice</strong> with its seeded <code>xoshiro256**</code> PRNG to prove bitwise determinism (<code>Invariant::Determinism</code>).</li><li>Exercises core operations over <code>FramedStore</code> + <code>FaultStore</code> (with randomized LZ chain steps, delta depth, cache size, dictionary training threshold), batched land combining (<code>batch.rs</code>), the <code>wasm32</code> step machine (<code>edge.rs</code>), frame/segment corruption &amp; torn tails (<code>frames.rs</code>), and 3 concurrent handles over a 2-shard <code>log:</code> store (<code>stores.rs</code>).</li></ul>
 <h3 id="all-12-system-invariants-9-core-3-store">All 12 system invariants (9 core + 3 store)</h3>

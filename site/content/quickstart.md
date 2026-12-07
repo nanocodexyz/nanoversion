@@ -5,6 +5,20 @@ lead: Build the workspace, start an authoritative server on any object store (wi
 slug: quickstart
 ---
 
+## Install
+
+Install prebuilt `nv` and `nv-server` release binaries for macOS (Apple Silicon / Intel) and Linux:
+
+```bash title="Install nv and nv-server to ~/.local/bin"
+curl -fsSL https://nanoversion.nanocode.xyz/install.sh | sh
+```
+
+Set `NV_INSTALL_DIR` to customize the destination directory or `NV_VERSION=v0.1.0` to pin a release. You can also clone any hosted repository read-only with standard Git:
+
+```bash title="Read-only Git Smart-HTTP clone"
+git clone https://nanoversion.nanocode.xyz/<repo>.git
+```
+
 ## Build from source
 
 nanoversion has zero external Rust dependencies. `scripts/check` formats, lints, builds both native and `wasm32-unknown-unknown` targets, and runs the simulator sweep plus all 24 canaries.

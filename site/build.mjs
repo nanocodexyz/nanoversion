@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { codeToTokens, isSupportedLanguage } from "../workers/node_modules/@pierre/highlights/dist/index.js";
+import { themes } from "../workers/node_modules/nds/dist/Highlight.js";
 import { DIAGRAMS, NV_MARK_SVG } from "./diagrams.mjs";
 
 const SITE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -69,9 +71,54 @@ function renderInline(text) {
   return work.replace(/\u0000(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]);
 }
 
+const LANG_ALIASES = {
+  sh: "bash",
+  shell: "bash",
+  zsh: "bash",
+  rs: "rust",
+  ts: "typescript",
+  js: "javascript",
+  yml: "yaml",
+  py: "python",
+  md: "markdown",
+};
+
+function resolveHighlightLang(raw) {
+  const normalized = String(raw || "").trim().toLowerCase();
+  if (!normalized) return null;
+  if (isSupportedLanguage(normalized)) return normalized;
+  const aliased = LANG_ALIASES[normalized];
+  if (aliased && isSupportedLanguage(aliased)) return aliased;
+  return null;
+}
+
+function highlightCode(lang, content) {
+  const resolved = resolveHighlightLang(lang);
+  if (!resolved) return escapeHtml(content);
+  const result = codeToTokens(content, {
+    lang: resolved,
+    themes: { light: themes.light, dark: themes.dark },
+    defaultColor: "light",
+    cssVariablePrefix: "--nv-t-",
+  });
+  return result.tokens
+    .map((line) =>
+      line
+        .map((token) => {
+          const text = escapeHtml(token.content);
+          const style = token.htmlStyle;
+          if (!style) return text;
+          const css = typeof style === "string" ? style : Object.entries(style).map(([k, v]) => k + ":" + v).join(";");
+          return css ? '<span style="' + escapeHtml(css) + '">' + text + "</span>" : text;
+        })
+        .join("")
+    )
+    .join("\n");
+}
+
 function renderCodeBlock(lang, title, content) {
   const label = title || lang || "text";
-  return '<div class="nv-code">\n  <div class="nv-code-header">\n    <span class="nv-code-label">' + escapeHtml(label) + '</span>\n    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>\n  </div>\n  <pre><code>' + escapeHtml(content) + '</code></pre>\n</div>';
+  return '<div class="nv-code">\n  <div class="nv-code-header">\n    <span class="nv-code-label">' + escapeHtml(label) + '</span>\n    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>\n  </div>\n  <pre><code>' + highlightCode(lang, content) + '</code></pre>\n</div>';
 }
 
 function renderCliBlock(title, content) {

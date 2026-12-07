@@ -58,7 +58,7 @@
     <span class="nv-code-label">Syntax</span>
     <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
   </div>
-  <pre><code>nv clone URL DIR [--sparse dir1,dir2] [--ref main] [--objects TIER_URL] [--cache-bytes-max N]</code></pre>
+  <pre><code><span style="color:#141414;--nv-t-dark:#e8e6e1">nv clone URL DIR [--sparse dir1,dir2] [--ref main] [--objects TIER_URL] [--cache-bytes-max N]</span></code></pre>
 </div>
 <p>Creates a working copy in <code>DIR</code> (must not exist or must be empty). Walks trees level by level, fetches compressed frames via <code>POST /v1/frames</code>, verifies SHA-256 after unframing, and reports wire frame bytes transferred.</p>
 <div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Flag</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>--sparse dir1,dir2</code></td><td>full repo</td><td>Comma-separated directory prefixes to materialize.</td></tr>
@@ -84,9 +84,9 @@
     <span class="nv-code-label">Syntax</span>
     <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
   </div>
-  <pre><code>nv-server serve --listen ADDR --store URL
-  [--workers N] [--sync-writes 1|0] [--log-index-entries-max N]
-  [--land-combiner on|off] [--land-mailbox N] [--compress on|off]</code></pre>
+  <pre><code><span style="color:#141414;--nv-t-dark:#e8e6e1">nv-server serve --listen ADDR --store URL</span>
+<span style="color:#141414;--nv-t-dark:#e8e6e1">  [--workers N] [--sync-writes 1|0] [--log-index-entries-max N]</span>
+<span style="color:#141414;--nv-t-dark:#e8e6e1">  [--land-combiner on|off] [--land-mailbox N] [--compress on|off]</span></code></pre>
 </div>
 <p>Runs an authoritative stateless server wrapped in <code>FramedStore</code> over any store backend.</p>
 <div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Flag</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>--listen ADDR</code></td><td>required</td><td>Socket address to bind (e.g. <code>127.0.0.1:7400</code>).</td></tr>
@@ -104,7 +104,7 @@
     <span class="nv-code-label">Syntax</span>
     <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
   </div>
-  <pre><code>nv-server cache --listen ADDR --upstream URL --bytes-max N [--verify on|off] [--workers N]</code></pre>
+  <pre><code><span style="color:#141414;--nv-t-dark:#e8e6e1">nv-server cache --listen ADDR --upstream URL --bytes-max N [--verify on|off] [--workers N]</span></code></pre>
 </div>
 <p>Regional in-memory LRU tier serving <code>GET /v1/frame/...</code>, <code>POST /v1/frames</code>, <code>GET /v1/object/...</code>, <code>POST /v1/objects</code>, <code>GET /v1/health</code>, and <code>GET /v1/stats</code>. Coalesces concurrent misses for the same key.</p>
 <div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Flag</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>--listen ADDR</code></td><td>required</td><td>Bind address.</td></tr>
@@ -118,7 +118,7 @@
     <span class="nv-code-label">Syntax</span>
     <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
   </div>
-  <pre><code>nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--verify on|off] [--workers N]</code></pre>
+  <pre><code><span style="color:#141414;--nv-t-dark:#e8e6e1">nv-server daemon --listen ADDR --upstream URL --dir PATH --bytes-max N [--segment-bytes-max N] [--verify on|off] [--workers N]</span></code></pre>
 </div>
 <p>Per-node on-disk LRU tier storing opaque frames in append-only segment files (<code>DIR/NNNN.seg</code>) with CRC-32 record checksums, an in-memory offset index (single-<code>pread</code> hits), whole-segment LRU eviction, and automatic torn-tail truncation on restart.</p>
 <div class="nv-table-wrap"><table class="nv-table"><thead><tr><th>Flag</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>--dir PATH</code></td><td>required</td><td>Directory holding <code>NNNN.seg</code> segment files.</td></tr>
@@ -139,12 +139,12 @@
     <span class="nv-code-label">Syntax</span>
     <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
   </div>
-  <pre><code>nanoversion-bench [--markdown] [--framed]
-  [--sections lands,rebase,cost,checkout,agents,scale,fleet,fanout]
-  [--files 100000] [--history 10000] [--sizes 10000,100000] [--land-combiner on|off]
-  [--scale-files 1000000] [--scale-history 100000] [--scale-store log:WORK/scale-repo]
-  [--scale-checkpoints 1000,10000,100000] [--fleet-servers 1,2,4] [--fleet-agents 128,1024]
-  [--fanout-daemons 32,100] [--fanout-rounds 4]</code></pre>
+  <pre><code><span style="color:#141414;--nv-t-dark:#e8e6e1">nanoversion-bench [--markdown] [--framed]</span>
+<span style="color:#141414;--nv-t-dark:#e8e6e1">  [--sections lands,rebase,cost,checkout,agents,scale,fleet,fanout]</span>
+<span style="color:#141414;--nv-t-dark:#e8e6e1">  [--files 100000] [--history 10000] [--sizes 10000,100000] [--land-combiner on|off]</span>
+<span style="color:#141414;--nv-t-dark:#e8e6e1">  [--scale-files 1000000] [--scale-history 100000] [--scale-store log:WORK/scale-repo]</span>
+<span style="color:#141414;--nv-t-dark:#e8e6e1">  [--scale-checkpoints 1000,10000,100000] [--fleet-servers 1,2,4] [--fleet-agents 128,1024]</span>
+<span style="color:#141414;--nv-t-dark:#e8e6e1">  [--fanout-daemons 32,100] [--fanout-rounds 4]</span></code></pre>
 </div>
 <p>Default sections run <code>lands,rebase,cost,checkout,agents</code>. Opt into <code>scale</code>, <code>fleet</code>, and <code>fanout</code> via <code>--sections</code>.</p><footer class="nv-footer"><span>nanoversion · Rust std-only · TigerStyle</span><span class="nv-footer-links"><a href="/quickstart/">Quickstart</a><a href="/api/">HTTP API</a><a href="/workers/">Workers</a><a href="/benchmarks/">Benchmarks</a><a href="/ds/">Design System</a><a href="https://github.com/nanocodexyz/nanoversion" target="_blank" rel="noopener noreferrer">GitHub</a></span></footer></main></div>
   <script src="/ds/nv.js" defer></script>

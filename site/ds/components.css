@@ -498,6 +498,17 @@ body {
   white-space: pre;
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .nv-code span[style*="--nv-t-dark"] {
+    color: var(--nv-t-dark) !important;
+  }
+}
+
+:root[data-theme="dark"] .nv-code span[style*="--nv-t-dark"],
+.nv-theme-pane[data-preview="dark"] .nv-code span[style*="--nv-t-dark"] {
+  color: var(--nv-t-dark) !important;
+}
+
 /* CLI transcript block */
 .nv-cli {
   background-color: var(--nv-surface);

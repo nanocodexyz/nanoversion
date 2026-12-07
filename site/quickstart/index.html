@@ -50,7 +50,24 @@
           <li><a class="nv-sidebar-link" href="/architecture/"><span class="nv-ordinal">08 </span>Architecture</a></li>
           <li><a class="nv-sidebar-link" href="/benchmarks/"><span class="nv-ordinal">09 </span>Benchmarks</a></li>
           <li><a class="nv-sidebar-link" href="/contributing/"><span class="nv-ordinal">10 </span>Contributing</a></li>
-          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">11 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#build-from-source">Build from source</a></li><li><a class="nv-toc-link" href="#start-the-authoritative-server">Start the authoritative server</a></li><li><a class="nv-toc-link" href="#optional-add-cache-and-segment-daemon-tiers">Optional: add cache and segment daemon tiers</a></li><li><a class="nv-toc-link" href="#seed-a-repo-without-a-checkout-nv-write">Seed a repo without a checkout (nv write)</a></li><li><a class="nv-toc-link" href="#clone-sparse-clone-commit-land-and-sync">Clone, sparse clone, commit, land and sync</a></li><li><a class="nv-toc-link" href="#end-to-end-verification-scripts">End-to-end verification scripts</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">02 · Guide</div><h1 class="nv-title">Quickstart<span class="nv-dot">.</span></h1><p class="nv-lead">Build the workspace, start an authoritative server on any object store (with land combining and frame compression on by default), chain cache and segment daemon tiers, and land your first change.</p><h2 id="build-from-source">Build from source</h2>
+          <li><a class="nv-sidebar-link" href="/ds/"><span class="nv-ordinal">11 </span>Design System</a></li></ul></div><div class="nv-sidebar-group"><div class="nv-sidebar-heading">On this page</div><ul class="nv-sidebar-list"><li><a class="nv-toc-link" href="#install">Install</a></li><li><a class="nv-toc-link" href="#build-from-source">Build from source</a></li><li><a class="nv-toc-link" href="#start-the-authoritative-server">Start the authoritative server</a></li><li><a class="nv-toc-link" href="#optional-add-cache-and-segment-daemon-tiers">Optional: add cache and segment daemon tiers</a></li><li><a class="nv-toc-link" href="#seed-a-repo-without-a-checkout-nv-write">Seed a repo without a checkout (nv write)</a></li><li><a class="nv-toc-link" href="#clone-sparse-clone-commit-land-and-sync">Clone, sparse clone, commit, land and sync</a></li><li><a class="nv-toc-link" href="#end-to-end-verification-scripts">End-to-end verification scripts</a></li></ul></div></aside><main class="nv-main nv-prose"><div class="nv-eyebrow">02 · Guide</div><h1 class="nv-title">Quickstart<span class="nv-dot">.</span></h1><p class="nv-lead">Build the workspace, start an authoritative server on any object store (with land combining and frame compression on by default), chain cache and segment daemon tiers, and land your first change.</p><h2 id="install">Install</h2>
+<p>Install prebuilt <code>nv</code> and <code>nv-server</code> release binaries for macOS (Apple Silicon / Intel) and Linux:</p>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Install nv and nv-server to ~/.local/bin</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code><span style="color:#0a7c8c;--nv-t-dark:#3fd7e8">curl </span><span style="color:#141414;--nv-t-dark:#e8e6e1">-fsSL https</span><span style="color:#141414;--nv-t-dark:#e8e6e1">:</span><span style="color:#141414;--nv-t-dark:#e8e6e1">//nanoversion.nanocode.xyz/install.sh </span><span style="color:#141414;--nv-t-dark:#e8e6e1">| </span><span style="color:#0a7c8c;--nv-t-dark:#3fd7e8">sh</span></code></pre>
+</div>
+<p>Set <code>NV_INSTALL_DIR</code> to customize the destination directory or <code>NV_VERSION=v0.1.0</code> to pin a release. You can also clone any hosted repository read-only with standard Git:</p>
+<div class="nv-code">
+  <div class="nv-code-header">
+    <span class="nv-code-label">Read-only Git Smart-HTTP clone</span>
+    <button class="nv-code-copy" type="button" data-nv-copy><span aria-live="polite">Copy</span></button>
+  </div>
+  <pre><code><span style="color:#0a7c8c;--nv-t-dark:#3fd7e8">git </span><span style="color:#141414;--nv-t-dark:#e8e6e1">clone https</span><span style="color:#141414;--nv-t-dark:#e8e6e1">:</span><span style="color:#141414;--nv-t-dark:#e8e6e1">//nanoversion.nanocode.xyz/</span><span style="color:#141414;--nv-t-dark:#e8e6e1">&lt;</span><span style="color:#141414;--nv-t-dark:#e8e6e1">repo</span><span style="color:#141414;--nv-t-dark:#e8e6e1">&gt;</span><span style="color:#141414;--nv-t-dark:#e8e6e1">.git</span></code></pre>
+</div>
+<h2 id="build-from-source">Build from source</h2>
 <p>nanoversion has zero external Rust dependencies. <code>scripts/check</code> formats, lints, builds both native and <code>wasm32-unknown-unknown</code> targets, and runs the simulator sweep plus all 24 canaries.</p>
 <div class="nv-cli">
   <div class="nv-cli-header">
