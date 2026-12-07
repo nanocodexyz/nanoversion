@@ -22,6 +22,8 @@ const HISTORY_LIMIT_MAX = 200;
 const DIFF_FILES_MAX = 300;
 const PATHS_MAX = 5000;
 const R2_LIST_TTL_MS = 15_000;
+const R2_LIST_STALE_MS = 5 * 60_000;
+const R2_LIST_REFRESH_MS = 20_000;
 const PATHS_DEFAULT = 2000;
 const BLAME_CHANGESETS_MAX = 256;
 export const BLAME_LINES_MAX = 2000;
@@ -326,7 +328,7 @@ export async function handleUi(request: Request, env: UiEnv, context: ExecutionC
   const url = new URL(request.url);
   const parts = url.pathname.split("/").slice(2);
   try {
-    if (parts[0] === "repos" && parts.length === 1) return await repos(env, url);
+    if (parts[0] === "repos" && parts.length === 1) return await repos(env, url, context);
     if (parts[0] === "live" && parts.length === 1) {
       if (!env.HUB) return json({ error: "no hub binding" }, FRESH, 501);
       return env.HUB.get(env.HUB.idFromName(HUB_NAME)).fetch(new Request(url.origin + "/hub/live", request));
@@ -581,22 +583,41 @@ async function raw(request: Request, context: ExecutionContext, repo: Repo, id: 
   return response;
 }
 
-let r2Memo: { at: number; prefixes: Promise<string[]> } | null = null;
-
-function r2RepoPrefixes(env: UiEnv): Promise<string[]> {
-  if (r2Memo !== null && Date.now() - r2Memo.at < R2_LIST_TTL_MS) return r2Memo.prefixes;
-  const prefixes = env.OBJECTS.list({ delimiter: "/", limit: R2_LIST_REPOS_MAX })
-    .then((objects) => objects.delimitedPrefixes)
-    .catch(() => {
-      r2Memo = null;
-      return [] as string[];
-    });
-  r2Memo = { at: Date.now(), prefixes };
-  return prefixes;
+interface Waiter {
+  waitUntil(promise: Promise<unknown>): void;
 }
 
-async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
-  const prefixesPending = r2RepoPrefixes(env);
+let r2Listed: { at: number; prefixes: string[] } | null = null;
+let r2Refresh: { startedAt: number; pending: Promise<string[]> } | null = null;
+
+function refreshR2Prefixes(env: UiEnv): Promise<string[]> {
+  if (r2Refresh !== null && Date.now() - r2Refresh.startedAt < R2_LIST_REFRESH_MS) return r2Refresh.pending;
+  const pending: Promise<string[]> = env.OBJECTS.list({ delimiter: "/", limit: R2_LIST_REPOS_MAX })
+    .then((objects) => {
+      r2Listed = { at: Date.now(), prefixes: objects.delimitedPrefixes };
+      return objects.delimitedPrefixes;
+    })
+    .catch(() => r2Listed?.prefixes ?? [])
+    .finally(() => {
+      if (r2Refresh?.pending === pending) r2Refresh = null;
+    });
+  r2Refresh = { startedAt: Date.now(), pending };
+  return pending;
+}
+
+function r2RepoPrefixes(env: UiEnv, waiter?: Waiter): string[] | Promise<string[]> {
+  const age = r2Listed === null ? Infinity : Date.now() - r2Listed.at;
+  if (r2Listed !== null && age < R2_LIST_TTL_MS) return r2Listed.prefixes;
+  const refreshing = refreshR2Prefixes(env);
+  if (r2Listed !== null && age < R2_LIST_STALE_MS && waiter !== undefined) {
+    waiter.waitUntil(refreshing);
+    return r2Listed.prefixes;
+  }
+  return refreshing;
+}
+
+async function fetchHubSnapshot(env: UiEnv, waiter?: Waiter): Promise<HubCacheEntry> {
+  const prefixesPending = r2RepoPrefixes(env, waiter);
   const hubData = await (env.HUB
     ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
         .fetch("https://hub/hub/live")
@@ -633,10 +654,10 @@ async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
   return entry;
 }
 
-export async function hubSnapshot(env: UiEnv, maxAgeMs = 0): Promise<HubSnapshot> {
+export async function hubSnapshot(env: UiEnv, maxAgeMs = 0, waiter?: Waiter): Promise<HubSnapshot> {
   if (maxAgeMs > 0 && hubCache !== null && Date.now() - hubCache.atMs <= maxAgeMs) return hubCache.snapshot;
   if (hubInflight !== null) return (await hubInflight).snapshot;
-  hubInflight = fetchHubSnapshot(env).finally(() => {
+  hubInflight = fetchHubSnapshot(env, waiter).finally(() => {
     hubInflight = null;
   });
   return (await hubInflight).snapshot;
@@ -668,11 +689,11 @@ export async function lookupRepoPresence(env: UiEnv, repoName: string): Promise<
   return { exists: hasR2, hub: null };
 }
 
-async function repos(env: UiEnv, url: URL): Promise<Response> {
+async function repos(env: UiEnv, url: URL, waiter: Waiter): Promise<Response> {
   const limit = Math.min(HUB_LIST_PAGE_MAX, Math.max(1, Math.trunc(Number(url.searchParams.get("limit"))) || HUB_LIST_PAGE_MAX));
   const after = url.searchParams.get("after");
   const query = "limit=" + limit + (after === null ? "" : "&after=" + encodeURIComponent(after));
-  const prefixesPending = after === null ? r2RepoPrefixes(env) : null;
+  const prefixesPending = after === null ? r2RepoPrefixes(env, waiter) : null;
   const hubPage = await (env.HUB
     ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
         .fetch("https://hub/hub/list?" + query)

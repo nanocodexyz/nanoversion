@@ -1128,7 +1128,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
   try {
     if (parts.length === 0) {
       return await serveCachedSsr(request, context, url, isFragment, false, DEFAULT_VARY, async () => {
-        const snapshot = await hubSnapshot(env, 0);
+        const snapshot = await hubSnapshot(env, 0, context);
         const globalSeries = combineRates(snapshot.repos);
         const meta: PageMeta = {
           title: "nanoversion",
