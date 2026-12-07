@@ -62,9 +62,9 @@ pub struct LogStore {
     refreshes: AtomicU64,
 }
 
-#[derive(Default)]
 struct Peers {
     known: BTreeMap<String, Peer>,
+    directory: File,
     directory_modified: Option<SystemTime>,
 }
 
@@ -160,9 +160,11 @@ impl LogStore {
         crypto::random_bytes(&mut instance_bytes).map_err(|error| unavailable("read", Path::new("/dev/urandom"), &error))?;
         let instance = crypto::hex(&instance_bytes);
         let hashes_path = root.join("segments").join(format!("{instance}{HASHES_SUFFIX}"));
+        let segments_dir = root.join("segments");
+        let directory = File::open(&segments_dir).map_err(|error| unavailable("open", &segments_dir, &error))?;
         let store = LogStore {
             root: root.to_path_buf(),
-            segments_dir: root.join("segments"),
+            segments_dir,
             index: RwLock::new(Index::new(config.log_index_entries_max)),
             active: RwLock::new(ActiveMap::default()),
             config,
@@ -174,7 +176,11 @@ impl LogStore {
                 block_cache: Mutex::new(BlockCache::default()),
                 unsynced_packs: Mutex::new(Vec::new()),
             }),
-            peers: Mutex::new(Peers::default()),
+            peers: Mutex::new(Peers {
+                known: BTreeMap::new(),
+                directory,
+                directory_modified: None,
+            }),
             writer: Mutex::new(None),
             appended_bytes: AtomicU64::new(0),
             synced: Mutex::new(0),

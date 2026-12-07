@@ -238,7 +238,9 @@ impl LogStore {
     pub(super) fn refresh(&self) -> Result<bool, StoreError> {
         self.refreshes.fetch_add(1, Ordering::Relaxed);
         let mut peers = self.peers.lock().expect("log peers lock");
-        let modified = fs::metadata(&self.segments_dir)
+        let modified = peers
+            .directory
+            .metadata()
             .and_then(|metadata| metadata.modified())
             .map_err(|error| unavailable("stat", &self.segments_dir, &error))?;
         let mut found = false;
