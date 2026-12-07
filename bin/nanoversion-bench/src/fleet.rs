@@ -42,6 +42,7 @@ const READ_LATENCY_SAMPLE_MASK: u64 = 15;
 const POLLER_EVENTS_MAX: usize = 4096;
 const POLL_WAIT_MS: u64 = 5;
 const READ_SCRATCH_BYTES: usize = 64 * 1024;
+const READ_IN_BYTES_MIN: usize = 16 * 1024;
 const CONNECT_WINDOW_PER_DRIVER: usize = 256;
 const SOURCE_IP_CONNS_MAX: u64 = 20_000;
 const DRAIN_GRACE_MS: u64 = 500;
@@ -1482,10 +1483,12 @@ struct ReadConn {
     connected: bool,
     readable: bool,
     writable: bool,
+    hangup: bool,
     out_buf: Vec<u8>,
     out_pos: usize,
     in_buf: Vec<u8>,
     in_pos: usize,
+    in_end: usize,
     in_flight: VecDeque<(u8, Instant)>,
     pending_head: Option<(u16, bool, usize, usize)>,
 }
@@ -1507,10 +1510,12 @@ impl ReadConn {
             connected: false,
             readable: false,
             writable: false,
+            hangup: false,
             out_buf: Vec::with_capacity(pipeline_depth * 192),
             out_pos: 0,
-            in_buf: Vec::with_capacity(pipeline_depth * 1024),
+            in_buf: vec![0u8; (pipeline_depth * 1024).max(READ_IN_BYTES_MIN)],
             in_pos: 0,
+            in_end: 0,
             in_flight: VecDeque::with_capacity(pipeline_depth),
             pending_head: None,
         })
@@ -1541,14 +1546,35 @@ impl ReadConn {
         Ok(())
     }
 
-    fn read_more(&mut self, scratch: &mut [u8]) -> Result<bool, ()> {
+    fn make_room(&mut self) {
+        if self.in_pos > 0 {
+            self.in_buf.copy_within(self.in_pos..self.in_end, 0);
+            self.in_end -= self.in_pos;
+            self.in_pos = 0;
+        }
+        if self.in_end == self.in_buf.len() {
+            let grown = self.in_buf.len() * 2;
+            self.in_buf.resize(grown, 0);
+        }
+    }
+
+    fn read_more(&mut self) -> Result<bool, ()> {
         while self.readable {
-            match (&self.stream).read(scratch) {
+            if self.in_end == self.in_buf.len() {
+                self.make_room();
+            }
+            let room = self.in_buf.len() - self.in_end;
+            match (&self.stream).read(&mut self.in_buf[self.in_end..]) {
                 Ok(0) => {
                     self.readable = false;
                     return Ok(true);
                 }
-                Ok(count) => self.in_buf.extend_from_slice(&scratch[..count]),
+                Ok(count) => {
+                    self.in_end += count;
+                    if count < room && !self.hangup {
+                        self.readable = false;
+                    }
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     self.readable = false;
                     break;
@@ -1562,7 +1588,7 @@ impl ReadConn {
 
     fn next_response(&mut self) -> Result<Option<(u16, bool)>, String> {
         if self.pending_head.is_none() {
-            let avail = &self.in_buf[self.in_pos..];
+            let avail = &self.in_buf[self.in_pos..self.in_end];
             if avail.is_empty() {
                 return Ok(None);
             }
@@ -1570,19 +1596,14 @@ impl ReadConn {
         }
         if let Some((status, keep_alive, head_end, body_len)) = self.pending_head {
             let need = head_end + body_len;
-            if self.in_buf.len() - self.in_pos < need {
+            if self.in_end - self.in_pos < need {
                 return Ok(None);
             }
             self.in_pos += need;
             self.pending_head = None;
-            if self.in_pos == self.in_buf.len() {
-                self.in_buf.clear();
+            if self.in_pos == self.in_end {
                 self.in_pos = 0;
-            } else if self.in_pos >= 16384 && self.in_pos * 2 >= self.in_buf.len() {
-                let remaining = self.in_buf.len() - self.in_pos;
-                self.in_buf.copy_within(self.in_pos.., 0);
-                self.in_buf.truncate(remaining);
-                self.in_pos = 0;
+                self.in_end = 0;
             }
             return Ok(Some((status, keep_alive)));
         }
@@ -1647,7 +1668,6 @@ impl ReadAgent {
         now: Instant,
         deadline: Instant,
         poller: &Poller,
-        scratch: &mut [u8],
         stats: &mut ReadDriverStats,
     ) -> Fallible<()> {
         if self.done {
@@ -1712,7 +1732,7 @@ impl ReadAgent {
                 self.enter_backoff(now, stats);
                 return Ok(());
             }
-            let eof = match conn.read_more(scratch) {
+            let eof = match conn.read_more() {
                 Ok(eof) => eof,
                 Err(()) => {
                     self.close_conn(poller);
@@ -1792,7 +1812,6 @@ fn run_read_driver(
 ) -> Fallible<ReadDriverStats> {
     let mut poller = Poller::new(POLLER_EVENTS_MAX).map_err(|error| format!("poller: {error}"))?;
     let mut events = Vec::with_capacity(POLLER_EVENTS_MAX);
-    let mut scratch = vec![0u8; READ_SCRATCH_BYTES];
     let mut stats = ReadDriverStats::default();
     let count = endpoints.len() as u64;
     let mut agents = Vec::new();
@@ -1823,17 +1842,7 @@ fn run_read_driver(
             let idx = next_launch;
             next_launch += 1;
             launched += 1;
-            agents[idx].drive(
-                idx,
-                endpoints,
-                prepared,
-                pipeline_depth,
-                now,
-                deadline,
-                &poller,
-                &mut scratch,
-                &mut stats,
-            )?;
+            agents[idx].drive(idx, endpoints, prepared, pipeline_depth, now, deadline, &poller, &mut stats)?;
         }
         let mut active = 0usize;
         for (idx, agent) in agents.iter_mut().enumerate().take(next_launch) {
@@ -1846,17 +1855,7 @@ fn run_read_driver(
                     continue;
                 }
                 if now >= until {
-                    agent.drive(
-                        idx,
-                        endpoints,
-                        prepared,
-                        pipeline_depth,
-                        now,
-                        deadline,
-                        &poller,
-                        &mut scratch,
-                        &mut stats,
-                    )?;
+                    agent.drive(idx, endpoints, prepared, pipeline_depth, now, deadline, &poller, &mut stats)?;
                 }
             }
             if !agent.done {
@@ -1882,17 +1881,8 @@ fn run_read_driver(
             let Some(conn) = agent.conn.as_mut() else { continue };
             conn.readable |= readiness.readable;
             conn.writable |= readiness.writable;
-            agent.drive(
-                idx,
-                endpoints,
-                prepared,
-                pipeline_depth,
-                event_now,
-                deadline,
-                &poller,
-                &mut scratch,
-                &mut stats,
-            )?;
+            conn.hangup |= readiness.hangup;
+            agent.drive(idx, endpoints, prepared, pipeline_depth, event_now, deadline, &poller, &mut stats)?;
         }
     }
     Ok(stats)
