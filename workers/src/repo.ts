@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { encodeAuthorize } from "./auth";
 import { type Answer, type WsAnswer, concat, encodeWsWriteFrames, encodeWsWriteResponse, toHex } from "./codec";
-import { Combiner, type RepoStorage, type Seed } from "./combiner";
+import { Combiner, type Queued, type RepoStorage, type Seed, type Sink } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
 import { type PackEntry, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES, encodePack, indexPack } from "./pack";
 import { type EncodedIndex, INDEX_CACHED_PACKS_MAX, PackIndex, encodeIndex, findIn } from "./packindex";
@@ -330,6 +330,7 @@ export class RepoObject extends DurableObject<Env> {
   private lastRelayMs = 0;
   private seedWanted = false;
   private wsMetas = new WeakMap<WebSocket, WsWriteMeta>();
+  private wsSinks = new WeakMap<WebSocket, Sink>();
   private wsOut = new Map<WebSocket, WsAnswer[]>();
   private wsFlushing = false;
   private wsInflight = 0;
@@ -576,7 +577,7 @@ export class RepoObject extends DurableObject<Env> {
     const combiner = this.open(scope);
     if (bodies.some(isSeedWrite)) this.seedWanted = true;
     void this.adoptDictionary(combiner, scope).catch(() => {});
-    const results = await combiner.submitBatch(bodies.map((body) => ({ method: "POST", target: "/v1/write", body })));
+    const results = await combiner.submitBatch("POST", "/v1/write", bodies);
     return {
       answers: results.map((result) => result.answer),
       dictionary: combiner.dictionary(),
@@ -1250,6 +1251,20 @@ export class RepoObject extends DurableObject<Env> {
     return meta;
   }
 
+  private wsSink(socket: WebSocket): Sink {
+    const known = this.wsSinks.get(socket);
+    if (known !== undefined) return known;
+    const sink: Sink = {
+      settle: (entry: Queued, answer: Answer): void => {
+        this.wsInflight--;
+        this.wsInflightBytes -= entry.body.length;
+        this.wsAnswer(socket, entry.slot, answer.status, answer.body);
+      },
+    };
+    this.wsSinks.set(socket, sink);
+    return sink;
+  }
+
   private wsAnswer(socket: WebSocket, tag: number, status: number, body: Uint8Array): void {
     const queued = this.wsOut.get(socket);
     if (queued === undefined) this.wsOut.set(socket, [{ tag, status, body }]);
@@ -1309,12 +1324,7 @@ export class RepoObject extends DurableObject<Env> {
     void this.adoptDictionary(combiner, scope).catch(() => {});
     this.wsInflight++;
     this.wsInflightBytes += body.length;
-    const bytes = body.length;
-    void combiner.submitTimed({ method: "POST", target: "/v1/write", body }).then(({ answer }) => {
-      this.wsInflight--;
-      this.wsInflightBytes -= bytes;
-      this.wsAnswer(socket, tag, answer.status, answer.body);
-    });
+    combiner.enqueue("POST", "/v1/write", body, this.wsSink(socket), tag);
   }
 
   webSocketClose(socket: WebSocket, code: number): void {

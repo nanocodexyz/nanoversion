@@ -113,28 +113,74 @@ class Reader {
   }
 }
 
-export function encodeCall(round: number, method: string, target: string, body: Uint8Array): Uint8Array {
-  const writer = new Writer();
-  writer.u32(round);
-  writer.str(method);
-  writer.str(target);
-  writer.bytes(body);
-  return writer.finish();
+const CALL_TEXT_BYTES_MAX = 256;
+const HEADER_TEXT_BYTES_MAX = 64;
+const HEADER_TEXTS_MAX = 16;
+
+class TextMemo {
+  private text = "";
+  private bytes: Uint8Array = new Uint8Array(0);
+  encode(text: string): Uint8Array {
+    if (text === this.text) return this.bytes;
+    const bytes = encoder.encode(text);
+    if (bytes.length <= CALL_TEXT_BYTES_MAX) {
+      this.text = text;
+      this.bytes = bytes;
+    }
+    return bytes;
+  }
 }
 
-function readAnswer(reader: Reader): Answer {
+const methodMemo = new TextMemo();
+const targetMemo = new TextMemo();
+const headerTexts: { bytes: Uint8Array; text: string }[] = [];
+
+function headerText(bytes: Uint8Array): string {
+  if (bytes.length > HEADER_TEXT_BYTES_MAX) return decoder.decode(bytes);
+  for (let index = 0; index < headerTexts.length; index++) {
+    const known = headerTexts[index];
+    if (sameBytes(known.bytes, bytes)) return known.text;
+  }
+  const text = decoder.decode(bytes);
+  if (headerTexts.length < HEADER_TEXTS_MAX) headerTexts.push({ bytes: bytes.slice(), text });
+  return text;
+}
+
+export function encodeCall(round: number, method: string, target: string, body: Uint8Array): Uint8Array {
+  const methodBytes = methodMemo.encode(method);
+  const targetBytes = targetMemo.encode(target);
+  const out = new Uint8Array(16 + methodBytes.length + targetBytes.length + body.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, round, true);
+  let offset = putBytes(out, view, 4, methodBytes);
+  offset = putBytes(out, view, offset, targetBytes);
+  putBytes(out, view, offset, body);
+  return out;
+}
+
+function putBytes(out: Uint8Array, view: DataView, offset: number, bytes: Uint8Array): number {
+  view.setUint32(offset, bytes.length, true);
+  out.set(bytes, offset + 4);
+  return offset + 4 + bytes.length;
+}
+
+function readAnswer(reader: Reader, copy: boolean): Answer {
   const status = reader.u32();
-  const headers: [string, string][] = [];
   const count = reader.u32();
-  for (let index = 0; index < count; index++) headers.push([reader.str(), reader.str()]);
-  return { status, headers, body: reader.bytes().slice() };
+  const headers: [string, string][] = new Array(count);
+  for (let index = 0; index < count; index++) {
+    const name = headerText(reader.bytes());
+    headers[index] = [name, headerText(reader.bytes())];
+  }
+  const body = reader.bytes();
+  return { status, headers, body: copy ? body.slice() : body };
 }
 
 export function decodeOutcome(bytes: Uint8Array): Outcome {
   const reader = new Reader(bytes);
   const tag = reader.u8();
   if (tag === 0) {
-    const answer = readAnswer(reader);
+    const answer = readAnswer(reader, false);
     reader.finish();
     return { kind: "response", answer };
   }
@@ -163,22 +209,34 @@ export function decodeText(bytes: Uint8Array): string {
   return decoder.decode(bytes);
 }
 
-export function encodeCalls(calls: { method: string; target: string; body: Uint8Array }[]): Uint8Array {
-  const writer = new Writer();
-  writer.u32(calls.length);
-  for (const call of calls) {
-    writer.str(call.method);
-    writer.str(call.target);
-    writer.bytes(call.body);
+export function encodeCalls(calls: readonly { method: string; target: string; body: Uint8Array }[]): Uint8Array {
+  const methods = new Array<Uint8Array>(calls.length);
+  const targets = new Array<Uint8Array>(calls.length);
+  let length = 4;
+  for (let index = 0; index < calls.length; index++) {
+    const call = calls[index];
+    methods[index] = methodMemo.encode(call.method);
+    targets[index] = targetMemo.encode(call.target);
+    length += 12 + methods[index].length + targets[index].length + call.body.length;
   }
-  return writer.finish();
+  const out = new Uint8Array(length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, calls.length, true);
+  let offset = 4;
+  for (let index = 0; index < calls.length; index++) {
+    offset = putBytes(out, view, offset, methods[index]);
+    offset = putBytes(out, view, offset, targets[index]);
+    offset = putBytes(out, view, offset, calls[index].body);
+  }
+  if (offset !== length) throw new Error("encodeCalls wrote " + offset + " of " + length + " bytes");
+  return out;
 }
 
 export function decodeAnswers(bytes: Uint8Array): Answer[] {
   const reader = new Reader(bytes);
-  const answers: Answer[] = [];
   const count = reader.u32();
-  for (let index = 0; index < count; index++) answers.push(readAnswer(reader));
+  const answers = new Array<Answer>(count);
+  for (let index = 0; index < count; index++) answers[index] = readAnswer(reader, true);
   reader.finish();
   return answers;
 }

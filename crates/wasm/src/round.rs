@@ -53,7 +53,14 @@ pub fn decode_calls(bytes: &[u8], limits: &Limits) -> Result<Vec<Request>, Decod
 }
 
 pub fn encode_responses(responses: &[Response]) -> Vec<u8> {
-    let mut writer = Writer::with_capacity(64 * responses.len());
+    let mut bytes = 4;
+    for response in responses {
+        bytes += 12 + response.body.len();
+        for (name, value) in &response.headers {
+            bytes += 8 + name.len() + value.len();
+        }
+    }
+    let mut writer = Writer::with_capacity(bytes);
     writer.u32(u32::try_from(responses.len()).expect("responses fit u32"));
     for response in responses {
         writer.u32(u32::from(response.status));
@@ -64,6 +71,7 @@ pub fn encode_responses(responses: &[Response]) -> Vec<u8> {
         }
         writer.bytes(&response.body);
     }
+    assert_eq!(writer.buf.len(), bytes);
     writer.buf
 }
 

@@ -28,12 +28,65 @@ export interface Seed {
   bytes: Uint8Array;
 }
 
-interface Queued extends Call {
-  seeds: Seed[];
-  queuedMs: number;
-  resolve(answer: Answer, timing: LandTiming | null): void;
+export interface Batched {
+  startedMs: number;
+  computedMs: number;
+  doneMs: number;
+  calls: number;
 }
 
+export interface Sink {
+  settle(entry: Queued, answer: Answer, batched: Batched | null): void;
+}
+
+export interface Queued extends Call {
+  seeds: Seed[];
+  queuedMs: number;
+  sink: Sink;
+  slot: number;
+}
+
+export interface Timed {
+  answer: Answer;
+  timing: LandTiming | null;
+}
+
+export function landTiming(entry: Queued, batched: Batched | null): LandTiming | null {
+  if (batched === null) return null;
+  return { queueMs: batched.startedMs - entry.queuedMs, computeMs: batched.computedMs - batched.startedMs, durableMs: batched.doneMs - entry.queuedMs, batch: batched.calls };
+}
+
+interface Promised extends Queued {
+  resolve: ((timed: Timed) => void) | null;
+}
+
+const PROMISED: Sink = {
+  settle(entry: Queued, answer: Answer, batched: Batched | null): void {
+    const promised = entry as Promised;
+    const resolve = promised.resolve;
+    promised.resolve = null;
+    resolve?.({ answer, timing: landTiming(entry, batched) });
+  },
+};
+
+class BatchSink implements Sink {
+  readonly results: Timed[];
+  private left: number;
+  constructor(
+    calls: number,
+    private resolve: (results: Timed[]) => void,
+  ) {
+    this.results = new Array<Timed>(calls);
+    this.left = calls;
+  }
+  settle(entry: Queued, answer: Answer, batched: Batched | null): void {
+    this.results[entry.slot] = { answer, timing: landTiming(entry, batched) };
+    this.left--;
+    if (this.left === 0) this.resolve(this.results);
+  }
+}
+
+const NO_SEEDS: Seed[] = [];
 const CLASS_BLOB = 0;
 const CLASS_OTHER = 1;
 
@@ -105,30 +158,41 @@ export class Combiner {
     return run(this.engines, this.bucket, context, call);
   }
 
-  submit(call: Call, seeds: Seed[] = []): Promise<Answer> {
-    return this.submitTimed(call, seeds).then(({ answer }) => answer);
+  submit(call: Call, seeds: Seed[] = NO_SEEDS): Promise<Answer> {
+    return this.submitTimed(call, seeds).then((timed) => timed.answer);
   }
 
-  submitTimed(call: Call, seeds: Seed[] = []): Promise<{ answer: Answer; timing: LandTiming | null }> {
-    return new Promise((resolve) => {
-      this.queue.push({ ...call, seeds, queuedMs: performance.now(), resolve: (answer, timing) => resolve({ answer, timing }) });
-      if (this.batchWake !== null && this.queue.length >= BATCH_CALLS_MAX) this.batchWake();
-      if (!this.draining) void this.drain();
+  submitTimed(call: Call, seeds: Seed[] = NO_SEEDS): Promise<Timed> {
+    const entry: Promised = { method: call.method, target: call.target, body: call.body, seeds, queuedMs: performance.now(), sink: PROMISED, slot: 0, resolve: null };
+    const promise = new Promise<Timed>((resolve) => {
+      entry.resolve = resolve;
     });
+    this.queue.push(entry);
+    this.kick();
+    return promise;
   }
 
-  submitBatch(calls: Call[]): Promise<{ answer: Answer; timing: LandTiming | null }[]> {
-    if (calls.length === 0) return Promise.resolve([]);
+  enqueue(method: string, target: string, body: Uint8Array, sink: Sink, slot: number): void {
+    this.queue.push({ method, target, body, seeds: NO_SEEDS, queuedMs: performance.now(), sink, slot });
+    this.kick();
+  }
+
+  submitBatch(method: string, target: string, bodies: Uint8Array[]): Promise<Timed[]> {
+    if (bodies.length === 0) return Promise.resolve([]);
     const queuedMs = performance.now();
-    const promises = calls.map(
-      (call) =>
-        new Promise<{ answer: Answer; timing: LandTiming | null }>((resolve) => {
-          this.queue.push({ ...call, seeds: [], queuedMs, resolve: (answer, timing) => resolve({ answer, timing }) });
-        }),
-    );
+    let resolveAll: ((results: Timed[]) => void) | null = null;
+    const promise = new Promise<Timed[]>((resolve) => {
+      resolveAll = resolve;
+    });
+    const sink = new BatchSink(bodies.length, resolveAll!);
+    for (let slot = 0; slot < bodies.length; slot++) this.queue.push({ method, target, body: bodies[slot], seeds: NO_SEEDS, queuedMs, sink, slot });
+    this.kick();
+    return promise;
+  }
+
+  private kick(): void {
     if (this.batchWake !== null && this.queue.length >= BATCH_CALLS_MAX) this.batchWake();
     if (!this.draining) void this.drain();
-    return Promise.all(promises);
   }
 
   adopt(dictionary: Uint8Array, objects: Seed[] = []): void {
@@ -297,13 +361,14 @@ export class Combiner {
     const tracked = commit.then(
       () => {
         const done = performance.now();
-        for (const [index, call] of batch.entries()) {
-          const timing = { queueMs: started - call.queuedMs, computeMs: computed - started, durableMs: done - call.queuedMs, batch: batch.length };
-          this.histograms.queue.add(timing.queueMs);
-          this.histograms.compute.add(timing.computeMs);
-          this.histograms.commit.add(done - computed);
-          this.histograms.durable.add(timing.durableMs);
-          call.resolve(answers[index], timing);
+        const batched: Batched = { startedMs: started, computedMs: computed, doneMs: done, calls: batch.length };
+        this.histograms.compute.addTimes(computed - started, batch.length);
+        this.histograms.commit.addTimes(done - computed, batch.length);
+        for (let index = 0; index < batch.length; index++) {
+          const call = batch[index];
+          this.histograms.queue.add(started - call.queuedMs);
+          this.histograms.durable.add(done - call.queuedMs);
+          call.sink.settle(call, answers[index], batched);
         }
       },
       (error) => {
@@ -335,7 +400,7 @@ export class Combiner {
   private resolveFailed(batch: Queued[], error: unknown): void {
     console.error("edge batch of " + batch.length + " calls failed in " + this.repo + ": " + String(error));
     const answer = unavailable(this.engines, "edge batch failed: " + String(error));
-    for (const call of batch) call.resolve(answer, null);
+    for (const call of batch) call.sink.settle(call, answer, null);
   }
 
   private fail(generation: number): void {

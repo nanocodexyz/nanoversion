@@ -14,18 +14,24 @@ export function bucketBound(bucket: number): number {
   return bucket === HISTOGRAM_BUCKETS - 1 ? Infinity : 2 ** bucket;
 }
 
+const BUCKET_BOUNDS = Array.from({ length: HISTOGRAM_BUCKETS }, (_, bucket) => bucketBound(bucket));
+
 export class Histogram {
   readonly counts = new Array<number>(HISTOGRAM_BUCKETS).fill(0);
   sumMs = 0;
   maxMs = 0;
 
   add(ms: number): void {
-    const value = Math.max(0, ms);
+    this.addTimes(ms, 1);
+  }
+
+  addTimes(ms: number, times: number): void {
+    const value = ms > 0 ? ms : 0;
     let bucket = 0;
-    while (bucket < HISTOGRAM_BUCKETS - 1 && value > bucketBound(bucket)) bucket++;
-    this.counts[bucket]++;
-    this.sumMs += value;
-    this.maxMs = Math.max(this.maxMs, value);
+    while (value > BUCKET_BOUNDS[bucket]) bucket++;
+    this.counts[bucket] += times;
+    this.sumMs += value * times;
+    if (value > this.maxMs) this.maxMs = value;
   }
 
   lines(name: string): string[] {
