@@ -6,7 +6,7 @@ use nanoversion_core::framed::{DERIVED_DICTIONARY, DICTIONARIES_MAX};
 use nanoversion_core::{Canary, Change, EntryKind, Hash, Kind, Namespace, Path, Refusal, StoreError, Tree};
 use nanoversion_protocol::{RemoteRepo, verify, wire_header};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{Metadata, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
@@ -18,12 +18,9 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, RwLock};
 
 const FETCH_WORKERS_MAX: usize = 16;
-const WRITE_WORKERS_MAX: usize = 4;
-const DIR_WORKERS_MAX: usize = 4;
+const WRITE_WORKERS_MAX: usize = 16;
 const TREE_PARALLEL_MIN: usize = 128;
 const TREE_BATCH_SIZE: usize = 512;
-const DIR_PARALLEL_MIN: usize = 256;
-const DIR_BATCH_SIZE: usize = 64;
 const BLOB_CHUNK_TARGET: usize = 1024;
 const PACK_TAG_BLOB: u8 = 1;
 const PACK_TAG_TREE: u8 = 3;
@@ -218,34 +215,6 @@ fn parent_of(path: &str) -> &str {
     path.rfind('/').map_or("", |pos| &path[..pos])
 }
 
-fn collect_parent_dirs(files: &[FileEntry]) -> Vec<Vec<String>> {
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut by_depth: Vec<Vec<String>> = Vec::new();
-    for file in files {
-        let mut current = file.path.as_str();
-        while let Some(pos) = current.rfind('/') {
-            current = &current[..pos];
-            if !seen.insert(current) {
-                break;
-            }
-            let depth = current.bytes().filter(|&byte| byte == b'/').count();
-            if by_depth.len() <= depth {
-                by_depth.resize_with(depth + 1, Vec::new);
-            }
-            by_depth[depth].push(current.to_string());
-        }
-    }
-    by_depth
-}
-
-fn create_dir_checked(path: &std::path::Path) -> Result<(), NvError> {
-    match std::fs::create_dir(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(io(format!("create {}", path.display()))(error)),
-    }
-}
-
 fn root_prefix_string(root: &std::path::Path) -> Option<String> {
     let text = root.to_str()?;
     let mut out = String::with_capacity(text.len() + 64);
@@ -256,70 +225,9 @@ fn root_prefix_string(root: &std::path::Path) -> Option<String> {
     Some(out)
 }
 
-fn create_parent_dirs(root: &std::path::Path, files: &[FileEntry], workers: usize) -> Result<(), NvError> {
-    let by_depth = collect_parent_dirs(files);
-    let root_prefix = root_prefix_string(root);
-    for dirs in &by_depth {
-        if dirs.len() < DIR_PARALLEL_MIN || workers <= 1 {
-            if let Some(prefix) = &root_prefix {
-                let mut buf = prefix.clone();
-                let base_len = buf.len();
-                for dir in dirs {
-                    buf.truncate(base_len);
-                    buf.push_str(dir);
-                    create_dir_checked(std::path::Path::new(&buf))?;
-                }
-            } else {
-                for dir in dirs {
-                    create_dir_checked(&root.join(dir))?;
-                }
-            }
-            continue;
-        }
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let threads = workers.min(dirs.len().div_ceil(DIR_BATCH_SIZE));
-        let mut errors: Vec<Option<NvError>> = (0..threads).map(|_| None).collect();
-        let root_prefix_ref = &root_prefix;
-        std::thread::scope(|scope| {
-            for slot in &mut errors {
-                let next = &next;
-                let failed = &failed;
-                scope.spawn(move || {
-                    let mut buf = root_prefix_ref.clone();
-                    let base_len = buf.as_ref().map_or(0, String::len);
-                    loop {
-                        if failed.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let start = next.fetch_add(DIR_BATCH_SIZE, Ordering::Relaxed);
-                        if start >= dirs.len() {
-                            break;
-                        }
-                        let end = (start + DIR_BATCH_SIZE).min(dirs.len());
-                        for dir in &dirs[start..end] {
-                            let res = if let Some(buf) = &mut buf {
-                                buf.truncate(base_len);
-                                buf.push_str(dir);
-                                create_dir_checked(std::path::Path::new(buf.as_str()))
-                            } else {
-                                create_dir_checked(&root.join(dir))
-                            };
-                            if let Err(error) = res {
-                                failed.store(true, Ordering::Relaxed);
-                                *slot = Some(error);
-                                return;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        if let Some(error) = errors.into_iter().flatten().next() {
-            return Err(error);
-        }
-    }
-    Ok(())
+fn make_parent(full: &std::path::Path) -> Result<(), NvError> {
+    let parent = full.parent().ok_or_else(|| state(format!("{} has no parent", full.display())))?;
+    std::fs::create_dir_all(parent).map_err(io(format!("create {}", parent.display())))
 }
 
 fn write_file_fresh(full: &std::path::Path, path: &Path, kind: Kind, bytes: &[u8]) -> Result<u128, NvError> {
@@ -329,7 +237,13 @@ fn write_file_fresh(full: &std::path::Path, path: &Path, kind: Kind, bytes: &[u8
     match kind {
         Kind::Symlink => {
             let target = std::str::from_utf8(bytes).map_err(|_| state(format!("symlink {} is not utf-8", path.as_str())))?;
-            std::os::unix::fs::symlink(target, full).map_err(io(format!("symlink {}", full.display())))?;
+            match std::os::unix::fs::symlink(target, full) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    make_parent(full)?;
+                    std::os::unix::fs::symlink(target, full).map_err(io(format!("symlink {}", full.display())))?;
+                }
+                other => other.map_err(io(format!("symlink {}", full.display())))?,
+            }
             let metadata = std::fs::symlink_metadata(full).map_err(io(format!("stat {}", full.display())))?;
             Ok(mtime_ns(&metadata))
         }
@@ -339,12 +253,15 @@ fn write_file_fresh(full: &std::path::Path, path: &Path, kind: Kind, bytes: &[u8
                 Kind::File => 0o644,
                 Kind::Symlink => unreachable!(),
             };
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(full)
-                .map_err(io(format!("create {}", full.display())))?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true).mode(mode);
+            let mut file = match options.open(full) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    make_parent(full)?;
+                    options.open(full).map_err(io(format!("create {}", full.display())))?
+                }
+                other => other.map_err(io(format!("create {}", full.display())))?,
+            };
             file.write_all(bytes).map_err(io(format!("write {}", full.display())))?;
             let metadata = file.metadata().map_err(io(format!("stat {}", full.display())))?;
             Ok(mtime_ns(&metadata))
@@ -626,7 +543,6 @@ impl Work {
             level = next;
         }
         files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        create_parent_dirs(&self.root, &files, write_workers().min(DIR_WORKERS_MAX))?;
         let missing_blobs: Vec<Hash> = files
             .iter()
             .map(|file| file.blob)
@@ -1038,7 +954,7 @@ impl Work {
         let root_prefix = root_prefix_string(root);
         let root_prefix_ref = &root_prefix;
         let shared_ref = &shared_blobs;
-        let dir_error = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             for slot in &mut fetch_errors {
                 let tx = tx.clone();
                 let next_chunk = &next_chunk;
@@ -1124,10 +1040,6 @@ impl Work {
                 });
             }
             drop(tx);
-            if let Err(error) = create_parent_dirs(root, files, writers.min(DIR_WORKERS_MAX)) {
-                failed.store(true, Ordering::Relaxed);
-                return Some(error);
-            }
             for slot in &mut write_outputs {
                 let rx = &rx;
                 let failed = &failed;
@@ -1202,11 +1114,7 @@ impl Work {
                     *slot = Ok(tracked_entries);
                 });
             }
-            None
         });
-        if let Some(error) = dir_error {
-            return Err(error);
-        }
         if let Some(error) = fetch_errors.into_iter().flatten().next() {
             return Err(error);
         }
