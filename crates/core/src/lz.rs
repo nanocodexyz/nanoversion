@@ -278,6 +278,11 @@ fn push_match(sequences: &mut Vec<Sequence>, literals: &mut u32, mut length: usi
 }
 
 #[inline]
+fn resync_word(bytes: &[u8], at: usize) -> u64 {
+    const { assert!(DELTA_RESYNC_BYTES == 8) };
+    u64::from_le_bytes(bytes[at..at + DELTA_RESYNC_BYTES].try_into().expect("eight"))
+}
+
 pub fn common_suffix(left: &[u8], right: &[u8], limit: usize) -> usize {
     let limit = limit.min(left.len()).min(right.len());
     let mut length = 0;
@@ -333,7 +338,7 @@ pub fn delta_parse_into(base: &[u8], input: &[u8], literals_max: usize, sequence
     }
     loop {
         let search_end = (position + DELTA_GAP_BYTES_MAX).min(shared.saturating_sub(DELTA_RESYNC_BYTES));
-        let resync = (position + 1..=search_end).find(|at| input[*at..*at + DELTA_RESYNC_BYTES] == base[*at..*at + DELTA_RESYNC_BYTES]);
+        let resync = (position + 1..=search_end).find(|&at| resync_word(input, at) == resync_word(base, at));
         let Some(resync) = resync else {
             break;
         };

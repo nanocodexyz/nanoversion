@@ -17,6 +17,7 @@ pub const TOKENS_MAX: usize = 255;
 pub const TOKEN_BYTES_MIN: usize = 2;
 pub const TOKEN_BYTES_MAX: usize = 32;
 const TOKEN_BUCKETS_COUNT: usize = 1024;
+const TOKEN_WORDS: usize = TOKEN_BYTES_MAX / 8;
 const TOKEN_COUNT_MIN: u64 = 4;
 const GRAM_BYTES: usize = 8;
 const SEGMENT_BYTES: usize = 64;
@@ -26,11 +27,11 @@ pub type DictionaryId = [u8; DICTIONARY_ID_BYTES];
 
 #[derive(Debug, Clone)]
 struct TokenEntry {
-    pair: u16,
+    words: [u64; TOKEN_WORDS],
+    masks: [u64; TOKEN_WORDS],
     id: u16,
     len: u8,
     ends_newline: bool,
-    bytes: [u8; TOKEN_BYTES_MAX],
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +51,40 @@ fn pair_bucket(pair: u16) -> usize {
     (usize::from(pair).wrapping_mul(40_503) >> 6) & (TOKEN_BUCKETS_COUNT - 1)
 }
 
+fn token_words(bytes: &[u8; TOKEN_BYTES_MAX]) -> [u64; TOKEN_WORDS] {
+    let (words, rest) = bytes.as_chunks::<8>();
+    assert!(rest.is_empty() && words.len() == TOKEN_WORDS);
+    std::array::from_fn(|index| u64::from_le_bytes(words[index]))
+}
+
+#[inline(always)]
+fn token_window(input: &[u8], position: usize) -> [u64; TOKEN_WORDS] {
+    let rest = &input[position..];
+    match rest.first_chunk::<TOKEN_BYTES_MAX>() {
+        Some(window) => token_words(window),
+        None => {
+            let mut padded = [0u8; TOKEN_BYTES_MAX];
+            padded[..rest.len()].copy_from_slice(rest);
+            token_words(&padded)
+        }
+    }
+}
+
+#[inline(always)]
+fn match_token<'a>(buckets: &[(u16, u16)], entries: &'a [TokenEntry], input: &[u8], position: usize) -> Option<&'a TokenEntry> {
+    let pair = u16::from_le_bytes([input[position], input[position + 1]]);
+    let (start, end) = buckets[pair_bucket(pair)];
+    if start == end {
+        return None;
+    }
+    let window = token_window(input, position);
+    let remaining = input.len() - position;
+    entries[start as usize..end as usize].iter().find(|entry| {
+        let difference = (0..TOKEN_WORDS).fold(0, |acc, index| acc | ((window[index] ^ entry.words[index]) & entry.masks[index]));
+        difference == 0 && entry.len as usize <= remaining
+    })
+}
+
 fn build_matcher(tokens: &[Vec<u8>]) -> (Vec<(u16, u16)>, Vec<TokenEntry>) {
     let mut grouped: Vec<Vec<TokenEntry>> = vec![Vec::new(); TOKEN_BUCKETS_COUNT];
     for (id, token) in tokens.iter().enumerate() {
@@ -57,12 +92,14 @@ fn build_matcher(tokens: &[Vec<u8>]) -> (Vec<(u16, u16)>, Vec<TokenEntry>) {
         let pair = u16::from_le_bytes([token[0], token[1]]);
         let mut bytes = [0u8; TOKEN_BYTES_MAX];
         bytes[..token.len()].copy_from_slice(token);
+        let mut mask_bytes = [0u8; TOKEN_BYTES_MAX];
+        mask_bytes[..token.len()].fill(0xFF);
         grouped[pair_bucket(pair)].push(TokenEntry {
-            pair,
+            words: token_words(&bytes),
+            masks: token_words(&mask_bytes),
             id: id as u16,
             len: token.len() as u8,
             ends_newline: token.last().copied() == Some(b'\n'),
-            bytes,
         });
     }
     let mut buckets = Vec::with_capacity(TOKEN_BUCKETS_COUNT);
@@ -115,25 +152,18 @@ impl TokenTable {
         let mut at_line_start = true;
         while position + 1 < len {
             let active = if at_line_start { &self.line_start_code } else { &self.code };
-            let pair = u16::from_le_bytes([input[position], input[position + 1]]);
-            let (start, end) = self.buckets[pair_bucket(pair)];
-            let mut matched = false;
-            let remaining = len - position;
-            for entry in &self.entries[start as usize..end as usize] {
-                let entry_len = entry.len as usize;
-                if entry.pair == pair && entry_len <= remaining && input[position..position + entry_len] == entry.bytes[..entry_len] {
+            match match_token(&self.buckets, &self.entries, input, position) {
+                Some(entry) => {
                     active.put(writer, 256 + entry.id as usize);
-                    position += entry_len;
+                    position += entry.len as usize;
                     at_line_start = entry.ends_newline;
-                    matched = true;
-                    break;
                 }
-            }
-            if !matched {
-                let byte = input[position];
-                self.put_literal(active, writer, byte);
-                at_line_start = byte == b'\n';
-                position += 1;
+                None => {
+                    let byte = input[position];
+                    self.put_literal(active, writer, byte);
+                    at_line_start = byte == b'\n';
+                    position += 1;
+                }
             }
         }
         if position < len {
@@ -498,25 +528,18 @@ fn train_token_codes(samples: &[&[u8]], tokens: &[Vec<u8>]) -> (Code, Code) {
         let mut at_line_start = true;
         while position + 1 < len {
             let target = if at_line_start { &mut line_counts } else { &mut counts };
-            let pair = u16::from_le_bytes([sample[position], sample[position + 1]]);
-            let (start, end) = buckets[pair_bucket(pair)];
-            let mut matched = false;
-            let remaining = len - position;
-            for entry in &entries[start as usize..end as usize] {
-                let entry_len = entry.len as usize;
-                if entry.pair == pair && entry_len <= remaining && sample[position..position + entry_len] == entry.bytes[..entry_len] {
+            match match_token(&buckets, &entries, sample, position) {
+                Some(entry) => {
                     target[256 + entry.id as usize] += 1;
-                    position += entry_len;
+                    position += entry.len as usize;
                     at_line_start = entry.ends_newline;
-                    matched = true;
-                    break;
                 }
-            }
-            if !matched {
-                let byte = sample[position];
-                target[byte as usize] += 1;
-                at_line_start = byte == b'\n';
-                position += 1;
+                None => {
+                    let byte = sample[position];
+                    target[byte as usize] += 1;
+                    at_line_start = byte == b'\n';
+                    position += 1;
+                }
             }
         }
         if position < len {
