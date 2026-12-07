@@ -3,7 +3,7 @@ use crate::dictionary::{DICTIONARY_CONTENT_BYTES_MAX, Dictionary, DictionaryId, 
 use crate::frame::{Base, Encoding, Header, decode, encode, parse, raw};
 use crate::hash::Hash;
 use crate::repo::Canary;
-use crate::store::{Namespace, ObjectStore, RefStore, StoreError};
+use crate::store::{KeyHashed, Namespace, ObjectStore, RefStore, StoreError};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -70,7 +70,7 @@ impl DecodedBytes {
 
 #[derive(Default)]
 struct DecodedShard {
-    objects: HashMap<Key, Decoded>,
+    objects: HashMap<Key, Decoded, KeyHashed>,
     order: VecDeque<Key>,
     bytes: u64,
 }

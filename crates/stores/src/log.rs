@@ -46,6 +46,7 @@ struct PackState {
 
 pub struct LogStore {
     root: PathBuf,
+    segments_dir: PathBuf,
     config: Config,
     instance: String,
     index: RwLock<Index>,
@@ -161,6 +162,7 @@ impl LogStore {
         let hashes_path = root.join("segments").join(format!("{instance}{HASHES_SUFFIX}"));
         let store = LogStore {
             root: root.to_path_buf(),
+            segments_dir: root.join("segments"),
             index: RwLock::new(Index::new(config.log_index_entries_max)),
             active: RwLock::new(ActiveMap::default()),
             config,
@@ -196,7 +198,7 @@ impl LogStore {
     }
 
     fn segment_path(&self, name: &str, suffix: &str) -> PathBuf {
-        self.root.join("segments").join(format!("{name}{suffix}"))
+        self.segments_dir.join(format!("{name}{suffix}"))
     }
 
     fn register(&self, segment: Segment) -> Result<u16, StoreError> {
@@ -234,12 +236,11 @@ impl LogStore {
                     what: format!("hash id {id} missing from own pool"),
                 });
         }
-        let segments_dir = self.root.join("segments");
         self.pack
             .peer_pools
             .lock()
             .expect("log peer pools lock")
-            .hash(&segments_dir, &pack.owner_instance, id)
+            .hash(&self.segments_dir, &pack.owner_instance, id)
     }
 
     fn lookup(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
@@ -340,10 +341,9 @@ impl LogStore {
                         })
                     })?)
                 } else {
-                    let segments_dir = self.root.join("segments");
                     let mut peer_pools = self.pack.peer_pools.lock().expect("log peer pools lock");
                     Arc::new(decode_solid_block(&pack.file, meta, &self.root, |id| {
-                        peer_pools.hash(&segments_dir, &pack.owner_instance, id)
+                        peer_pools.hash(&self.segments_dir, &pack.owner_instance, id)
                     })?)
                 };
                 self.pack

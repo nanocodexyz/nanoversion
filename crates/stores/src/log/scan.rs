@@ -26,8 +26,8 @@ impl LogStore {
         let mut slot = self.writer.lock().expect("log writer lock");
         let writer = self.writable(&mut slot, record_len, bytes)?;
         encode_record_into(&mut writer.record_buf, namespace, key, bytes);
-        let path = self.segment_path(&writer.name, SEGMENT_SUFFIX);
         if let Err(error) = (&*writer.file).write_all(&writer.record_buf) {
+            let path = self.segment_path(&writer.name, SEGMENT_SUFFIX);
             if self.config.sync_writes {
                 let _ = writer.file.sync_data();
             }
@@ -238,10 +238,9 @@ impl LogStore {
     pub(super) fn refresh(&self) -> Result<bool, StoreError> {
         self.refreshes.fetch_add(1, Ordering::Relaxed);
         let mut peers = self.peers.lock().expect("log peers lock");
-        let directory = self.root.join("segments");
-        let modified = fs::metadata(&directory)
+        let modified = fs::metadata(&self.segments_dir)
             .and_then(|metadata| metadata.modified())
-            .map_err(|error| unavailable("stat", &directory, &error))?;
+            .map_err(|error| unavailable("stat", &self.segments_dir, &error))?;
         let mut found = false;
         if peers.directory_modified != Some(modified) {
             peers.directory_modified = Some(modified);
