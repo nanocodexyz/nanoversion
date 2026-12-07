@@ -245,10 +245,14 @@ impl Conn {
             return false;
         }
         let window = &available[..available.len().min(FAST_HEAD_BYTES_MAX)];
-        let Some(blank) = window.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+        let Some(head_len) = find_head_end(window) else {
             return false;
         };
-        let head_len = blank + 4;
+        let blank = head_len - 4;
+        let before = self.output.len();
+        if handler.fast_memo(&window[..head_len], &mut self.output) {
+            return self.fast_served(before, head_len);
+        }
         let Some(line_end) = window[..head_len].iter().position(|byte| *byte == b'\r') else {
             return false;
         };
@@ -280,11 +284,14 @@ impl Conn {
             }
             rest = &rest[newline + 1..];
         }
-        let before = self.output.len();
-        if !handler.fast_get(target, headers, &mut self.output) {
+        if !handler.fast_get(&window[..head_len], target, headers, &mut self.output) {
             assert_eq!(self.output.len(), before);
             return false;
         }
+        self.fast_served(before, head_len)
+    }
+
+    fn fast_served(&mut self, before: usize, head_len: usize) -> bool {
         let produced = self.output.len() - before;
         self.consumed += head_len;
         self.served += 1;
@@ -583,6 +590,32 @@ impl Conn {
             }
         }
     }
+}
+
+fn find_head_end(window: &[u8]) -> Option<usize> {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const NEWLINES: u64 = LOW * b'\n' as u64;
+    let (chunks, remainder) = window.as_chunks::<8>();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let xored = u64::from_le_bytes(*chunk) ^ NEWLINES;
+        let mut found = xored.wrapping_sub(LOW) & !xored & HIGH;
+        while found != 0 {
+            let end = index * 8 + (found.trailing_zeros() / 8) as usize;
+            if end >= 3 && &window[end - 3..=end] == b"\r\n\r\n" {
+                return Some(end + 1);
+            }
+            found &= found - 1;
+        }
+    }
+    let base = window.len() - remainder.len();
+    for (offset, byte) in remainder.iter().enumerate() {
+        let end = base + offset;
+        if *byte == b'\n' && end >= 3 && &window[end - 3..=end] == b"\r\n\r\n" {
+            return Some(end + 1);
+        }
+    }
+    None
 }
 
 fn empty_request() -> Request {

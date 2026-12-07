@@ -10,8 +10,12 @@ pub trait Handler: Send + Sync + 'static {
         let _ = request;
         None
     }
-    fn fast_get(&self, target: &[u8], headers: &[u8], out: &mut Vec<u8>) -> bool {
-        let _ = (target, headers, out);
+    fn fast_memo(&self, head: &[u8], out: &mut Vec<u8>) -> bool {
+        let _ = (head, out);
+        false
+    }
+    fn fast_get(&self, head: &[u8], target: &[u8], headers: &[u8], out: &mut Vec<u8>) -> bool {
+        let _ = (head, target, headers, out);
         false
     }
     fn handle(&self, request: Request) -> Response;

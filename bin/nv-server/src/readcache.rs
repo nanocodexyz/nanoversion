@@ -12,6 +12,9 @@ const SHARDS_COUNT: usize = 256;
 const L1_SETS_COUNT: usize = 2048;
 const L1_BYTES_MAX: u64 = 8 * 1024 * 1024;
 const L1_ENTRY_BYTES_MAX: u64 = 128 * 1024;
+const MEMO_SETS_COUNT: usize = 4096;
+const MEMO_BYTES_MAX: u64 = 8 * 1024 * 1024;
+const MEMO_HEAD_BYTES_MAX: usize = 1024;
 const INFLIGHT_WAITERS_MAX: usize = 4096;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -176,18 +179,12 @@ impl L1Cache {
         None
     }
 
-    fn append(&self, cache_id: u64, hash: u64, key: &str, out: &mut Vec<u8>) -> bool {
+    fn find(&self, cache_id: u64, hash: u64, key: &str) -> Option<Arc<CachedResponse>> {
         if self.cache_id != cache_id || self.sets.is_empty() {
-            return false;
+            return None;
         }
         let set = &self.sets[(hash as usize) & (L1_SETS_COUNT - 1)];
-        for entry in set.ways.iter().flatten() {
-            if entry.key.as_ref() == key {
-                out.extend_from_slice(&entry.wire);
-                return true;
-            }
-        }
-        false
+        set.ways.iter().flatten().find(|entry| entry.key.as_ref() == key).map(Arc::clone)
     }
 
     fn insert(&mut self, cache_id: u64, hash: u64, entry: Arc<CachedResponse>) {
@@ -231,8 +228,74 @@ impl L1Cache {
     }
 }
 
+struct MemoWay {
+    hash: u64,
+    head: Box<[u8]>,
+    entry: Arc<CachedResponse>,
+}
+
+struct HeadMemo {
+    cache_id: u64,
+    sets: Vec<[Option<MemoWay>; 2]>,
+    next_way: Vec<u8>,
+    bytes: u64,
+}
+
+impl HeadMemo {
+    const fn empty() -> HeadMemo {
+        HeadMemo {
+            cache_id: 0,
+            sets: Vec::new(),
+            next_way: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    fn append(&self, cache_id: u64, hash: u64, head: &[u8], out: &mut Vec<u8>) -> bool {
+        if self.cache_id != cache_id || self.sets.is_empty() {
+            return false;
+        }
+        let set = &self.sets[(hash as usize) & (MEMO_SETS_COUNT - 1)];
+        for way in set.iter().flatten() {
+            if way.hash == hash && way.head.as_ref() == head {
+                out.extend_from_slice(&way.entry.wire);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn insert(&mut self, cache_id: u64, hash: u64, head: &[u8], entry: Arc<CachedResponse>) {
+        if entry.bytes > L1_ENTRY_BYTES_MAX || head.len() > MEMO_HEAD_BYTES_MAX {
+            return;
+        }
+        let cost = entry.bytes + head.len() as u64;
+        if self.cache_id != cache_id || self.sets.is_empty() || self.bytes.saturating_add(cost) > MEMO_BYTES_MAX {
+            self.sets.clear();
+            self.sets.resize_with(MEMO_SETS_COUNT, || [None, None]);
+            self.next_way.clear();
+            self.next_way.resize(MEMO_SETS_COUNT, 0);
+            self.cache_id = cache_id;
+            self.bytes = 0;
+        }
+        let index = (hash as usize) & (MEMO_SETS_COUNT - 1);
+        let way = usize::from(self.next_way[index] & 1);
+        self.next_way[index] ^= 1;
+        if let Some(evicted) = self.sets[index][way].take() {
+            self.bytes = self.bytes.saturating_sub(evicted.entry.bytes + evicted.head.len() as u64);
+        }
+        self.bytes += cost;
+        self.sets[index][way] = Some(MemoWay {
+            hash,
+            head: Box::from(head),
+            entry,
+        });
+    }
+}
+
 thread_local! {
     static THREAD_L1: RefCell<L1Cache> = const { RefCell::new(L1Cache::empty()) };
+    static THREAD_MEMO: RefCell<HeadMemo> = const { RefCell::new(HeadMemo::empty()) };
 }
 
 pub struct ReadCacheStats {
@@ -343,25 +406,31 @@ impl ReadCache {
         Some(response)
     }
 
-    pub fn append_wire(&self, key: &str, out: &mut Vec<u8>) -> bool {
+    fn find_entry(&self, key: &str) -> Option<Arc<CachedResponse>> {
         if self.bytes_max == 0 {
-            return false;
+            return None;
         }
         let hash = fast_hash_64(key.as_bytes());
-        if THREAD_L1.with(|l1| l1.borrow().append(self.id, hash, key, out)) {
-            return true;
+        if let Some(entry) = THREAD_L1.with(|l1| l1.borrow().find(self.id, hash, key)) {
+            return Some(entry);
         }
         let shard_index = ((hash >> 11) as usize) & (SHARDS_COUNT - 1);
         let entry = {
             let shard = self.shards[shard_index].lock.read().expect("read cache shard lock");
             shard.entries.get(key).map(Arc::clone)
-        };
-        let Some(entry) = entry else {
-            return false;
-        };
-        out.extend_from_slice(&entry.wire);
-        THREAD_L1.with(|l1| l1.borrow_mut().insert(self.id, hash, entry));
-        true
+        }?;
+        THREAD_L1.with(|l1| l1.borrow_mut().insert(self.id, hash, Arc::clone(&entry)));
+        Some(entry)
+    }
+
+    fn append_memo(&self, head: &[u8], out: &mut Vec<u8>) -> bool {
+        let hash = fast_hash_64(head);
+        THREAD_MEMO.with(|memo| memo.borrow().append(self.id, hash, head, out))
+    }
+
+    fn remember_head(&self, head: &[u8], entry: Arc<CachedResponse>) {
+        let hash = fast_hash_64(head);
+        THREAD_MEMO.with(|memo| memo.borrow_mut().insert(self.id, hash, head, entry));
     }
 
     fn lookup_or_claim(&self, key: &str, reply: Reply) -> LookupOrClaim {
@@ -537,14 +606,29 @@ impl<H: Handler> Handler for FastGet<H> {
         self.inner.admit(request)
     }
 
-    fn fast_get(&self, target: &[u8], headers: &[u8], out: &mut Vec<u8>) -> bool {
+    fn fast_memo(&self, head: &[u8], out: &mut Vec<u8>) -> bool {
+        match &self.cache {
+            Some(cache) => cache.append_memo(head, out),
+            None => false,
+        }
+    }
+
+    fn fast_get(&self, head: &[u8], target: &[u8], headers: &[u8], out: &mut Vec<u8>) -> bool {
         let Some(cache) = &self.cache else {
             return false;
         };
         let Ok(path) = std::str::from_utf8(target) else {
             return false;
         };
-        is_immutable_path(path) && plain_headers(headers) && cache.append_wire(path, out)
+        if !is_immutable_path(path) || !plain_headers(headers) {
+            return false;
+        }
+        let Some(entry) = cache.find_entry(path) else {
+            return false;
+        };
+        out.extend_from_slice(&entry.wire);
+        cache.remember_head(head, entry);
+        true
     }
 
     fn handle(&self, request: Request) -> Response {
