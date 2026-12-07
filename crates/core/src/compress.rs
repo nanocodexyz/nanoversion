@@ -592,5 +592,6 @@ pub fn decompress(stream: &[u8], dictionary: Option<&Dictionary>, base: &[u8], r
     if base.is_empty() {
         return Ok(local);
     }
-    Ok(local[base.len()..].to_vec())
+    local.drain(..base.len());
+    Ok(local)
 }
