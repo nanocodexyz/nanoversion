@@ -33,6 +33,17 @@ fn main() {
 }
 
 fn run(args: &[String]) -> Result<(), NvError> {
+    match args.first().map(String::as_str) {
+        Some("--help" | "-h" | "help") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Some("--version" | "-V") => {
+            println!("nv {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
     let (positional, flags) = parse(args.get(1..).unwrap_or_default())?;
     let positional: Vec<&str> = positional.iter().map(String::as_str).collect();
     match (args.first().map(String::as_str), positional.as_slice()) {
