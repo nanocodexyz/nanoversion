@@ -30,7 +30,7 @@ const FLAG_BASE: u8 = 4;
 const STAGE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 const STAGE_OBJECTS_MAX: usize = 4096;
 const ANCESTOR_BITS: usize = match cfg!(target_arch = "wasm32") {
-    true => 1 << 20,
+    true => 1 << 22,
     false => 1 << 25,
 };
 const ANCESTOR_FILL_INVERSE: usize = 8;
@@ -488,8 +488,13 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             return;
         }
         let mut shard = mutex.lock().expect("decoded lock");
-        if shard.objects.contains_key(&(namespace, *key)) || !lineage.valid_in(self.epoch.load(Ordering::Acquire)) {
-            return;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if let Some((cached, _)) = shard.objects.get(&(namespace, *key)) {
+            if cached.1.valid_in(epoch) || !lineage.valid_in(epoch) {
+                return;
+            }
+            let (stale, _) = shard.objects.remove(&(namespace, *key)).expect("live entry");
+            shard.bytes -= stale.0.len() as u64;
         }
         let tree = namespace == Namespace::Tree;
         while shard.bytes + bytes.len() as u64 > shard_bytes_max {
@@ -832,18 +837,13 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
     }
 
     fn forget_ancestors(&self) {
-        {
-            let mut ancestors = self.ancestors.lock().expect("ancestors lock");
-            if !ancestors.full() {
-                return;
-            }
-            self.epoch.fetch_add(1, Ordering::AcqRel);
-            ancestors.words.fill(0);
-            ancestors.set = 0;
+        let mut ancestors = self.ancestors.lock().expect("ancestors lock");
+        if !ancestors.full() {
+            return;
         }
-        for shard in &self.decoded {
-            *shard.lock().expect("decoded lock") = DecodedShard::default();
-        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        ancestors.words.fill(0);
+        ancestors.set = 0;
     }
 
     fn settled(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> bool {
@@ -874,6 +874,9 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
     }
 
     fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        if objects.is_empty() {
+            return self.inner.put_many(&[]);
+        }
         if objects.len() < 2 {
             for (namespace, key, bytes) in objects {
                 self.put(*namespace, key, bytes)?;
