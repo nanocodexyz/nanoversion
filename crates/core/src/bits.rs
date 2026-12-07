@@ -14,16 +14,22 @@ impl BitWriter {
     }
 
     #[inline(always)]
+    pub fn sink<R>(&mut self, f: impl FnOnce(&mut BitSink) -> R) -> R {
+        let mut sink = BitSink {
+            out: &mut self.out,
+            buffer: self.buffer,
+            count: self.count,
+        };
+        let result = f(&mut sink);
+        let (buffer, count) = (sink.buffer, sink.count);
+        self.buffer = buffer;
+        self.count = count;
+        result
+    }
+
+    #[inline(always)]
     pub fn bits(&mut self, value: u32, count: u32) {
-        assert!(count <= BITS_PER_WRITE_MAX);
-        assert!(count == 32 || value >> count == 0, "value fits its bit count");
-        self.buffer |= u64::from(value) << self.count;
-        self.count += count;
-        if self.count >= 32 {
-            self.out.extend_from_slice(&(self.buffer as u32).to_le_bytes());
-            self.buffer >>= 32;
-            self.count -= 32;
-        }
+        self.sink(|sink| sink.bits(value, count));
     }
 
     #[inline]
@@ -50,6 +56,35 @@ impl BitWriter {
     pub fn finish(mut self) -> Vec<u8> {
         self.align();
         self.out
+    }
+}
+
+pub struct BitSink<'a> {
+    out: &'a mut Vec<u8>,
+    buffer: u64,
+    count: u32,
+}
+
+impl BitSink<'_> {
+    #[inline(always)]
+    pub fn bits(&mut self, value: u32, count: u32) {
+        assert!(count <= BITS_PER_WRITE_MAX);
+        assert!(count == 32 || value >> count == 0, "value fits its bit count");
+        let value = u64::from(value);
+        let total = self.count + count;
+        if total < u64::BITS {
+            self.buffer |= value << self.count;
+            self.count = total;
+            return;
+        }
+        self.out.extend_from_slice(&(self.buffer | (value << self.count)).to_le_bytes());
+        self.buffer = value >> (u64::BITS - self.count);
+        self.count = total - u64::BITS;
+    }
+
+    #[inline(always)]
+    pub fn stream_bytes(&self) -> usize {
+        self.out.len()
     }
 }
 

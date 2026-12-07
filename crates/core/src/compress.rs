@@ -2,7 +2,7 @@ use crate::bits::{BitReader, BitWriter};
 use crate::codec::DecodeError;
 use crate::dictionary::{DICTIONARY_ID_BYTES, Dictionary, TOKEN_CURSOR_START, TokenCursor, TokenTable};
 use crate::frame::{read_varint, write_varint};
-use crate::huffman::{CODE_BITS_MAX, Code, Table, code_lengths, lengths_cost_bits, read_lengths, write_lengths};
+use crate::huffman::{CODE_BITS_MAX, Code, Table, code_lengths, lengths_cost_bits, read_lengths, word_parts, write_lengths};
 use crate::lz::{MATCH_BYTES_MIN, Matcher, Prefix, Sequence, delta_parse_into, with_scratch};
 use crate::repo::Canary;
 
@@ -131,23 +131,29 @@ impl Default for Frequencies {
 }
 
 fn emit(writer: &mut BitWriter, local: &[u8], start: usize, sequences: &[Sequence], tables: &Tables) {
-    let mut cursor = start;
-    for sequence in sequences {
-        for byte in &local[cursor..cursor + sequence.literals as usize] {
-            tables.literal_lengths.put(writer, *byte as usize);
+    let literal_lengths: &[u32; LITERAL_LENGTH_SYMBOLS] = tables.literal_lengths.words[..]
+        .try_into()
+        .expect("literal length code covers its alphabet");
+    let distances: &[u32; DISTANCE_SYMBOLS] = tables.distances.words[..].try_into().expect("distance code covers its alphabet");
+    writer.sink(|sink| {
+        let mut cursor = start;
+        for sequence in sequences {
+            for byte in &local[cursor..cursor + sequence.literals as usize] {
+                let (code, length) = word_parts(literal_lengths[*byte as usize]);
+                sink.bits(code, length);
+            }
+            cursor += sequence.literals as usize + sequence.length as usize;
+            if sequence.length == 0 {
+                continue;
+            }
+            let (length_symbol, length_bits, length_extra) = bucket(sequence.length - MATCH_BYTES_MIN as u32);
+            let (code, length) = word_parts(literal_lengths[256 + length_symbol]);
+            sink.bits(code | (length_extra << length), length + length_bits);
+            let (distance_symbol, distance_bits, distance_extra) = bucket(sequence.distance - 1);
+            let (code, length) = word_parts(distances[distance_symbol]);
+            sink.bits(code | (distance_extra << length), length + distance_bits);
         }
-        cursor += sequence.literals as usize + sequence.length as usize;
-        if sequence.length == 0 {
-            continue;
-        }
-        let distance = sequence.distance;
-        let (length_symbol, length_bits, length_extra) = bucket(sequence.length - MATCH_BYTES_MIN as u32);
-        tables.literal_lengths.put(writer, 256 + length_symbol);
-        writer.bits(length_extra, length_bits);
-        let (distance_symbol, distance_bits, distance_extra) = bucket(distance - 1);
-        tables.distances.put(writer, distance_symbol);
-        writer.bits(distance_extra, distance_bits);
-    }
+    });
 }
 
 fn delta_raw_bytes(base_len: usize, sequences: &[Sequence]) -> usize {

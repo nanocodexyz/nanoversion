@@ -5,11 +5,20 @@ pub const CODE_BITS_MAX: u32 = 12;
 pub const SYMBOLS_MAX: usize = 512;
 const ZERO_RUN_BITS: u32 = 5;
 const LENGTH_FIELD_BITS: u32 = 4;
+const CODE_WORD_LENGTH_BITS: u32 = 8;
+
+#[inline(always)]
+pub fn word_parts(word: u32) -> (u32, u32) {
+    let length = word & ((1 << CODE_WORD_LENGTH_BITS) - 1);
+    assert!(length > 0, "symbol has a code");
+    (word >> CODE_WORD_LENGTH_BITS, length)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Code {
     pub lengths: Vec<u8>,
     pub codes: Vec<u16>,
+    pub words: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,7 +140,15 @@ impl Code {
             next[*length as usize] += 1;
             codes[symbol] = code.reverse_bits() >> (16 - u32::from(*length));
         }
-        Some(Code { lengths, codes })
+        let words = lengths
+            .iter()
+            .zip(&codes)
+            .map(|(length, code)| {
+                assert!(u32::from(*code) >> length == 0, "code fits its length");
+                (u32::from(*code) << CODE_WORD_LENGTH_BITS) | u32::from(*length)
+            })
+            .collect();
+        Some(Code { lengths, codes, words })
     }
 
     #[inline]
@@ -148,9 +165,8 @@ impl Code {
 
     #[inline(always)]
     pub fn put(&self, writer: &mut BitWriter, symbol: usize) {
-        let length = u32::from(self.lengths[symbol]);
-        assert!(length > 0, "symbol has a code");
-        writer.bits(u32::from(self.codes[symbol]), length);
+        let (code, length) = word_parts(self.words[symbol]);
+        writer.bits(code, length);
     }
 
     pub fn table(&self) -> Table {
