@@ -8,6 +8,7 @@ use nanoversion_http::{Handler, Request, Response};
 use nanoversion_protocol::wire::{Limits, WriteRequest, WriteResponse, encode_land};
 use nanoversion_protocol::{BINARY_TYPE, percent_decode, ref_name_check, refusal_response};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const ROUND_PATH: &str = "/v1/edge/round";
 pub const ROUND_CALLS_MAX: u64 = 1024;
@@ -181,6 +182,7 @@ fn land_all<H: Host>(
         }
     }
     let mut log = LandLog::new();
+    log.set_tree_cache(Arc::clone(&repo.tree_cache));
     let rounds_max = ready.len() * (repo.config.land_attempts_max as usize + 1);
     for _ in 0..rounds_max {
         if ready.is_empty() || repo.store.0.inner.needs_count() > 0 {

@@ -5,6 +5,7 @@ use crate::round::{ROUND_PATH, decode_calls, encode_responses, round};
 use crate::shared::Shared;
 use crate::stack::Stacks;
 use crate::write::{COMMIT_PATH, commit_for_land, encode_committed};
+use nanoversion_core::cache::TreeCache;
 use nanoversion_core::codec::DecodeError;
 use nanoversion_core::dictionary::{DICTIONARY_CONTENT_BYTES_MAX, Dictionary, train};
 use nanoversion_core::frame::{decode, parse};
@@ -24,10 +25,12 @@ pub const ADOPT_PATH: &str = "/v1/edge/adopt";
 pub const COMMITTED_HEADER: &str = "x-nv-committed";
 pub const EDGE_DECODED_CACHE_BYTES_MAX: u64 = 8 * 1024 * 1024;
 pub const EDGE_REPOS_MAX: usize = 4;
+pub const EDGE_TREE_CACHE_ENTRIES_MAX: u64 = 4096;
 pub const TRAIN_SAMPLES_MAX: u64 = 4096;
 
 type Store<H> = FramedStore<Overlay<Arc<H>>>;
-type Opened<H> = (Arc<Store<H>>, Arc<Mutex<Stacks>>);
+type Trees = Arc<Mutex<Arc<TreeCache>>>;
+type Opened<H> = (Arc<Store<H>>, Arc<Mutex<Stacks>>, Trees);
 
 #[derive(Debug, Clone)]
 pub struct StepConfig {
@@ -116,13 +119,14 @@ impl<H: Host> Edge<H> {
             let entry = stores.remove(position);
             let store = Arc::clone(&entry.1.0);
             let stacks = Arc::clone(&entry.1.1);
+            let trees = Arc::clone(&entry.1.2);
             stores.push(entry);
             drop(stores);
             store.inner.begin();
             if store.current_dictionary().is_none() {
                 adopt_dictionary(&store)?;
             }
-            return Ok((store, stacks));
+            return Ok((store, stacks, trees));
         }
         self.needs.lock().expect("needs lock").clear();
         let overlay = Overlay::with_needs(Arc::clone(&self.host), Arc::clone(&self.needs));
@@ -131,9 +135,10 @@ impl<H: Host> Edge<H> {
             stores.remove(0);
         }
         let stacks = Arc::new(Mutex::new(Stacks::default()));
-        stores.push((repo, (Arc::clone(&store), Arc::clone(&stacks))));
+        let trees: Trees = Arc::new(Mutex::new(fresh_trees()));
+        stores.push((repo, (Arc::clone(&store), Arc::clone(&stacks), Arc::clone(&trees))));
         assert!(stores.len() <= EDGE_REPOS_MAX);
-        Ok((store, stacks))
+        Ok((store, stacks, trees))
     }
 
     pub fn step(&self, call: Call) -> Outcome {
@@ -149,7 +154,7 @@ impl<H: Host> Edge<H> {
                 value: u64::from(rounds_max),
             }));
         }
-        let (store, stacks) = match self.open() {
+        let (store, stacks, trees) = match self.open() {
             Ok(opened) => opened,
             Err(error) => {
                 let needs: Vec<(Namespace, Hash)> = self.needs.lock().expect("needs lock").iter().copied().collect();
@@ -165,7 +170,11 @@ impl<H: Host> Edge<H> {
             headers: Vec::new(),
             body: call.body,
         };
-        let service = RepoService::new(Repo::new(Shared(Arc::clone(&store)), config.repo.clone()), config.limits);
+        let tree_cache = Arc::clone(&trees.lock().expect("edge trees lock"));
+        let service = RepoService::new(
+            Repo::sharing_cache(Shared(Arc::clone(&store)), config.repo.clone(), tree_cache),
+            config.limits,
+        );
         let overlay = &store.inner;
         let mut moved = Vec::new();
         let batch = match request.path() {
@@ -233,6 +242,7 @@ impl<H: Host> Edge<H> {
         };
         let needs = overlay.needs();
         if !needs.is_empty() && config.repo.canary != Canary::StepAnswersOnMiss {
+            *trees.lock().expect("edge trees lock") = fresh_trees();
             return Outcome::Need(needs.into_iter().take(config.needs_max as usize).collect());
         }
         match overlay.publish() {
@@ -245,6 +255,7 @@ impl<H: Host> Edge<H> {
             }
             Err(error) => {
                 stacks.lock().expect("edge stacks lock").clear();
+                *trees.lock().expect("edge trees lock") = fresh_trees();
                 Outcome::Response(refusal_response(&Refusal::Store(error)))
             }
         }
@@ -399,4 +410,8 @@ fn objects<H: Host>(store: &Store<H>, body: &[u8], config: &StepConfig, round: u
         store.inner.forget_needs();
     }
     Response::new(200, encode_objects(&answered)).with_header("content-type", BINARY_TYPE)
+}
+
+fn fresh_trees() -> Arc<TreeCache> {
+    Arc::new(TreeCache::new(EDGE_TREE_CACHE_ENTRIES_MAX))
 }
