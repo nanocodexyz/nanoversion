@@ -1,6 +1,7 @@
+use crate::keyhash::HashKeyed;
 use nanoversion_core::{Hash, Namespace, StoreError};
 use nanoversion_protocol::{ObjectSource, RemoteRepo, wire_header};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -64,7 +65,7 @@ pub trait Cache: Send + Sync {
 }
 
 struct Lru<V> {
-    entries: BTreeMap<Key, (u64, u64, V)>,
+    entries: HashMap<Key, (u64, u64, V), HashKeyed>,
     order: BTreeMap<u64, Key>,
     tick: u64,
     bytes: u64,
@@ -75,7 +76,7 @@ struct Lru<V> {
 impl<V: Clone> Lru<V> {
     fn new(bytes_max: u64) -> Self {
         Lru {
-            entries: BTreeMap::new(),
+            entries: HashMap::default(),
             order: BTreeMap::new(),
             tick: 0,
             bytes: 0,
@@ -192,7 +193,7 @@ pub struct Tier<C> {
     pub upstream: RemoteRepo,
     pub counters: Counters,
     pub verify: bool,
-    flights: Mutex<BTreeMap<Key, Arc<Flight>>>,
+    flights: Mutex<HashMap<Key, Arc<Flight>, HashKeyed>>,
 }
 
 impl<C: Cache> Tier<C> {
@@ -202,7 +203,7 @@ impl<C: Cache> Tier<C> {
             upstream,
             counters: Counters::default(),
             verify,
-            flights: Mutex::new(BTreeMap::new()),
+            flights: Mutex::new(HashMap::default()),
         }
     }
 

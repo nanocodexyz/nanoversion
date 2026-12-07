@@ -1,3 +1,4 @@
+use crate::keyhash::HashKeyed;
 use crate::tier::{Cache, Usage};
 use nanoversion_core::segment::{RECORD_HEADER_BYTES, RECORD_MAGIC, crc32, encode_record, namespace_tag, record_bytes, scan};
 use nanoversion_core::{Canary, Hash, Namespace};
@@ -54,7 +55,7 @@ struct Segment {
 }
 
 struct Segments {
-    index: HashMap<Key, Location>,
+    index: HashMap<Key, Location, HashKeyed>,
     segments: BTreeMap<u64, Segment>,
     active: Option<(u64, File)>,
     bytes: u64,
@@ -94,7 +95,7 @@ impl SegmentCache {
         assert!(segment_bytes_max > 0 && bytes_max > 0);
         std::fs::create_dir_all(&root).map_err(|error| format!("create {}: {error}", root.display()))?;
         let mut state = Segments {
-            index: HashMap::new(),
+            index: HashMap::default(),
             segments: BTreeMap::new(),
             active: None,
             bytes: 0,
@@ -243,7 +244,7 @@ impl SegmentCache {
 
     fn append_many(&self, state: &mut Segments, encoded: &[u8], spans: &[(Key, usize, u32)]) -> Result<(), String> {
         let mut staged: Vec<(Key, Location)> = Vec::new();
-        let mut seen: HashSet<Key> = HashSet::with_capacity(spans.len());
+        let mut seen: HashSet<Key, HashKeyed> = HashSet::with_capacity_and_hasher(spans.len(), HashKeyed::default());
         let mut run_start = 0usize;
         let mut run_end = 0usize;
         for &(key, start, bytes) in spans {
