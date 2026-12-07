@@ -98,8 +98,8 @@ fn decode_index(bytes: &[u8], id: u64, segment_bytes: u64, payload_bytes_max: u6
         return Err(IndexError::Stale);
     }
     let count = u64::from_le_bytes(body[12..20].try_into().expect("eight"));
-    let chunks = body[INDEX_HEADER_BYTES..].chunks_exact(INDEX_ENTRY_BYTES);
-    if !chunks.remainder().is_empty() || chunks.len() as u64 != count {
+    let (chunks, remainder) = body[INDEX_HEADER_BYTES..].as_chunks::<INDEX_ENTRY_BYTES>();
+    if !remainder.is_empty() || chunks.len() as u64 != count {
         return Err(IndexError::Length);
     }
     let mut entries = Vec::with_capacity(chunks.len());
