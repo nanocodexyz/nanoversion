@@ -15,6 +15,57 @@ const SHADOW_CSS = [
 
 let registered = false;
 
+const CACHE_BYTES_MAX = 16 * 1024 * 1024;
+const CACHE_ENTRY_OVERHEAD = 96;
+const rendered = new Map<string, { value: unknown; size: number }>();
+let renderedBytes = 0;
+
+function recallRendered<T>(key: string): T | undefined {
+  const entry = rendered.get(key);
+  if (entry === undefined) return undefined;
+  rendered.delete(key);
+  rendered.set(key, entry);
+  return entry.value as T;
+}
+
+function rememberRendered<T>(key: string, value: T, chars: number): T {
+  const size = (chars + key.length) * 2 + CACHE_ENTRY_OVERHEAD;
+  const old = rendered.get(key);
+  if (old !== undefined) {
+    renderedBytes -= old.size;
+    rendered.delete(key);
+  }
+  if (size > CACHE_BYTES_MAX / 4) return value;
+  while (renderedBytes + size > CACHE_BYTES_MAX) {
+    const oldest = rendered.entries().next().value as [string, { value: unknown; size: number }];
+    rendered.delete(oldest[0]);
+    renderedBytes -= oldest[1].size;
+  }
+  rendered.set(key, { value, size });
+  renderedBytes += size;
+  return value;
+}
+
+function languageOf(name: string): string {
+  const detected = getFiletypeFromFileName(name);
+  return isSupportedLanguage(detected) ? detected : "text";
+}
+
+function countLines(text: string): number {
+  let lines = 1;
+  for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) lines++;
+  return lines;
+}
+
+export function highlightCacheStats(): { entries: number; bytes: number } {
+  return { entries: rendered.size, bytes: renderedBytes };
+}
+
+export function clearHighlightCache(): void {
+  rendered.clear();
+  renderedBytes = 0;
+}
+
 function ensureThemes(): void {
   if (registered) return;
   registered = true;
@@ -135,8 +186,17 @@ function clipPlainLines(bytes: Uint8Array): { text: string; shown: number } {
   return { text: text.slice(0, end), shown };
 }
 
-export function blameLinesHtml(name: string, bytes: Uint8Array): { lines: string[]; style: string; clipped: boolean } {
-  if (withinHighlightBounds(bytes)) return { ...highlightLinesHtml(name, PLAIN_DECODER.decode(bytes)), clipped: false };
+export function blameLinesHtml(name: string, bytes: Uint8Array, blob?: string): { lines: string[]; style: string; clipped: boolean } {
+  if (withinHighlightBounds(bytes)) {
+    const key = blob === undefined ? null : "b\0" + blob + "\0" + languageOf(name);
+    if (key !== null) {
+      const held = recallRendered<{ lines: string[]; style: string }>(key);
+      if (held !== undefined) return { ...held, clipped: false };
+    }
+    const fresh = highlightLinesHtml(name, PLAIN_DECODER.decode(bytes));
+    if (key !== null) rememberRendered(key, fresh, fresh.style.length + fresh.lines.reduce((sum, line) => sum + line.length, 0));
+    return { ...fresh, clipped: false };
+  }
   return { lines: clipPlainLines(bytes).text.split("\n").map(escapeText), style: "", clipped: true };
 }
 
@@ -153,7 +213,27 @@ export function isBinaryBytes(bytes: Uint8Array): boolean {
   return false;
 }
 
-export async function renderFileHtml(name: string, contents: string): Promise<string> {
+export interface RenderedCode {
+  html: string;
+  lines: number;
+}
+
+export function peekFileHtml(name: string, blob: string): RenderedCode | undefined {
+  return recallRendered<RenderedCode>("f\0" + blob + "\0" + languageOf(name));
+}
+
+export async function renderFileHtml(name: string, contents: string, blob?: string): Promise<string> {
+  const key = blob === undefined ? null : "f\0" + blob + "\0" + languageOf(name);
+  if (key !== null) {
+    const held = recallRendered<RenderedCode>(key);
+    if (held !== undefined) return held.html;
+  }
+  const html = await renderFileUncached(name, contents);
+  if (key !== null) rememberRendered(key, { html, lines: countLines(contents) }, html.length);
+  return html;
+}
+
+async function renderFileUncached(name: string, contents: string): Promise<string> {
   ensureThemes();
   const result = await preloadFile({
     file: { name, contents },
@@ -169,7 +249,32 @@ export async function renderFileHtml(name: string, contents: string): Promise<st
   return shadowWrap(result.prerenderedHTML);
 }
 
+export interface RenderedDiff {
+  html: string;
+  lines: number;
+  changed: number;
+}
+
+function diffKey(name: string, oldBlob: string | null, newBlob: string | null, view: "unified" | "split"): string {
+  return "d\0" + view + "\0" + (oldBlob ?? "-") + "\0" + (newBlob ?? "-") + "\0" + languageOf(name);
+}
+
+export function peekDiffHtml(name: string, oldBlob: string | null, newBlob: string | null, view: "unified" | "split"): RenderedDiff | undefined {
+  return recallRendered<RenderedDiff>(diffKey(name, oldBlob, newBlob, view));
+}
+
 export async function renderDiffHtml(
+  oldFile: { name: string; contents: string },
+  newFile: { name: string; contents: string },
+  view: "unified" | "split",
+  cache?: { oldBlob: string | null; newBlob: string | null; lines: number; changed: number },
+): Promise<string> {
+  const html = await renderDiffUncached(oldFile, newFile, view);
+  if (cache !== undefined) rememberRendered(diffKey(newFile.name, cache.oldBlob, cache.newBlob, view), { html, lines: cache.lines, changed: cache.changed }, html.length);
+  return html;
+}
+
+async function renderDiffUncached(
   oldFile: { name: string; contents: string },
   newFile: { name: string; contents: string },
   view: "unified" | "split",
@@ -192,8 +297,7 @@ export async function renderDiffHtml(
 }
 
 export function highlightLinesHtml(name: string, contents: string): { lines: string[]; style: string } {
-  const detected = getFiletypeFromFileName(name);
-  const lang = isSupportedLanguage(detected) ? detected : "text";
+  const lang = languageOf(name);
   const result = codeToTokens(contents, {
     lang,
     themes: { light: themes.light, dark: themes.dark },

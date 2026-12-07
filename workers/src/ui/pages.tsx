@@ -5,7 +5,7 @@ import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, 
 import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF } from "./assets";
 import { CSS_SLOT, RawHtml, styled } from "./css";
 import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
-import { blameLinesHtml, changedLineSpan, escapeHtml, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
+import { type RenderedDiff, blameLinesHtml, changedLineSpan, escapeHtml, isBinaryBytes, peekDiffHtml, peekFileHtml, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
 import { type HubSnapshot, type RepoRecord } from "./hub";
 import { LANES_MAX } from "../lanes";
 import { LIVE_PATH, type LandEvent, type Snapshot } from "./live";
@@ -997,6 +997,8 @@ async function renderBlobContent(repo: Repo, id: string, path: string, file: Ext
   const rawUrl = "/api/r/" + repo.name + "/raw/" + id + "/" + pathTarget(path);
   if (IMAGE_EXT.test(path)) return { kind: "image", rawUrl, bytes: file.bytes };
   if (file.bytes > BLOB_RENDER_BYTES_MAX) return { kind: "large", rawUrl, bytes: file.bytes };
+  const held = peekFileHtml(path, file.hash);
+  if (held !== undefined) return { kind: "code", html: held.html, lines: held.lines, rawUrl, bytes: file.bytes };
   const bytes = await repo.blob(file.hash);
   if (isBinaryBytes(bytes)) return { kind: "binary", rawUrl, bytes: file.bytes };
   if (!withinHighlightBounds(bytes)) {
@@ -1004,17 +1006,19 @@ async function renderBlobContent(repo: Repo, id: string, path: string, file: Ext
     return { kind: "code", html: plain.html, lines: plain.lines, rawUrl, bytes: file.bytes };
   }
   const text = utf8.decode(bytes);
-  const html = await renderFileHtml(path, text);
+  const html = await renderFileHtml(path, text, file.hash);
   return { kind: "code", html, lines: text.split("\n").length, rawUrl, bytes: file.bytes };
 }
 
 async function renderDiffFiles(repo: Repo, files: DiffFile[], view: "unified" | "split"): Promise<RenderedDiffFile[]> {
   const capped = files.slice(0, DIFF_FILES_HIGHLIGHT_MAX);
-  const loaded = await parallel(capped, BLOB_FETCH_PARALLEL, async (file): Promise<RenderedDiffFile | { file: DiffFile; oldText: string; newText: string }> => {
+  const loaded = await parallel(capped, BLOB_FETCH_PARALLEL, async (file): Promise<RenderedDiffFile | { file: DiffFile; held: RenderedDiff } | { file: DiffFile; oldText: string; newText: string }> => {
     if (file.status === "mode") return { file, html: null, note: "Mode changed to " + file.kind + ".", lines: 1 };
     if (file.oldBytes > DIFF_FILE_BYTES_MAX || file.newBytes > DIFF_FILE_BYTES_MAX) {
       return { file, html: null, note: "Large file diff omitted (" + formatBytes(Math.max(file.oldBytes, file.newBytes)) + ").", lines: 2 };
     }
+    const held = peekDiffHtml(file.path, file.oldBlob, file.newBlob, view);
+    if (held !== undefined) return { file, held };
     const [oldBytes, newBytes] = await Promise.all([
       file.oldBlob ? repo.blob(file.oldBlob) : Promise.resolve(null),
       file.newBlob ? repo.blob(file.newBlob) : Promise.resolve(null),
@@ -1027,20 +1031,36 @@ async function renderDiffFiles(repo: Repo, files: DiffFile[], view: "unified" | 
   const rendered: RenderedDiffFile[] = [];
   let budget = DIFF_PAGE_LINES_MAX;
   for (const item of loaded) {
-    if (!("oldText" in item)) {
+    let file: DiffFile;
+    let oldText = "";
+    let newText = "";
+    let lines: number;
+    let changed: number;
+    if ("held" in item) {
+      file = item.file;
+      lines = item.held.lines;
+      changed = item.held.changed;
+    } else if ("oldText" in item) {
+      file = item.file;
+      oldText = item.oldText;
+      newText = item.newText;
+      lines = Math.max(oldText.split("\n").length, newText.split("\n").length);
+      changed = changedLineSpan(oldText, newText);
+    } else {
       rendered.push(item);
       continue;
     }
-    const { file, oldText, newText } = item;
-    const lines = Math.max(oldText.split("\n").length, newText.split("\n").length);
-    const changed = changedLineSpan(oldText, newText);
     if (changed > DIFF_FILE_LINES_MAX) {
       rendered.push({ file, html: null, note: "Diff too large to display inline (" + plural(changed, "changed line") + ").", lines: 2 });
     } else if (changed > budget) {
       rendered.push({ file, html: null, note: "Diff omitted: this page already shows " + DIFF_PAGE_LINES_MAX + " changed lines.", lines: 2 });
     } else {
       budget -= changed;
-      rendered.push({ file, html: await renderDiffHtml({ name: file.path, contents: oldText }, { name: file.path, contents: newText }, view), note: null, lines });
+      const html =
+        "held" in item
+          ? item.held.html
+          : await renderDiffHtml({ name: file.path, contents: oldText }, { name: file.path, contents: newText }, view, { oldBlob: file.oldBlob, newBlob: file.newBlob, lines, changed });
+      rendered.push({ file, html, note: null, lines });
     }
   }
   for (const file of files.slice(DIFF_FILES_HIGHLIGHT_MAX)) {
@@ -1286,12 +1306,15 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
           const head = await repo.changeset(resolved.id);
           const readmeEntry = located.entries.find((e) => e.kind !== "dir" && README_NAME.test(e.name) && e.bytes <= 256 * 1024);
           let readme: { name: string; html: string; lines: number } | null = null;
-          if (readmeEntry) {
+          const readmeHeld = readmeEntry ? peekFileHtml(readmeEntry.name, readmeEntry.hash) : undefined;
+          if (readmeEntry && readmeHeld) {
+            readme = { name: readmeEntry.name, html: readmeHeld.html, lines: readmeHeld.lines };
+          } else if (readmeEntry) {
             const bytes = await repo.blob(readmeEntry.hash);
             if (!isBinaryBytes(bytes)) {
               if (withinHighlightBounds(bytes)) {
                 const text = utf8.decode(bytes);
-                readme = { name: readmeEntry.name, html: await renderFileHtml(readmeEntry.name, text), lines: text.split("\n").length };
+                readme = { name: readmeEntry.name, html: await renderFileHtml(readmeEntry.name, text, readmeEntry.hash), lines: text.split("\n").length };
               } else {
                 const plain = plainFileHtml(bytes, "/api/r/" + repoName + "/raw/" + resolved.id + "/" + pathTarget(resolved.path ? resolved.path + "/" + readmeEntry.name : readmeEntry.name));
                 readme = { name: readmeEntry.name, html: plain.html, lines: plain.lines };
@@ -1344,7 +1367,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
         if (located.bytes > BLOB_RENDER_BYTES_MAX) throw new ApiError(413, "file too large to blame inline (" + formatBytes(located.bytes) + ")");
         const [blame, bytes] = await Promise.all([blameData(repo, resolved.id, resolved.path), repo.blob(located.hash)]);
         if (isBinaryBytes(bytes)) throw new ApiError(400, "cannot blame a binary file");
-        const { lines, style, clipped } = blameLinesHtml(resolved.path, bytes);
+        const { lines, style, clipped } = blameLinesHtml(resolved.path, bytes, located.hash);
         const navRef = resolved.ref ?? "main";
         const meta: PageMeta = {
           title: "Blame · " + resolved.path + " · " + repoName + " · nanoversion",
