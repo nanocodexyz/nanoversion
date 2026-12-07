@@ -10,6 +10,35 @@ use std::time::{Duration, Instant};
 pub const START_WAIT_MS: u64 = 300_000;
 pub const START_POLL_MS: u64 = 20;
 pub const SETTLE_WAIT_MS: u64 = 5_000;
+pub const STOP_WAIT_MS: u64 = 120_000;
+pub const STOP_POLL_MS: u64 = 5;
+const SIGTERM: i32 = 15;
+
+unsafe extern "C" {
+    fn kill(pid: i32, signum: i32) -> i32;
+}
+
+fn ps_field(pid: u32, field: &str) -> Option<String> {
+    let output = Command::new("ps")
+        .args(["-o", field, "-p"])
+        .arg(pid.to_string())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
+
+fn ps_cpu_ms(pid: u32) -> Option<u64> {
+    let text = ps_field(pid, "time=")?;
+    let (clock, seconds) = text.rsplit_once(':').unwrap_or(("", &text));
+    let seconds: f64 = seconds.parse().ok()?;
+    let mut minutes = 0u64;
+    for part in clock.split(':').filter(|part| !part.is_empty()) {
+        minutes = minutes * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(minutes * 60_000 + (seconds * 1000.0).round() as u64)
+}
 
 pub struct Process {
     child: Child,
@@ -19,11 +48,17 @@ pub struct Process {
 
 impl Process {
     pub fn cpu_ms(&self) -> u64 {
-        measure::cpu_ms(&self.pid.to_string()).unwrap_or(0)
+        measure::cpu_ms(&self.pid.to_string())
+            .ok()
+            .or_else(|| ps_cpu_ms(self.pid))
+            .unwrap_or(0)
     }
 
     pub fn rss_kb(&self) -> u64 {
-        measure::rss_kb(&self.pid.to_string())
+        match measure::rss_kb(&self.pid.to_string()) {
+            0 => ps_field(self.pid, "rss=").and_then(|text| text.parse().ok()).unwrap_or(0),
+            kb => kb,
+        }
     }
 
     pub fn peak_rss_kb(&self) -> u64 {
@@ -33,6 +68,14 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        assert!(self.pid > 0 && self.pid <= i32::MAX as u32);
+        if let Ok(None) = self.child.try_wait() {
+            unsafe { kill(self.pid as i32, SIGTERM) };
+            let deadline = Instant::now() + Duration::from_millis(STOP_WAIT_MS);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(STOP_POLL_MS));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
