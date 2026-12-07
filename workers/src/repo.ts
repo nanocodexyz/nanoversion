@@ -351,7 +351,7 @@ export class RepoObject extends DurableObject<Env> {
   private wsInflightBytes = 0;
   private seedCheckedMs = -SEED_RECHECK_MS;
   readonly rpcs = { write: 0, writeBatch: 0, wsWrite: 0, land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
-  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0, seedPublishes: 0, seedLoads: 0, seedReads: 0, seedHits: 0 };
+  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0, seedPublishes: 0, seedLoads: 0, seedReads: 0, seedHits: 0, wsSendFailures: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
@@ -1301,7 +1301,10 @@ export class RepoObject extends DurableObject<Env> {
     for (const [socket, answers] of out) {
       try {
         socket.send(answers.length === 1 ? encodeWsWriteResponse(answers[0].tag, answers[0].status, answers[0].body) : encodeWsWriteFrames(answers));
-      } catch {}
+      } catch (error) {
+        this.counts.wsSendFailures++;
+        console.error("ws send of " + answers.length + " answers failed: " + String(error));
+      }
     }
   }
 
@@ -1348,12 +1351,14 @@ export class RepoObject extends DurableObject<Env> {
   }
 
   webSocketClose(socket: WebSocket, code: number): void {
+    this.wsOut.delete(socket);
     try {
       socket.close(code === 1005 || code === 1006 ? 1000 : code, "closed");
     } catch {}
   }
 
   webSocketError(socket: WebSocket): void {
+    this.wsOut.delete(socket);
     try {
       socket.close(1011, "error");
     } catch {}
