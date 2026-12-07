@@ -2,7 +2,7 @@ import { type ReactNode, Suspense, createContext, use, useContext } from "react"
 import { renderToReadableStream } from "react-dom/server";
 import { styles as siteStyles } from "nds/site";
 import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, Nav, Repo as RepoCard, type RepoItem, Repos, Row, Rows, Section, Sparkline, Stat, Stats, Stream, Time, Toolbar, ago, plural, rate } from "nds/swarm";
-import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF, FONT_HREF } from "./assets";
+import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF } from "./assets";
 import { CSS_SLOT, RawHtml, styled } from "./css";
 import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
 import { blameLinesHtml, changedLineSpan, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
@@ -30,7 +30,7 @@ const REPO_FEED_SSR_MAX = 16;
 const HEAT_FLOOR = 0.08;
 const LANES_KEY = "/_nv_lanes";
 const SHELL_END = 'src="' + CLIENT_SCRIPT + '"';
-const LINK_HEADER = "<" + CLIENT_SCRIPT + ">; rel=modulepreload, <" + FONT_HREF + ">; rel=preload; as=font; type=font/woff2; crossorigin";
+const LINK_HEADER = "<" + CLIENT_SCRIPT + ">; rel=modulepreload";
 const CODE_HEADERS = { link: LINK_HEADER + ", <" + DIFFS_CSS_HREF + ">; rel=preload; as=style" };
 const MOBILE_UA = /Mobile|Android|iPhone|iPod|Mobi/i;
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
@@ -392,7 +392,6 @@ function Document(props: { meta: PageMeta; children: ReactNode }) {
           rel="icon"
           href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23ea4c0a'/%3E%3C/svg%3E"
         />
-        <link rel="preload" href={FONT_HREF} as="font" type="font/woff2" crossOrigin="anonymous" />
         <style dangerouslySetInnerHTML={{ __html: CSS_SLOT }} />
         <link rel="modulepreload" href={CLIENT_SCRIPT} />
       </head>
