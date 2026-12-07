@@ -70,9 +70,43 @@ impl DecodedBytes {
 
 #[derive(Default)]
 struct DecodedShard {
-    objects: HashMap<Key, Decoded, KeyHashed>,
-    order: VecDeque<Key>,
+    objects: HashMap<Key, (Decoded, u64), KeyHashed>,
+    trees: VecDeque<(Key, u64)>,
+    others: VecDeque<(Key, u64)>,
+    next: u64,
     bytes: u64,
+}
+
+impl DecodedShard {
+    fn evict_oldest(&mut self, inserting_tree: bool) -> bool {
+        let trees_front = self.trees.front().map(|entry| entry.1);
+        let others_front = self.others.front().map(|entry| entry.1);
+        let from_trees = match (trees_front, others_front) {
+            (None, None) => return false,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(tree), Some(other)) => inserting_tree && tree < other,
+        };
+        let (key, seq) = match from_trees {
+            true => self.trees.pop_front(),
+            false => self.others.pop_front(),
+        }
+        .expect("front entry");
+        if self.objects.get(&key).is_some_and(|entry| entry.1 == seq) {
+            let (evicted, _) = self.objects.remove(&key).expect("live entry");
+            self.bytes -= evicted.0.len() as u64;
+        }
+        true
+    }
+
+    fn compact(&mut self) {
+        if self.trees.len() + self.others.len() > self.objects.len() * 2 + 64 {
+            let objects = &self.objects;
+            let live = |entry: &(Key, u64)| objects.get(&entry.0).is_some_and(|found| found.1 == entry.1);
+            self.trees.retain(live);
+            self.others.retain(live);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -284,7 +318,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
     fn cached(&self, namespace: Namespace, key: &Hash) -> Option<Decoded> {
         let (mutex, _) = self.shard(key);
         let shard = mutex.lock().expect("decoded lock");
-        shard.objects.get(&(namespace, *key)).cloned()
+        shard.objects.get(&(namespace, *key)).map(|entry| entry.0.clone())
     }
 
     fn remember(&self, namespace: Namespace, key: &Hash, bytes: Arc<[u8]>, depth: u8) {
@@ -296,26 +330,23 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         if shard.objects.contains_key(&(namespace, *key)) {
             return;
         }
-        let mut skipped = 0usize;
+        let tree = namespace == Namespace::Tree;
         while shard.bytes + bytes.len() as u64 > shard_bytes_max {
-            let Some(oldest) = shard.order.pop_front() else {
+            if !shard.evict_oldest(tree) {
                 break;
-            };
-            if namespace != Namespace::Tree && oldest.0 == Namespace::Tree && skipped < 64.min(shard.order.len()) {
-                shard.order.push_back(oldest);
-                skipped += 1;
-                continue;
-            }
-            if let Some((evicted, _)) = shard.objects.remove(&oldest) {
-                shard.bytes -= evicted.len() as u64;
             }
         }
         if shard.bytes + bytes.len() as u64 > shard_bytes_max {
             return;
         }
         shard.bytes += bytes.len() as u64;
-        shard.order.push_back((namespace, *key));
-        shard.objects.insert((namespace, *key), (bytes, depth));
+        let seq = shard.next;
+        shard.next += 1;
+        match tree {
+            true => shard.trees.push_back(((namespace, *key), seq)),
+            false => shard.others.push_back(((namespace, *key), seq)),
+        }
+        shard.objects.insert((namespace, *key), ((bytes, depth), seq));
     }
 
     fn take_cached_if_pressured(&self, namespace: Namespace, key: &Hash) -> Option<Decoded> {
@@ -323,14 +354,11 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         let mut guard = mutex.lock().expect("decoded lock");
         let shard = &mut *guard;
         if shard_bytes_max < 256 * 1024 || shard.bytes * 2 <= shard_bytes_max {
-            return shard.objects.get(&(namespace, *key)).cloned();
+            return shard.objects.get(&(namespace, *key)).map(|entry| entry.0.clone());
         }
-        let found = shard.objects.remove(&(namespace, *key))?;
+        let (found, _) = shard.objects.remove(&(namespace, *key))?;
         shard.bytes -= found.0.len() as u64;
-        if shard.order.len() > shard.objects.len() * 2 + 64 {
-            let objects = &shard.objects;
-            shard.order.retain(|entry| objects.contains_key(entry));
-        }
+        shard.compact();
         Some(found)
     }
 
