@@ -21,6 +21,7 @@ const BLOB_HINTS_BUCKETS_PER_SHARD_MAX: usize = match cfg!(target_arch = "wasm32
     false => 8192,
 };
 const BLOB_HINT_WAYS_COUNT: usize = 4;
+const HINT_BASE_STORE_READS: bool = !cfg!(target_arch = "wasm32");
 const EMPTY_HINT: Hash = Hash([0; 32]);
 const BLOB_HINT_BYTES_MIN: usize = 256;
 const BLOB_ANCHOR_BYTES: usize = 64;
@@ -669,6 +670,21 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         Ok(Some((DecodedBytes::Owned(bytes), depth, false)))
     }
 
+    fn hint_base(&self, base: &Hash, stage: &Stage) -> Result<Option<(DecodedBytes, u8)>, StoreError> {
+        if HINT_BASE_STORE_READS {
+            return Ok(self
+                .delta_base(Namespace::Blob, base, false, stage)?
+                .map(|(bytes, depth, _)| (bytes, depth)));
+        }
+        if let Some(&index) = stage.placed.get(&(Namespace::Blob, *base)) {
+            let item = &stage.items[index];
+            return Ok(Some((DecodedBytes::Cached(Arc::clone(&item.bytes)), item.depth)));
+        }
+        Ok(self
+            .cached(Namespace::Blob, base)
+            .map(|(bytes, depth)| (DecodedBytes::Cached(bytes), depth)))
+    }
+
     fn try_blob_delta(&self, key: &Hash, bytes: &[u8], stage: &mut Stage) -> Result<bool, StoreError> {
         if !self.hintable(bytes) {
             return Ok(false);
@@ -681,7 +697,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             .or_else(|| self.hint_lookup(tail).filter(|base| base != key));
         let mut stored = false;
         if let Some(base) = candidate
-            && let Some((base_bytes, base_depth, _)) = self.delta_base(Namespace::Blob, &base, false, stage)?
+            && let Some((base_bytes, base_depth)) = self.hint_base(&base, stage)?
             && self.depth_allowed(base_depth)
             && base_bytes.as_slice().len() as u64 <= self.config.delta_base_bytes_max
             && base_depth < u8::MAX
