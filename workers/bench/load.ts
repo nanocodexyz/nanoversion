@@ -19,6 +19,10 @@ const H2_SESSIONS_DEFAULT = 24;
 const BATCH_FLUSH_WAIT_MS = 2;
 const DRIVER_WORKERS_MAX = 64;
 const DO_MEMORY_GB = 128 / 1024;
+const WS_HANDSHAKE_TIMEOUT_MS = 30_000;
+const WS_CLOSE_LINGER_MS = 1000;
+const PROGRESS_INTERVAL_MS = 5000;
+const FAILED_STATUS = 0;
 const R2_CLASS_A_ACTIONS = new Set([
   "ListBuckets",
   "PutBucket",
@@ -60,6 +64,7 @@ interface Options {
   sessions: number;
   wsConns: number;
   workers: number;
+  writeTimeoutMs: number;
 }
 
 function options(): Options {
@@ -98,6 +103,10 @@ function options(): Options {
   if (!Number.isInteger(workers) || workers < 1 || workers > DRIVER_WORKERS_MAX) {
     throw new Error("workers must be an integer from 1 to " + DRIVER_WORKERS_MAX);
   }
+  const writeTimeoutMs = Number(value("write-timeout-ms", "120000"));
+  if (!Number.isInteger(writeTimeoutMs) || writeTimeoutMs < 1) {
+    throw new Error("write-timeout-ms must be a positive integer");
+  }
   return {
     url,
     agents: Number(value("agents", "64")),
@@ -116,6 +125,7 @@ function options(): Options {
     sessions,
     wsConns,
     workers,
+    writeTimeoutMs,
   };
 }
 
@@ -494,13 +504,17 @@ class HttpPool {
 class WsWriteClient {
   private socket: net.Socket | tls.TLSSocket;
   private nextTag = 1;
-  private pending = new Map<number, { resolve: (reply: { status: number; body: Uint8Array }) => void; reject: (error: Error) => void }>();
+  private pending = new Map<number, { resolve: (reply: { status: number; body: Uint8Array }) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private buf = Buffer.alloc(0);
   private offset = 0;
   private fragments: Buffer[] = [];
   private closed = false;
 
-  private constructor(socket: net.Socket | tls.TLSSocket, trailing: Buffer) {
+  private constructor(
+    socket: net.Socket | tls.TLSSocket,
+    trailing: Buffer,
+    private readonly writeTimeoutMs: number,
+  ) {
     this.socket = socket;
     if (trailing.length > 0) this.buf = trailing;
     socket.on("data", (chunk: Buffer) => this.onData(chunk));
@@ -511,6 +525,10 @@ class WsWriteClient {
 
   private static maskPool = randomBytes(65536);
   private static maskOffset = 0;
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
 
   static async connect(opts: Options, query: string): Promise<WsWriteClient> {
     let last: unknown;
@@ -538,9 +556,11 @@ class WsWriteClient {
       socket.setNoDelay(true);
       let handshakeBuf = Buffer.alloc(0);
       let done = false;
+      const timer = setTimeout(() => fail(new Error("websocket handshake timed out after " + WS_HANDSHAKE_TIMEOUT_MS + " ms")), WS_HANDSHAKE_TIMEOUT_MS);
       const fail = (error: Error): void => {
         if (done) return;
         done = true;
+        clearTimeout(timer);
         socket.destroy();
         reject(error);
       };
@@ -555,11 +575,12 @@ class WsWriteClient {
           return;
         }
         done = true;
+        clearTimeout(timer);
         socket.off("data", onData);
         socket.off("error", fail);
         socket.off("close", onClose);
         const trailing = handshakeBuf.subarray(end + 4);
-        resolve(new WsWriteClient(socket, trailing.length > 0 ? Buffer.from(trailing) : Buffer.alloc(0)));
+        resolve(new WsWriteClient(socket, trailing.length > 0 ? Buffer.from(trailing) : Buffer.alloc(0), opts.writeTimeoutMs));
       };
       const onClose = (): void => fail(new Error("websocket closed during handshake"));
       socket.on("data", onData);
@@ -591,7 +612,11 @@ class WsWriteClient {
     payload.set(body, 4);
     cost.bytesOut += payload.length;
     return new Promise((resolve, reject) => {
-      this.pending.set(tag, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(tag)) return;
+        reject(new Error("websocket write timed out after " + this.writeTimeoutMs + " ms"));
+      }, this.writeTimeoutMs);
+      this.pending.set(tag, { resolve, reject, timer });
       this.sendFrame(0x2, payload);
     });
   }
@@ -678,7 +703,9 @@ class WsWriteClient {
       }
       if (opcode === 0xa) continue;
       if (opcode === 0x8) {
+        const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
         this.close();
+        this.failAll(new Error("websocket closed by server with code " + code));
         return;
       }
       if (!fin) {
@@ -710,6 +737,7 @@ class WsWriteClient {
     const waiter = this.pending.get(tag);
     if (waiter === undefined) return;
     this.pending.delete(tag);
+    clearTimeout(waiter.timer);
     waiter.resolve({ status, body });
   }
 
@@ -730,7 +758,10 @@ class WsWriteClient {
 
   private failAll(error: Error): void {
     this.closed = true;
-    for (const waiter of this.pending.values()) waiter.reject(error);
+    for (const waiter of this.pending.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
     this.pending.clear();
   }
 
@@ -741,6 +772,41 @@ class WsWriteClient {
       this.sendFrame(0x8, Buffer.alloc(0));
     } catch {}
     this.socket.end();
+    setTimeout(() => this.socket.destroy(), WS_CLOSE_LINGER_MS).unref();
+  }
+}
+
+class WsSlot {
+  upgrades = 0;
+  private reconnecting: Promise<WsWriteClient> | null = null;
+
+  constructor(
+    private client: WsWriteClient,
+    private readonly opts: Options,
+    private readonly query: string,
+    private readonly opened: WsWriteClient[],
+  ) {}
+
+  async sendWrite(body: Uint8Array): Promise<{ status: number; body: Uint8Array }> {
+    const client = this.client.isClosed ? await this.reconnect() : this.client;
+    return client.sendWrite(body);
+  }
+
+  private reconnect(): Promise<WsWriteClient> {
+    this.reconnecting ??= WsWriteClient.connect(this.opts, this.query).then(
+      (client) => {
+        this.client = client;
+        this.opened.push(client);
+        this.upgrades++;
+        this.reconnecting = null;
+        return client;
+      },
+      (error: unknown) => {
+        this.reconnecting = null;
+        throw error;
+      },
+    );
+    return this.reconnecting;
   }
 }
 
@@ -1226,7 +1292,7 @@ async function writeAgents(opts: Options, pool: HttpPool, plan: WritePlan, agent
     refs.add(agentRefs[agent]);
   }
   try {
-    const wsByLane = new Map<number, WsWriteClient[]>();
+    const wsByLane = new Map<number, WsSlot[]>();
     let wsUpgrades = 0;
     let wsMessages = 0;
     if (opts.transport === "ws") {
@@ -1239,7 +1305,10 @@ async function writeAgents(opts: Options, pool: HttpPool, plan: WritePlan, agent
           const baseQuery = laneRefs.size === 1 ? "?ref=" + encodeURIComponent([...laneRefs][0]) : "?lane=" + lane;
           const query = seedLane !== lane ? baseQuery + "&hint=" + seedLane : baseQuery;
           const conns = await Promise.all(Array.from({ length: connsPerLane }, () => WsWriteClient.connect(opts, query)));
-          wsByLane.set(lane, conns);
+          wsByLane.set(
+            lane,
+            conns.map((conn) => new WsSlot(conn, opts, query, wsAll)),
+          );
           wsAll.push(...conns);
           wsUpgrades += conns.length;
         }),
@@ -1254,8 +1323,17 @@ async function writeAgents(opts: Options, pool: HttpPool, plan: WritePlan, agent
     const statuses = new Map<number, number>();
     let rebased = 0;
     let httpWriteRequests = 0;
+    let answered = 0;
+    let failed = 0;
+    let lastError = "";
     await ready();
     const started = performance.now();
+    const attempted = agents.length * opts.lands;
+    const progress = setInterval(() => {
+      const seconds = Math.round((performance.now() - started) / 1000);
+      process.stderr.write("load: " + seconds + "s answered " + answered + " failed " + failed + " pending " + (attempted - answered - failed) + " of " + attempted + (lastError !== "" ? " last error: " + lastError : "") + "\n");
+    }, PROGRESS_INTERVAL_MS);
+    progress.unref();
     await Promise.all(
       agents.map(async (agent) => {
         let base: Uint8Array = seedHead;
@@ -1273,16 +1351,24 @@ async function writeAgents(opts: Options, pool: HttpPool, plan: WritePlan, agent
             const payload = writeRequest(base, "a" + agent + " l" + land, edits, ref);
             const sent = performance.now();
             let answer: { status: number; body: Uint8Array; timing: string | null; lane: string | null };
-            if (opts.transport === "ws") {
-              wsMessages++;
-              const replied = await ws!.sendWrite(payload);
-              answer = { status: replied.status, body: replied.body, timing: null, lane: String(lane) };
-            } else if (opts.transport === "batch") {
-              answer = await batcher!.enqueue(lane, payload, sent);
-            } else {
-              httpWriteRequests++;
-              answer = await callPool(pool, "POST", "/v1/write", payload);
+            try {
+              if (opts.transport === "ws") {
+                wsMessages++;
+                const replied = await ws!.sendWrite(payload);
+                answer = { status: replied.status, body: replied.body, timing: null, lane: String(lane) };
+              } else if (opts.transport === "batch") {
+                answer = await batcher!.enqueue(lane, payload, sent);
+              } else {
+                httpWriteRequests++;
+                answer = await callPool(pool, "POST", "/v1/write", payload);
+              }
+            } catch (error) {
+              failed++;
+              lastError = String(error);
+              statuses.set(FAILED_STATUS, (statuses.get(FAILED_STATUS) ?? 0) + 1);
+              continue;
             }
+            answered++;
             const elapsedMs = performance.now() - sent;
             samples.push(elapsedMs);
             if (land === 0) coldSamples.push(elapsedMs);
@@ -1300,7 +1386,10 @@ async function writeAgents(opts: Options, pool: HttpPool, plan: WritePlan, agent
       }),
     );
     const elapsedMs = performance.now() - started;
+    clearInterval(progress);
+    if (lastError !== "") process.stderr.write("load: " + failed + " of " + attempted + " writes failed, last error: " + lastError + "\n");
     for (const ws of wsAll) ws.close();
+    for (const slots of wsByLane.values()) for (const slot of slots) wsUpgrades += slot.upgrades;
     if (opts.transport === "batch") httpWriteRequests = batcher!.httpRequests;
     if (opts.transport === "ws") httpWriteRequests = wsUpgrades;
     return {
