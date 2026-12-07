@@ -1,8 +1,8 @@
 import { type Answer, toHex } from "../codec";
 import { LANE_NAME_SEPARATOR } from "../lanes";
 import { type Call } from "../steps";
-import { HUB_NAME, type Summary, summarize } from "./api";
-import { Reader, decodeChangeset, decodeLand, decodeWriteResponse, writeLandRef } from "./wire";
+import { HUB_NAME, SUMMARY_PATHS_MAX, type Summary, summarize } from "./api";
+import { Reader, decodeChangeset, decodeLand, decodeWriteResponse, decodeWriteSummary, writeLandRef } from "./wire";
 
 export const LIVE_PATH = "/v1/ui/live";
 export const LIVE_FLUSH_MS = 25;
@@ -271,7 +271,7 @@ export class RepoLive {
     this.lastFlush = Date.now();
     try {
       const heads: Record<string, string> = {};
-      const landed: { ref: string; land: ReturnType<typeof decodeLand> }[] = [];
+      const landed: { ref: string; land: ReturnType<typeof decodeLand>; write: Uint8Array | null }[] = [];
       const stats = emptyStats();
       for (const item of taken) {
         for (const [name, hash] of item.changes) if (!name.startsWith("nv/")) heads[name] = hash;
@@ -288,25 +288,38 @@ export class RepoLive {
             else if (answer.status !== 200) stats.refused++;
             const found = landedOf(call, answer);
             if (found === null) return;
-            landed.push(found);
+            landed.push({ ...found, write: kind === "write" ? call.body : null });
             stats.lands++;
             if (found.land.rebased) stats.rebased++;
           } catch {}
         });
       }
       const detailed = landed.slice(-DETAIL_LANDS_MAX);
-      const answers = await Promise.all(
-        detailed.map(({ land }) => this.read({ method: "GET", target: "/v1/changeset/" + land.id, body: new Uint8Array(0) }).catch(() => null)),
-      );
+      const summaries: (Summary | null)[] = detailed.map(({ land, write }) => {
+        if (write === null) return null;
+        try {
+          return { ...decodeWriteSummary(write, SUMMARY_PATHS_MAX), id: land.id, parents: land.previous === null ? [] : [land.previous] };
+        } catch {
+          return null;
+        }
+      });
+      const missing = detailed.filter((_, index) => summaries[index] === null);
+      const answers = missing.length === 0 ? [] : await Promise.all(missing.map(({ land }) => this.read({ method: "GET", target: "/v1/changeset/" + land.id, body: new Uint8Array(0) }).catch(() => null)));
+      let next = 0;
       const lands: LandEvent[] = [];
       detailed.forEach(({ ref, land }, index) => {
-        const answer = answers[index];
-        if (answer === null || answer.status !== 200) return;
-        try {
-          const summary = summarize(decodeChangeset(land.id, answer.body));
-          if (stats.authors.length < ITEM_AUTHORS_MAX && !stats.authors.includes(summary.author)) stats.authors.push(summary.author);
-          lands.push({ ...summary, repo: this.repo, ref, previous: land.previous, rebased: land.rebased, attempts: land.attempts });
-        } catch {}
+        let summary = summaries[index];
+        if (summary === null) {
+          const answer = answers[next++];
+          if (answer === null || answer.status !== 200) return;
+          try {
+            summary = summarize(decodeChangeset(land.id, answer.body));
+          } catch {
+            return;
+          }
+        }
+        if (stats.authors.length < ITEM_AUTHORS_MAX && !stats.authors.includes(summary.author)) stats.authors.push(summary.author);
+        lands.push({ ...summary, repo: this.repo, ref, previous: land.previous, rebased: land.rebased, attempts: land.attempts });
       });
       this.totals.flushes++;
       this.totals.lands += landed.length;

@@ -176,6 +176,31 @@ export function decodeWriteResponse(bytes: Uint8Array): LandJson | null {
   return reader.u8() === 1 ? readLand(reader) : null;
 }
 
+export interface WriteSummary {
+  author: string;
+  message: string;
+  time: number;
+  files: number;
+  paths: { path: string; op: string }[];
+}
+
+export function decodeWriteSummary(bytes: Uint8Array, pathsMax: number): WriteSummary {
+  const reader = new Reader(bytes);
+  reader.optionHash();
+  const author = reader.str();
+  const message = reader.str();
+  const time = reader.u64();
+  const files = reader.u32();
+  const paths: { path: string; op: string }[] = [];
+  for (let index = 0; index < files && index < pathsMax; index++) {
+    const path = reader.str();
+    const tag = reader.u8();
+    if (tag !== 0) reader.bytesField();
+    paths.push({ path, op: tag === 0 ? "delete" : "put" });
+  }
+  return { author, message, time, files, paths };
+}
+
 export function writeLandRef(bytes: Uint8Array): string | null {
   const reader = new Reader(bytes);
   reader.optionHash();
