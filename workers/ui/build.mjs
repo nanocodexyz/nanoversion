@@ -136,13 +136,84 @@ for (const item of items) {
   for (const token of classesOf(item)) if (ZYZZ_TOKEN.test(token) && !classMap.has(token)) classMap.set(token, "z" + classMap.size.toString(36));
 }
 const rename = (item) => item.replace(/\.(z[_-][\w-]*)/g, (whole, token) => (classMap.has(token) ? "." + classMap.get(token) : whole));
+const VAR_PREFIX = "--z-nanocode-";
+const VAR_SHORT = "--";
 let cssBase = "";
 const cssRules = [];
+const keyframes = [];
 for (const item of items) {
   const classes = classesOf(item);
-  if (item.startsWith("@font-face") || item.startsWith("@keyframes") || classes.length === 0) cssBase += item;
+  if (item.startsWith("@keyframes")) keyframes.push(item);
+  else if (item.startsWith("@font-face") || classes.length === 0) cssBase += item;
   else cssRules.push([classes.map((token) => classMap.get(token) ?? token).join(" "), rename(item)]);
 }
+for (const frames of keyframes) {
+  const name = /^@keyframes ([\w-]+)/.exec(frames)[1];
+  const users = cssRules.filter((rule) => rule[1].includes(name) && !rule[1].startsWith("@keyframes"));
+  if (users.length > 0) cssRules.push([[...new Set(users.flatMap((rule) => rule[0].split(" ")))].join(" "), frames]);
+}
+
+function splitDeclarations(body) {
+  const out = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let at = 0; at < body.length; at++) {
+    const char = body[at];
+    if (quote !== "") {
+      if (char === quote) quote = "";
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === "(") depth++;
+    else if (char === ")") depth--;
+    else if (char === ";" && depth === 0) {
+      out.push(body.slice(start, at));
+      start = at + 1;
+    }
+  }
+  if (start < body.length) out.push(body.slice(start));
+  return out;
+}
+
+const referencedVars = new Set();
+for (const text of [cssBase, ...cssRules.map((rule) => rule[1])]) {
+  for (const match of text.matchAll(/var\((--z-nanocode-[\w-]+)/g)) referencedVars.add(match[1]);
+}
+for (const rule of cssRules) {
+  const text = rule[1];
+  const open = text.indexOf("{");
+  if (text[0] !== "." || open < 0 || text.includes("{", open + 1) || !text.includes(VAR_PREFIX)) continue;
+  const kept = splitDeclarations(text.slice(open + 1, -1)).filter((declaration) => {
+    const name = /^(--z-nanocode-[\w-]+):/.exec(declaration)?.[1];
+    return name === undefined || referencedVars.has(name);
+  });
+  rule[1] = text.slice(0, open + 1) + kept.join(";") + "}";
+}
+function squeezeCommas(css) {
+  let out = "";
+  let quote = "";
+  for (let at = 0; at < css.length; at++) {
+    const char = css[at];
+    if (quote !== "") {
+      if (char === quote) quote = "";
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === "," && css[at + 1] === " ") {
+      out += ",";
+      at++;
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
+const varCounts = new Map();
+for (const text of [cssBase, ...cssRules.map((rule) => rule[1])]) {
+  for (const match of text.matchAll(/--z-nanocode-[\w-]+/g)) varCounts.set(match[0], (varCounts.get(match[0]) ?? 0) + 1);
+}
+const varNames = new Map([...varCounts].sort((left, right) => right[1] - left[1] || (left[0] < right[0] ? -1 : 1)).map(([name], index) => [name, VAR_SHORT + index.toString(36)]));
+const shorten = (text) => squeezeCommas(text.replace(/--z-nanocode-[\w-]+/g, (name) => varNames.get(name)));
+cssBase = shorten(cssBase);
+for (const rule of cssRules) rule[1] = shorten(rule[1]);
 const criticalCss = cssBase + cssRules.map((rule) => rule[1]).join("");
 const cssGzip = gzipSync(criticalCss).length;
 const assetVer = createHash("sha256").update(script).update(criticalCss).update(diffsHref).update(JSON.stringify([...classMap])).digest("hex").slice(0, 12);
