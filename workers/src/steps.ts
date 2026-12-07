@@ -58,29 +58,28 @@ function held(context: Context, id: string): boolean {
 
 export async function fetchNeeds(bucket: Bucket, context: Context, needs: Need[]): Promise<void> {
   const started = Date.now();
-  let wanted = new Set(needs.map((need) => need.namespace + "/" + need.hex));
-  for (let hop = 0; hop <= DELTA_HOPS_MAX && wanted.size > 0; hop++) {
-    const known = await fetchIds(bucket, context, wanted);
-    wanted = new Set();
-    for (const [id, bytes] of known) {
+  let stored = await fetchIds(bucket, context, new Set(needs.map((need) => need.namespace + "/" + need.hex)), true);
+  for (let hop = 0; hop < DELTA_HOPS_MAX && stored.length > 0; hop++) {
+    const wanted = new Set<string>();
+    for (const [id, bytes] of stored) {
       const base = frameBase(id, bytes);
-      if (base !== null && !held(context, base)) wanted.add(base);
+      if (base !== null && !held(context, base) && context.cache.get(base) === undefined) wanted.add(base);
     }
-    if (hop > 0) context.counters.chased += known.length;
+    if (wanted.size === 0) break;
+    stored = await fetchIds(bucket, context, wanted, context.index === null);
+    context.counters.chased += stored.length;
   }
   context.counters.storeReadMs += Date.now() - started;
 }
 
-async function fetchIds(bucket: Bucket, context: Context, wanted: Set<string>): Promise<[string, Uint8Array][]> {
+async function fetchIds(bucket: Bucket, context: Context, wanted: Set<string>, loose: boolean): Promise<[string, Uint8Array][]> {
   const known: [string, Uint8Array][] = [];
   let ids: string[] = [];
   for (const id of wanted) {
     if (held(context, id)) continue;
     const cached = context.cache.get(id);
-    if (cached !== undefined) {
-      context.fetched.set(id, cached);
-      known.push([id, cached]);
-    } else ids.push(id);
+    if (cached !== undefined) context.fetched.set(id, cached);
+    else ids.push(id);
   }
   if (context.index !== null && ids.length > 0) {
     context.counters.lookasides++;
@@ -94,6 +93,7 @@ async function fetchIds(bucket: Bucket, context: Context, wanted: Set<string>): 
     }
     ids = ids.filter((id) => !indexed.has(id));
   }
+  if (!loose) return known;
   await parallel(ids, FETCH_PARALLEL_MAX, async (id) => {
     const object = await bucket.get(objectKey(context.repo, id));
     context.counters.storeReads++;
