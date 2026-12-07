@@ -40,6 +40,9 @@ const DIFF_FILE_BYTES_MAX = 512 * 1024;
 const DIFF_FILES_HIGHLIGHT_MAX = 40;
 const BLOB_FETCH_PARALLEL = 12;
 const LOG_PAGE = 40;
+const TREE_PAGE = 500;
+const REFS_PAGE = 200;
+const NAME_ORDER = new Intl.Collator();
 const HISTORY_PAGE = 60;
 const utf8 = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 const refreshing = new Set<string>();
@@ -583,21 +586,49 @@ function PathCrumbs(props: { repo: string; rev: string; path: string }) {
   );
 }
 
+function skipOf(url: URL): number {
+  return Math.max(0, Math.trunc(Number(url.searchParams.get("skip"))) || 0);
+}
+
+function Pager(props: { href: string; skip: number; page: number; total: number }) {
+  const { href, skip, page, total } = props;
+  if (total <= page) return null;
+  const to = Math.min(total, skip + page);
+  return (
+    <Toolbar>
+      {skip > 0 && (
+        <a className="nv-pill" href={skip - page > 0 ? href + "?skip=" + (skip - page) : href}>
+          Previous
+        </a>
+      )}
+      <span className="nv-muted">{(skip + 1).toLocaleString("en-US") + "–" + to.toLocaleString("en-US") + " of " + total.toLocaleString("en-US")}</span>
+      {to < total && (
+        <a className="nv-pill" href={href + "?skip=" + to}>
+          Next
+        </a>
+      )}
+    </Toolbar>
+  );
+}
+
 function TreeView(props: {
   repo: string;
   resolved: ResolvedRef;
   dir: Extract<Located, { kind: "dir" }>;
   head: Summary;
   readme: { name: string; html: string; lines: number } | null;
+  skip: number;
   now: number;
 }) {
-  const { repo, resolved, dir, head, readme, now } = props;
+  const { repo, resolved, dir, head, readme, skip, now } = props;
   const encRev = pathTarget(resolved.rev);
   const sorted = [...dir.entries].sort((a, b) => {
     if (a.kind === "dir" && b.kind !== "dir") return -1;
     if (a.kind !== "dir" && b.kind === "dir") return 1;
-    return a.name.localeCompare(b.name);
+    return NAME_ORDER.compare(a.name, b.name);
   });
+  const shown = sorted.slice(skip, skip + TREE_PAGE);
+  const treeHref = "/" + repo + "/tree/" + encRev + (resolved.path ? "/" + pathTarget(resolved.path) : "");
   const parentPath = resolved.path.includes("/") ? resolved.path.slice(0, resolved.path.lastIndexOf("/")) : "";
   return (
     <>
@@ -628,7 +659,7 @@ function TreeView(props: {
           {sorted.length === 0 ? (
             <Empty>Empty directory.</Empty>
           ) : (
-            sorted.map((entry) => {
+            shown.map((entry) => {
               const sub = resolved.path ? resolved.path + "/" + entry.name : entry.name;
               const href = "/" + repo + (entry.kind === "dir" ? "/tree/" : "/blob/") + encRev + "/" + pathTarget(sub);
               return (
@@ -646,6 +677,7 @@ function TreeView(props: {
           )}
         </Rows>
       </Section>
+      <Pager href={treeHref} skip={skip} page={TREE_PAGE} total={sorted.length} />
       {readme && <Frame head={<span>{readme.name}</span>} html={readme.html} lines={readme.lines} />}
     </>
   );
@@ -861,10 +893,12 @@ function CommitsView(props: { repo: string; title: string; rev: string; path: st
   );
 }
 
-function RefsView(props: { repo: string; refs: { name: string; id: string }[] }) {
-  const { repo, refs } = props;
+function RefsView(props: { repo: string; refs: { name: string; id: string }[]; skip: number }) {
+  const { repo, skip } = props;
+  const refs = props.refs.slice(skip, skip + REFS_PAGE);
   return (
-    <Section title="Refs" meta={plural(refs.length, "ref")}>
+    <>
+    <Section title="Refs" meta={plural(props.refs.length, "ref")}>
       <Rows>
         {refs.length === 0 ? (
           <Empty>No refs in this repository.</Empty>
@@ -889,6 +923,8 @@ function RefsView(props: { repo: string; refs: { name: string; id: string }[] })
         )}
       </Rows>
     </Section>
+    <Pager href={"/" + repo + "/refs"} skip={skip} page={REFS_PAGE} total={props.refs.length} />
+    </>
   );
 }
 
@@ -1157,7 +1193,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
           livePath: "/api/r/" + repoName + "/live",
           mode: "static",
         };
-        return streamHtml(<RefsView repo={repoName} refs={refs} />, meta, isFragment, 200, SSR_CACHE_CONTROL);
+        return streamHtml(<RefsView repo={repoName} refs={refs} skip={skipOf(url)} />, meta, isFragment, 200, SSR_CACHE_CONTROL);
       });
     }
 
@@ -1243,7 +1279,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
             mode: "static",
           };
           return streamHtml(
-            <TreeView repo={repoName} resolved={resolved} dir={located} head={{ id: head.id, parents: head.parents, author: head.author, message: head.message, time: head.time, files: head.changes.length, paths: [] }} readme={readme} now={now} />,
+            <TreeView repo={repoName} resolved={resolved} dir={located} head={{ id: head.id, parents: head.parents, author: head.author, message: head.message, time: head.time, files: head.changes.length, paths: [] }} readme={readme} skip={skipOf(url)} now={now} />,
             meta,
             isFragment,
             200,

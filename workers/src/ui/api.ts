@@ -414,22 +414,30 @@ async function paths(repo: Repo, tree: string, max: number): Promise<unknown> {
   const out: string[] = [];
   const partial: string[] = [];
   let level: { prefix: string; hash: string }[] = [{ prefix: "", hash: tree }];
-  while (level.length > 0) {
-    const trees = await parallel(level, FETCH_PARALLEL_MAX, (dir) => repo.tree(dir.hash));
+  while (level.length > 0 && out.length < max) {
     const next: { prefix: string; hash: string }[] = [];
-    level.forEach((dir, index) => {
-      for (const item of trees[index]) {
-        const path = dir.prefix + item.name;
-        if (item.kind === "dir") {
-          out.push(path + "/");
-          next.push({ prefix: path + "/", hash: item.hash });
-        } else {
-          out.push(path);
+    let taken = 0;
+    while (taken < level.length && out.length < max) {
+      const batch = level.slice(taken, taken + FETCH_PARALLEL_MAX);
+      taken += batch.length;
+      const trees = await parallel(batch, FETCH_PARALLEL_MAX, (dir) => repo.tree(dir.hash));
+      batch.forEach((dir, index) => {
+        for (const item of trees[index]) {
+          const path = dir.prefix + item.name;
+          if (item.kind === "dir") {
+            if (out.length < max) {
+              out.push(path + "/");
+              if (next.length < max) next.push({ prefix: path + "/", hash: item.hash });
+            } else if (partial.length < max) partial.push(path + "/");
+          } else if (out.length < max) {
+            out.push(path);
+          }
         }
-      }
-    });
+      });
+    }
+    for (const dir of level.slice(taken)) if (partial.length < max) partial.push(dir.prefix);
     if (out.length >= max) {
-      partial.push(...next.map((dir) => dir.prefix));
+      for (const dir of next) if (partial.length < max) partial.push(dir.prefix);
       break;
     }
     level = next;
