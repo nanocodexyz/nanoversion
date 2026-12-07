@@ -66,6 +66,43 @@ export function clearHighlightCache(): void {
   renderedBytes = 0;
 }
 
+export interface EdgeHandle {
+  origin: string;
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+const EDGE_SCHEMA = "1";
+const EDGE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+const EDGE_LINES_HEADER = "x-nv-lines";
+const EDGE_CHANGED_HEADER = "x-nv-changed";
+let edgeVersion = "";
+
+function edgeVersionTag(): string {
+  if (edgeVersion !== "") return edgeVersion;
+  const source = EDGE_SCHEMA + DIFFS_CSS_HREF + SHADOW_CSS + DEFAULT_TOKEN_STYLE + CORE_LINK + mergeTokens.toString() + shadowWrap.toString() + highlightLinesHtml.toString();
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < source.length; index++) hash = Math.imul(hash ^ source.charCodeAt(index), 0x01000193);
+  edgeVersion = (hash >>> 0).toString(36);
+  return edgeVersion;
+}
+
+function edgeKey(edge: EdgeHandle, kind: string, lang: string, id: string): string {
+  return edge.origin + "/__nv_hl/" + edgeVersionTag() + "/" + kind + "/" + encodeURIComponent(lang) + "/" + id;
+}
+
+async function edgeRecall(edge: EdgeHandle, kind: string, lang: string, id: string): Promise<Response | undefined> {
+  if (typeof caches === "undefined") return undefined;
+  return (await caches.default.match(edgeKey(edge, kind, lang, id)).catch(() => undefined)) ?? undefined;
+}
+
+function edgeStore(edge: EdgeHandle, kind: string, lang: string, id: string, body: string, meta: Record<string, string>): void {
+  if (typeof caches === "undefined") return;
+  const headers = new Headers(meta);
+  headers.set("cache-control", EDGE_CACHE_CONTROL);
+  headers.set("content-type", "text/plain; charset=utf-8");
+  edge.waitUntil(caches.default.put(edgeKey(edge, kind, lang, id), new Response(body, { headers })).catch(() => undefined));
+}
+
 function ensureThemes(): void {
   if (registered) return;
   registered = true;
@@ -204,15 +241,33 @@ function clipPlainLines(bytes: Uint8Array): { text: string; shown: number } {
   return { text: text.slice(0, end), shown };
 }
 
-export function blameLinesHtml(name: string, bytes: Uint8Array, blob?: string): { lines: string[]; style: string; clipped: boolean } {
+export async function recallBlameLines(name: string, blob: string, edge?: EdgeHandle): Promise<{ lines: string[]; style: string } | undefined> {
+  const lang = languageOf(name);
+  const key = "b\0" + blob + "\0" + lang;
+  const held = recallRendered<{ lines: string[]; style: string }>(key);
+  if (held !== undefined) return held;
+  if (edge === undefined) return undefined;
+  const hit = await edgeRecall(edge, "b", lang, blob);
+  if (hit === undefined) return undefined;
+  const stored = (await hit.json().catch(() => undefined)) as { lines?: string[]; style?: string } | undefined;
+  if (stored === undefined || !Array.isArray(stored.lines) || typeof stored.style !== "string") return undefined;
+  const value = { lines: stored.lines, style: stored.style };
+  return rememberRendered(key, value, value.style.length + value.lines.reduce((sum, line) => sum + line.length, 0));
+}
+
+export function blameLinesHtml(name: string, bytes: Uint8Array, blob?: string, edge?: EdgeHandle): { lines: string[]; style: string; clipped: boolean } {
   if (withinHighlightBounds(bytes)) {
-    const key = blob === undefined ? null : "b\0" + blob + "\0" + languageOf(name);
+    const lang = languageOf(name);
+    const key = blob === undefined ? null : "b\0" + blob + "\0" + lang;
     if (key !== null) {
       const held = recallRendered<{ lines: string[]; style: string }>(key);
       if (held !== undefined) return { ...held, clipped: false };
     }
     const fresh = highlightLinesHtml(name, PLAIN_DECODER.decode(bytes));
-    if (key !== null) rememberRendered(key, fresh, fresh.style.length + fresh.lines.reduce((sum, line) => sum + line.length, 0));
+    if (key !== null) {
+      rememberRendered(key, fresh, fresh.style.length + fresh.lines.reduce((sum, line) => sum + line.length, 0));
+      if (edge !== undefined && blob !== undefined) edgeStore(edge, "b", lang, blob, JSON.stringify(fresh), {});
+    }
     return { ...fresh, clipped: false };
   }
   return { lines: clipPlainLines(bytes).text.split("\n").map(escapeText), style: "", clipped: true };
@@ -240,14 +295,33 @@ export function peekFileHtml(name: string, blob: string): RenderedCode | undefin
   return recallRendered<RenderedCode>("f\0" + blob + "\0" + languageOf(name));
 }
 
-export async function renderFileHtml(name: string, contents: string, blob?: string): Promise<string> {
-  const key = blob === undefined ? null : "f\0" + blob + "\0" + languageOf(name);
+export async function recallFileHtml(name: string, blob: string, edge?: EdgeHandle): Promise<RenderedCode | undefined> {
+  const lang = languageOf(name);
+  const key = "f\0" + blob + "\0" + lang;
+  const held = recallRendered<RenderedCode>(key);
+  if (held !== undefined) return held;
+  if (edge === undefined) return undefined;
+  const hit = await edgeRecall(edge, "f", lang, blob);
+  if (hit === undefined) return undefined;
+  const lines = Number(hit.headers.get(EDGE_LINES_HEADER));
+  const html = await hit.text().catch(() => "");
+  if (html === "" || !(lines >= 1)) return undefined;
+  return rememberRendered(key, { html, lines }, html.length);
+}
+
+export async function renderFileHtml(name: string, contents: string, blob?: string, edge?: EdgeHandle): Promise<string> {
+  const lang = languageOf(name);
+  const key = blob === undefined ? null : "f\0" + blob + "\0" + lang;
   if (key !== null) {
     const held = recallRendered<RenderedCode>(key);
     if (held !== undefined) return held.html;
   }
   const html = await renderFileUncached(name, contents);
-  if (key !== null) rememberRendered(key, { html, lines: countLines(contents) }, html.length);
+  if (key !== null && blob !== undefined) {
+    const lines = countLines(contents);
+    rememberRendered(key, { html, lines }, html.length);
+    if (edge !== undefined) edgeStore(edge, "f", lang, blob, html, { [EDGE_LINES_HEADER]: String(lines) });
+  }
   return html;
 }
 
@@ -281,14 +355,38 @@ export function peekDiffHtml(name: string, oldBlob: string | null, newBlob: stri
   return recallRendered<RenderedDiff>(diffKey(name, oldBlob, newBlob, view));
 }
 
+function diffEdgeId(oldBlob: string | null, newBlob: string | null): string {
+  return (oldBlob ?? "-") + "-" + (newBlob ?? "-");
+}
+
+export async function recallDiffHtml(name: string, oldBlob: string | null, newBlob: string | null, view: "unified" | "split", edge?: EdgeHandle): Promise<RenderedDiff | undefined> {
+  const key = diffKey(name, oldBlob, newBlob, view);
+  const held = recallRendered<RenderedDiff>(key);
+  if (held !== undefined) return held;
+  if (edge === undefined) return undefined;
+  const hit = await edgeRecall(edge, "d" + view, languageOf(name), diffEdgeId(oldBlob, newBlob));
+  if (hit === undefined) return undefined;
+  const lines = Number(hit.headers.get(EDGE_LINES_HEADER));
+  const changed = Number(hit.headers.get(EDGE_CHANGED_HEADER));
+  const html = await hit.text().catch(() => "");
+  if (html === "" || !(lines >= 1) || !(changed >= 0)) return undefined;
+  return rememberRendered(key, { html, lines, changed }, html.length);
+}
+
 export async function renderDiffHtml(
   oldFile: { name: string; contents: string },
   newFile: { name: string; contents: string },
   view: "unified" | "split",
   cache?: { oldBlob: string | null; newBlob: string | null; lines: number; changed: number },
+  edge?: EdgeHandle,
 ): Promise<string> {
   const html = await renderDiffUncached(oldFile, newFile, view);
-  if (cache !== undefined) rememberRendered(diffKey(newFile.name, cache.oldBlob, cache.newBlob, view), { html, lines: cache.lines, changed: cache.changed }, html.length);
+  if (cache !== undefined) {
+    rememberRendered(diffKey(newFile.name, cache.oldBlob, cache.newBlob, view), { html, lines: cache.lines, changed: cache.changed }, html.length);
+    if (edge !== undefined) {
+      edgeStore(edge, "d" + view, languageOf(newFile.name), diffEdgeId(cache.oldBlob, cache.newBlob), html, { [EDGE_LINES_HEADER]: String(cache.lines), [EDGE_CHANGED_HEADER]: String(cache.changed) });
+    }
+  }
   return html;
 }
 
