@@ -9,6 +9,8 @@ import { authorize, encodeAuthorize } from "./auth";
 import { type CheckoutDeps, checkoutImmutable, checkoutObject, checkoutStats } from "./checkout";
 import { WS_HINT_HEADER, WS_LANES_HEADER, WS_LANE_HEADER, WS_WRITE_PATH } from "./repo";
 import { LANES_MAX, laneCount, laneName, laneOf, mergeRefLists, refOfTarget, scopeOf, sumStats } from "./lanes";
+import { handleGit } from "./git";
+import { handleInstall } from "./install";
 import { handleUi } from "./ui/api";
 import { handlePage } from "./ui/pages";
 import { writeLandRef } from "./ui/wire";
@@ -263,7 +265,10 @@ function learnDictionary(repo: string, hash: Uint8Array | null): void {
 const worker = {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/install.sh") return handleInstall(request);
     if (url.pathname.startsWith("/api/")) return handleUi(request, env, context, (inner) => worker.fetch(inner, env, context));
+    const gitResponse = await handleGit(request, env, context, (inner) => worker.fetch(inner, env, context));
+    if (gitResponse !== null) return gitResponse;
     const routed = route(url.pathname);
     if (routed === null) {
       if (request.method === "GET" || request.method === "HEAD") return handlePage(request, env, context, (inner) => worker.fetch(inner, env, context));
