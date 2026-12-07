@@ -42,8 +42,54 @@ export const WS_WRITE_TAG = "write";
 export const WS_LANES_HEADER = "x-nv-ws-lanes";
 export const WS_LANE_HEADER = "x-nv-ws-lane";
 export const WS_HINT_HEADER = "x-nv-ws-hint";
+export const SEED_KEY_SUFFIX = "/seed";
+export const SEED_RECHECK_MS = 1000;
 
 const RECORD_OVERHEAD_BYTES = RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES;
+
+interface SeedManifest {
+  key: string;
+  index: EncodedIndex;
+}
+
+interface PackSlice {
+  id: string;
+  offset: number;
+  length: number;
+}
+
+const seedManifests = new Map<string, SeedManifest>();
+
+function encodeSeed(manifest: SeedManifest): Uint8Array {
+  const key = encoder.encode(manifest.key);
+  const out = new Uint8Array(8 + key.length + manifest.index.fingerprints.length + manifest.index.entries.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, key.length, true);
+  out.set(key, 4);
+  view.setUint32(4 + key.length, manifest.index.fingerprints.length, true);
+  out.set(manifest.index.fingerprints, 8 + key.length);
+  out.set(manifest.index.entries, 8 + key.length + manifest.index.fingerprints.length);
+  return out;
+}
+
+function decodeSeed(bytes: Uint8Array): SeedManifest {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const keyLength = view.getUint32(0, true);
+  const key = decoder.decode(bytes.subarray(4, 4 + keyLength));
+  const fingerprintsLength = view.getUint32(4 + keyLength, true);
+  const fingerprintsStart = 8 + keyLength;
+  return {
+    key,
+    index: {
+      fingerprints: bytes.slice(fingerprintsStart, fingerprintsStart + fingerprintsLength),
+      entries: bytes.slice(fingerprintsStart + fingerprintsLength),
+    },
+  };
+}
+
+function isSeedWrite(body: Uint8Array): boolean {
+  return body.length > 0 && body[0] === 0;
+}
 
 interface WsWriteMeta {
   repo: string;
@@ -242,8 +288,11 @@ export class RepoObject extends DurableObject<Env> {
   private relayOut: LiveItem | null = null;
   private relayTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRelayMs = 0;
+  private seedWanted = false;
+  private seedLoad: Promise<SeedManifest | null> | null = null;
+  private seedCheckedMs = -SEED_RECHECK_MS;
   readonly rpcs = { write: 0, writeBatch: 0, wsWrite: 0, land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
-  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0 };
+  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0, seedPublishes: 0, seedReads: 0, seedHits: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
@@ -470,6 +519,7 @@ export class RepoObject extends DurableObject<Env> {
     this.counts.rpc++;
     this.rpcs.write++;
     const combiner = this.open(scope);
+    if (isSeedWrite(body)) this.seedWanted = true;
     void this.adoptDictionary(combiner, scope).catch(() => {});
     const { answer, timing } = await combiner.submitTimed({ method: "POST", target: "/v1/write", body });
     return { answer, dictionary: combiner.dictionary(), train: null, timing };
@@ -479,6 +529,7 @@ export class RepoObject extends DurableObject<Env> {
     this.counts.rpc++;
     this.rpcs.writeBatch++;
     const combiner = this.open(scope);
+    if (bodies.some(isSeedWrite)) this.seedWanted = true;
     void this.adoptDictionary(combiner, scope).catch(() => {});
     const results = await combiner.submitBatch(bodies.map((body) => ({ method: "POST", target: "/v1/write", body })));
     return {
@@ -579,7 +630,9 @@ export class RepoObject extends DurableObject<Env> {
 
   private async writeNow(objects: Pending[], refs: [string, Uint8Array][], generation: number): Promise<void> {
     if (generation === this.brokenGeneration) throw new Error("an earlier write of this generation failed");
-    const { chunks, direct } = partitionForLog(objects);
+    const seeding = this.seedWanted && refs.length > 0 && objects.length > 0 && this.scope !== null && this.scope.lanes > 1;
+    if (seeding) this.seedWanted = false;
+    const { chunks, direct } = seeding ? { chunks: [] as Pending[][], direct: objects } : partitionForLog(objects);
     const rowsNeeded = Math.max(1, chunks.length);
     while (this.logBytes > LOG_BYTES_MAX || this.log.size + rowsNeeded > LOG_SLOTS) {
       await this.waitForFlushProgress();
@@ -587,8 +640,9 @@ export class RepoObject extends DurableObject<Env> {
     if (direct.length > 0) {
       const { bytes, offsets } = encodePack(direct);
       const entries: PackEntry[] = direct.map((object, position) => ({ id: object.id, offset: offsets[position], length: object.bytes.length }));
-      await this.putPack(bytes, entries);
+      const published = await this.putPack(bytes, entries);
       this.counts.directPacks++;
+      if (seeding) await this.publishSeed(published);
     }
     const encoded = chunks.map((chunk) => {
       const { bytes, offsets } = encodePack(chunk);
@@ -634,13 +688,68 @@ export class RepoObject extends DurableObject<Env> {
     }
   }
 
-  private async putPack(bytes: Uint8Array, entries: PackEntry[]): Promise<void> {
+  private async putPack(bytes: Uint8Array, entries: PackEntry[]): Promise<SeedManifest> {
     const key = this.repo + "/packs/" + crypto.randomUUID();
     await withRetry(R2_RETRY_MAX, R2_RETRY_BASE_MS, () => this.env.OBJECTS.put(key, bytes));
-    this.indexPack(key, entries);
+    return { key, index: this.indexPack(key, entries) };
   }
 
-  private indexPack(key: string, entries: PackEntry[]): void {
+  private async publishSeed(manifest: SeedManifest): Promise<void> {
+    try {
+      await withRetry(R2_RETRY_MAX, R2_RETRY_BASE_MS, () => this.env.OBJECTS.put(this.repo + SEED_KEY_SUFFIX, encodeSeed(manifest)));
+      seedManifests.set(this.repo, manifest);
+      this.counts.seedPublishes++;
+    } catch (error) {
+      console.error("publishing the seed index failed: " + String(error));
+    }
+  }
+
+  private seedManifest(): Promise<SeedManifest | null> {
+    const known = seedManifests.get(this.repo);
+    if (known !== undefined) return Promise.resolve(known);
+    if (this.seedLoad !== null) return this.seedLoad;
+    if (Date.now() - this.seedCheckedMs < SEED_RECHECK_MS) return Promise.resolve(null);
+    const repo = this.repo;
+    const load = (async (): Promise<SeedManifest | null> => {
+      try {
+        const object = await withRetry(R2_RETRY_MAX, R2_RETRY_BASE_MS, () => this.env.OBJECTS.get(repo + SEED_KEY_SUFFIX));
+        if (object === null) return null;
+        const manifest = decodeSeed(new Uint8Array(await object.arrayBuffer()));
+        seedManifests.set(repo, manifest);
+        return manifest;
+      } catch {
+        return null;
+      } finally {
+        this.seedCheckedMs = Date.now();
+        this.seedLoad = null;
+      }
+    })();
+    this.seedLoad = load;
+    return load;
+  }
+
+  private async readSeed(wanted: string[]): Promise<[string, Uint8Array][]> {
+    const manifest = await this.seedManifest();
+    if (manifest === null) return [];
+    const slices: PackSlice[] = [];
+    for (const id of wanted) {
+      const located = findIn(manifest.index, id);
+      if (located !== null) slices.push({ id, offset: located.offset, length: located.length });
+    }
+    this.counts.seedReads++;
+    if (slices.length === 0) return [];
+    const found: [string, Uint8Array][] = [];
+    try {
+      await this.readRanges(new Map([[manifest.key, slices]]), found);
+    } catch {
+      if (seedManifests.get(this.repo) === manifest) seedManifests.delete(this.repo);
+      return [];
+    }
+    this.counts.seedHits += found.length;
+    return found;
+  }
+
+  private indexPack(key: string, entries: PackEntry[]): EncodedIndex {
     const index = encodeIndex(entries);
     const seq = this.ctx.storage.sql
       .exec<{ seq: number }>("INSERT INTO packindex (key, fingerprints, entries) VALUES (?, ?, ?) RETURNING seq", key, buffer(index.fingerprints), buffer(index.entries))
@@ -648,6 +757,7 @@ export class RepoObject extends DurableObject<Env> {
     this.counts.sqliteRows++;
     this.index?.add(seq, index.fingerprints);
     this.cachePackIndex(seq, key, index);
+    return index;
   }
 
   private cachePackIndex(seq: number, key: string, index: EncodedIndex): void {
@@ -874,6 +984,11 @@ export class RepoObject extends DurableObject<Env> {
       const packBytes = new Uint8Array(row.pack);
       for (const item of group.items) found.push([item.id, packBytes.slice(item.offset, item.offset + item.length)]);
     }
+    await this.readRanges(packs, found);
+    return found;
+  }
+
+  private async readRanges(packs: Map<string, PackSlice[]>, found: [string, Uint8Array][]): Promise<void> {
     const ranges: { key: string; entries: { id: string; offset: number; length: number }[] }[] = [];
     for (const [key, entries] of packs) {
       entries.sort((left, right) => left.offset - right.offset);
@@ -901,7 +1016,6 @@ export class RepoObject extends DurableObject<Env> {
       }),
     );
     this.counts.packReadMs += Date.now() - started;
-    return found;
   }
 
   private async fetchSibling(lane: number, ids: string[]): Promise<[string, Uint8Array][]> {
@@ -929,6 +1043,15 @@ export class RepoObject extends DurableObject<Env> {
     if (scope === null || scope.lanes === 1 || found.length === ids.length) return found;
     const have = new Set(found.map(([id]) => id));
     let rest = ids.filter((id) => !have.has(id));
+    if (scope.hint !== scope.lane) {
+      for (const [id, bytes] of await this.readSeed(rest)) {
+        if (have.has(id)) continue;
+        have.add(id);
+        found.push([id, bytes]);
+      }
+      rest = rest.filter((id) => !have.has(id));
+      if (rest.length === 0) return found;
+    }
     const tried = new Set<number>([scope.lane]);
     const accept = (lane: number, answer: [string, Uint8Array][]): void => {
       if (answer.length === 0) return;
@@ -1100,6 +1223,7 @@ export class RepoObject extends DurableObject<Env> {
       }
     }
     this.rpcs.wsWrite++;
+    if (isSeedWrite(body)) this.seedWanted = true;
     void this.adoptDictionary(combiner, scope).catch(() => {});
     const task = combiner.submitTimed({ method: "POST", target: "/v1/write", body }).then(({ answer }) => {
       try {
