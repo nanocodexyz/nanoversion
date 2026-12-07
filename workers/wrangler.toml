@@ -18,6 +18,7 @@ run_worker_first = ["/*", "!/assets/*"]
 "shiki/engine/oniguruma" = "./src/ui/shiki-engine.ts"
 "shiki/engine/javascript" = "./src/ui/shiki-engine.ts"
 "shiki/wasm" = "./src/ui/shiki-engine.ts"
+"react-dom/server" = "./node_modules/react-dom/cjs/react-dom-server.edge.production.js"
 
 [[rules]]
 type = "CompiledWasm"
