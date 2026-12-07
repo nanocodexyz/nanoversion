@@ -39,6 +39,7 @@ const FRAME_VARINT_BYTES_MAX = 10;
 const FRAME_DICTIONARY_ID_BYTES = 8;
 const FRAME_HASH_BYTES = 32;
 const DELTA_HOPS_MAX = 255;
+const RECOMPUTABLE = /^derived-[123]\//;
 
 export function frameBase(id: string, bytes: Uint8Array): string | null {
   if (bytes.length < 2 || bytes[0] !== FRAME_MAGIC || (bytes[1] & FRAME_FLAG_BASE) === 0) return null;
@@ -93,6 +94,8 @@ async function fetchIds(bucket: Bucket, context: Context, wanted: Set<string>, l
       known.push([id, bytes]);
     }
     ids = ids.filter((id) => !indexed.has(id));
+    for (const id of ids) if (RECOMPUTABLE.test(id)) context.absent.add(id);
+    ids = ids.filter((id) => !RECOMPUTABLE.test(id));
   }
   if (!loose) return known;
   await parallel(ids, FETCH_PARALLEL_MAX, async (id) => {

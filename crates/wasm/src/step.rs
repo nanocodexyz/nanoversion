@@ -191,7 +191,7 @@ impl<H: Host> Edge<H> {
             match decode_calls(&request.body, &config.limits) {
                 Ok(calls) => {
                     prefetch(overlay, calls.iter().flat_map(|call| hints(call, config)), config);
-                    walk(&service.repo, &calls, &config.limits);
+                    walk(&service.repo, &calls, &config.limits, call.round);
                     if overlay.needs_count() > 0 {
                         return Outcome::Need(overlay.needs());
                     }

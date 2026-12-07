@@ -4,7 +4,7 @@ import { type Answer, type WsAnswer, WS_FRAME_HEADER_BYTES, concat, encodeWsWrit
 import { Combiner, type Queued, type RepoStorage, type Seed, type Sink } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
 import { type PackEntry, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES, encodePack, indexPack } from "./pack";
-import { type EncodedIndex, INDEX_CACHED_PACKS_MAX, PackIndex, encodeIndex, findIn } from "./packindex";
+import { type EncodedIndex, INDEX_CACHED_PACKS_MAX, INDEX_ENTRY_BYTES, PackIndex, encodeIndex, findIn } from "./packindex";
 import { type Scope, laneName, laneOf, scopeOf } from "./lanes";
 import { DICTIONARY_REF } from "./refs";
 import { type Env, engines, route } from "./serve";
@@ -27,6 +27,9 @@ export const FLUSH_INTERVAL_MS = 10_000;
 export const FLUSH_RETRY_MS = 1000;
 export const TRAIN_IDLE_DELAY_MS = 5_000;
 export const PACK_READ_GAP_BYTES_MAX = 256 * 1024;
+export const CHANGESET_NEIGHBORS_MAX = 4096;
+const CHANGESET_PREFIX = "changeset/";
+const INDEX_TAG_CHANGESET = 2;
 export const DICTIONARY_RECHECK_MS = 30_000;
 export const SAMPLES_FORWARD_MS = 1000;
 export const SAMPLES_FORWARD_MAX = 4096;
@@ -354,7 +357,7 @@ export class RepoObject extends DurableObject<Env> {
   private wsInflightBytes = 0;
   private seedCheckedMs = -SEED_RECHECK_MS;
   readonly rpcs = { write: 0, writeBatch: 0, wsWrite: 0, land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
-  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0, seedPublishes: 0, seedLoads: 0, seedReads: 0, seedHits: 0, wsSendFailures: 0 };
+  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0, seedPublishes: 0, seedLoads: 0, seedReads: 0, seedHits: 0, wsSendFailures: 0, changesetNeighbors: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
@@ -1019,12 +1022,12 @@ export class RepoObject extends DurableObject<Env> {
     return false;
   }
 
-  private locate(id: string): { key: string; offset: number; length: number } | null {
+  private locate(id: string): { key: string; offset: number; length: number; index?: EncodedIndex } | null {
     const index = this.loadIndex();
     for (const seq of index.candidates(id).sort((left, right) => left - right)) {
       const pack = this.packIndex(seq);
       const found = findIn(pack.index, id);
-      if (found !== null) return { key: pack.key, ...found };
+      if (found !== null) return { key: pack.key, ...found, index: pack.index };
     }
     if (index.oldestPack > 0) {
       this.counts.oldPackScans++;
@@ -1047,11 +1050,15 @@ export class RepoObject extends DurableObject<Env> {
     const packs = new Map<string, { id: string; offset: number; length: number }[]>();
     const spilledByBatch = new Map<number, { slot: number; seq: number; items: { id: string; offset: number; length: number }[] }>();
     const found: [string, Uint8Array][] = [];
+    const neighborBatches = new Set<number>();
+    const neighborPacks = new Map<string, EncodedIndex>();
     for (const id of wanted) {
+      const changeset = id.startsWith(CHANGESET_PREFIX);
       const held = this.logObjects.get(id);
       if (held !== undefined) {
         found.push([id, held]);
         this.counts.walHits++;
+        if (changeset) for (const batch of this.log.values()) if (batch.bytes !== null && batch.bytes.buffer === held.buffer) neighborBatches.add(batch.seq);
         continue;
       }
       const spilled = this.logSpilled.get(id);
@@ -1063,6 +1070,7 @@ export class RepoObject extends DurableObject<Env> {
         }
         group.items.push({ id, offset: spilled.offset, length: spilled.length });
         this.counts.walHits++;
+        if (changeset) neighborBatches.add(spilled.seq);
         continue;
       }
       const located = this.locate(id);
@@ -1071,7 +1079,9 @@ export class RepoObject extends DurableObject<Env> {
       const entries = packs.get(located.key) ?? [];
       entries.push({ id, offset: located.offset, length: located.length });
       packs.set(located.key, entries);
+      if (changeset && located.index !== undefined) neighborPacks.set(located.key, located.index);
     }
+    if (neighborBatches.size > 0 || neighborPacks.size > 0) this.addChangesetNeighbors(new Set(wanted), neighborBatches, neighborPacks, found, spilledByBatch, packs);
     for (const group of spilledByBatch.values()) {
       const row = this.ctx.storage.sql.exec<{ pack: ArrayBuffer }>("SELECT pack FROM log WHERE slot = ? AND seq = ?", group.slot, group.seq).toArray()[0];
       if (row === undefined) continue;
@@ -1080,6 +1090,52 @@ export class RepoObject extends DurableObject<Env> {
     }
     await this.readRanges(packs, found);
     return found;
+  }
+
+  private addChangesetNeighbors(
+    taken: Set<string>,
+    batches: Set<number>,
+    packIndexes: Map<string, EncodedIndex>,
+    found: [string, Uint8Array][],
+    spilledByBatch: Map<number, { slot: number; seq: number; items: { id: string; offset: number; length: number }[] }>,
+    packs: Map<string, { id: string; offset: number; length: number }[]>,
+  ): void {
+    let added = 0;
+    const take = (id: string): boolean => {
+      if (added >= CHANGESET_NEIGHBORS_MAX || taken.has(id)) return false;
+      taken.add(id);
+      added++;
+      return true;
+    };
+    for (const seq of batches) {
+      const batch = this.log.get(seq);
+      if (batch === undefined) continue;
+      for (const entry of batch.entries) {
+        if (!entry.id.startsWith(CHANGESET_PREFIX) || !take(entry.id)) continue;
+        if (batch.bytes !== null) {
+          found.push([entry.id, batch.bytes.subarray(entry.offset, entry.offset + entry.length)]);
+          continue;
+        }
+        let group = spilledByBatch.get(seq);
+        if (group === undefined) {
+          group = { slot: batch.slot, seq, items: [] };
+          spilledByBatch.set(seq, group);
+        }
+        group.items.push({ id: entry.id, offset: entry.offset, length: entry.length });
+      }
+    }
+    for (const [key, index] of packIndexes) {
+      const entries = packs.get(key) ?? [];
+      for (let at = 0; at + INDEX_ENTRY_BYTES <= index.entries.length; at += INDEX_ENTRY_BYTES) {
+        if (index.entries[at] !== INDEX_TAG_CHANGESET) continue;
+        const id = CHANGESET_PREFIX + toHex(index.entries.subarray(at + 2, at + 34));
+        if (!take(id)) continue;
+        const view = new DataView(index.entries.buffer, index.entries.byteOffset + at + 34, 8);
+        entries.push({ id, offset: view.getUint32(0, true), length: view.getUint32(4, true) });
+      }
+      packs.set(key, entries);
+    }
+    this.counts.changesetNeighbors += added;
   }
 
   private async readRanges(packs: Map<string, PackSlice[]>, found: [string, Uint8Array][]): Promise<void> {

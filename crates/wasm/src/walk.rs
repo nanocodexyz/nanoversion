@@ -9,8 +9,11 @@ use nanoversion_protocol::wire::Limits;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const WALK_TREES_MAX: usize = 16 * 1024;
+pub const WALK_CHANGESETS_MAX: usize = 4 * 1024;
+pub const WALK_CHAIN_ROUND_MIN: u32 = 3;
 
-pub fn walk<S: ObjectStore + RefStore>(repo: &Repo<S>, calls: &[Request], limits: &Limits) -> usize {
+pub fn walk<S: ObjectStore + RefStore>(repo: &Repo<S>, calls: &[Request], limits: &Limits, round: u32) -> usize {
+    let chain_max = if round >= WALK_CHAIN_ROUND_MIN { WALK_CHANGESETS_MAX } else { 1 };
     let mut directories: BTreeMap<Hash, BTreeSet<&str>> = BTreeMap::new();
     for call in calls {
         if call.method != "POST" || call.path() != "/v1/write" {
@@ -24,17 +27,24 @@ pub fn walk<S: ObjectStore + RefStore>(repo: &Repo<S>, calls: &[Request], limits
             directories.entry(changeset).or_default().extend(written.iter().copied());
         }
     }
-    let mut loads = 0usize;
+    let mut hops = 0usize;
+    let mut roots: BTreeMap<Hash, BTreeSet<String>> = BTreeMap::new();
     for (changeset, written) in &directories {
-        let Ok(Some(bytes)) = repo.get_derived(DERIVED_ROOT_TREE, changeset) else {
+        let (used, found) = nearest_root(repo, changeset, chain_max.min(WALK_CHANGESETS_MAX - hops));
+        hops += used;
+        let Some((root, replayed)) = found else {
             continue;
         };
-        let Ok(root) = <[u8; 32]>::try_from(bytes.as_slice()) else {
-            continue;
-        };
+        let wanted = roots.entry(root).or_default();
+        wanted.extend(written.iter().map(|directory| directory.to_string()));
+        wanted.extend(replayed);
+    }
+    assert!(hops <= WALK_CHANGESETS_MAX);
+    let mut loads = 0usize;
+    for (root, written) in &roots {
         for directory in written {
             let mut parts = directory.split('/').filter(|part| !part.is_empty());
-            let mut current = Some(Hash(root));
+            let mut current = Some(*root);
             while let Some(hash) = current {
                 if loads >= WALK_TREES_MAX {
                     return loads;
@@ -53,6 +63,35 @@ pub fn walk<S: ObjectStore + RefStore>(repo: &Repo<S>, calls: &[Request], limits
     }
     assert!(loads <= WALK_TREES_MAX);
     loads
+}
+
+fn nearest_root<S: ObjectStore + RefStore>(repo: &Repo<S>, changeset: &Hash, hops_max: usize) -> (usize, Option<(Hash, BTreeSet<String>)>) {
+    let mut current = *changeset;
+    let mut hops = 0usize;
+    let mut replayed: BTreeSet<String> = BTreeSet::new();
+    while hops < hops_max {
+        hops += 1;
+        match repo.get_derived(DERIVED_ROOT_TREE, &current) {
+            Ok(Some(bytes)) => return (hops, <[u8; 32]>::try_from(bytes.as_slice()).ok().map(|root| (Hash(root), replayed))),
+            Err(_) if hops == 1 => return (hops, None),
+            _ => {}
+        }
+        if hops >= hops_max {
+            return (hops, None);
+        }
+        let Ok(loaded) = repo.changeset(&current) else {
+            return (hops, None);
+        };
+        for change in &loaded.changes {
+            let path = change.path().as_str();
+            replayed.insert(path.rsplit_once('/').map_or("", |(directory, _)| directory).to_string());
+        }
+        let Some(parent) = loaded.first_parent() else {
+            return (hops, None);
+        };
+        current = parent;
+    }
+    (hops, None)
 }
 
 type Written<'a> = (Option<Hash>, &'a str, BTreeSet<&'a str>);
