@@ -114,16 +114,21 @@ pub fn checksum(parts: &[&[u8]]) -> u64 {
 }
 
 pub fn encode_record_into(record: &mut Vec<u8>, namespace: Namespace, key: &Hash, bytes: &[u8]) {
+    record.clear();
+    append_record(record, namespace, key, bytes);
+}
+
+pub fn append_record(record: &mut Vec<u8>, namespace: Namespace, key: &Hash, bytes: &[u8]) {
     let (code, kind) = namespace_code(namespace);
     let length = u32::try_from(bytes.len()).expect("object under 4 GiB");
-    record.clear();
+    let start = record.len();
     record.reserve(bytes.len() + (RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES) as usize);
     record.push(code);
     record.push(kind);
     record.extend_from_slice(&key.0);
     record.extend_from_slice(&length.to_le_bytes());
     record.extend_from_slice(bytes);
-    let sum = checksum(&[record]);
+    let sum = checksum(&[&record[start..]]);
     record.extend_from_slice(&sum.to_le_bytes());
 }
 
@@ -372,8 +377,8 @@ impl LogStore {
     }
 }
 
-impl ObjectStore for LogStore {
-    fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+impl LogStore {
+    fn check_size(&self, bytes: &[u8]) -> Result<(), StoreError> {
         if bytes.len() as u64 > self.config.object_bytes_max {
             return Err(StoreError::Protocol {
                 what: format!(
@@ -383,13 +388,64 @@ impl ObjectStore for LogStore {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn put_batch(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        let mut found: Vec<Option<Vec<u8>>> = Vec::with_capacity(objects.len());
+        for (namespace, key, _) in objects {
+            found.push(self.lookup(*namespace, key)?);
+        }
+        let missing = found.iter().any(Option::is_none);
+        if missing && self.config.canary != StoreCanary::LogSkipsPeerRefresh && self.refresh()? {
+            for (slot, (namespace, key, _)) in found.iter_mut().zip(objects) {
+                if slot.is_none() {
+                    *slot = self.lookup(*namespace, key)?;
+                }
+            }
+        }
+        let mut fresh: Vec<(Namespace, Hash, &[u8])> = Vec::with_capacity(objects.len());
+        let mut placed: HashMap<(Namespace, Hash), usize> = HashMap::new();
+        for (existing, &(namespace, key, bytes)) in found.iter().zip(objects) {
+            let matches = match existing {
+                Some(existing) => existing[..] == bytes[..],
+                None => match placed.get(&(namespace, key)) {
+                    Some(&index) => fresh[index].2 == bytes,
+                    None => {
+                        placed.insert((namespace, key), fresh.len());
+                        fresh.push((namespace, key, bytes));
+                        true
+                    }
+                },
+            };
+            if !matches {
+                self.append_many(&fresh)?;
+                return Err(StoreError::Corrupt { namespace, key });
+            }
+        }
+        self.append_many(&fresh)
+    }
+}
+
+impl ObjectStore for LogStore {
+    fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
+        self.check_size(bytes)?;
         if let Some(existing) = self.get(namespace, key)? {
             return match existing == bytes {
                 true => Ok(()),
                 false => Err(StoreError::Corrupt { namespace, key: *key }),
             };
         }
-        self.append(namespace, key, bytes)
+        self.append_many(&[(namespace, *key, bytes)])
+    }
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        let oversize = objects.iter().position(|(_, _, bytes)| self.check_size(bytes).is_err());
+        let accepted = oversize.unwrap_or(objects.len());
+        self.put_batch(&objects[..accepted])?;
+        match oversize {
+            Some(index) => self.check_size(objects[index].2),
+            None => Ok(()),
+        }
     }
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(found) = self.lookup(namespace, key)? {

@@ -1,7 +1,7 @@
 use super::pack::{PACK_SUFFIX, PACK_TRIGGER_BYTES, PackSegment, PendingRecord, build_pack, decode_index};
 use super::{
     LogStore, Peer, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES, SCAN_CHUNK_BYTES, SEALED_SUFFIX, SEGMENT_SUFFIX, Segment, Writer,
-    WriterMode, checksum, encode_record_into, parse_header, unavailable,
+    WriterMode, append_record, checksum, parse_header, unavailable,
 };
 use crate::StoreCanary;
 use crate::index::{LENGTH_INLINE_MAX, Location, tag};
@@ -16,66 +16,111 @@ use std::sync::atomic::Ordering;
 
 pub const INDEX_ENTRY_BYTES: u64 = 16;
 
+fn record_bytes(payload: &[u8]) -> u64 {
+    payload.len() as u64 + RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES
+}
+
 fn owner_of(name: &str) -> &str {
     name.split('-').next().unwrap_or(name)
 }
 
 impl LogStore {
-    pub(super) fn append(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
-        let record_len = bytes.len() as u64 + RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES;
+    pub(super) fn append_many(&self, records: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
         let mut slot = self.writer.lock().expect("log writer lock");
-        let writer = self.writable(&mut slot, record_len, bytes)?;
-        encode_record_into(&mut writer.record_buf, namespace, key, bytes);
-        if let Err(error) = (&*writer.file).write_all(&writer.record_buf) {
-            let path = self.segment_path(&writer.name, SEGMENT_SUFFIX);
-            if self.config.sync_writes {
-                let _ = writer.file.sync_data();
+        let mut next = 0;
+        while next < records.len() {
+            let first = records[next].2;
+            let writer = self.writable(&mut slot, record_bytes(first), first)?;
+            let limit = self.writer_limit(writer);
+            let room = match writer.mode {
+                WriterMode::Pack(_) => records.len(),
+                WriterMode::Log { .. } => {
+                    let free = self.index.read().expect("log index lock").free();
+                    usize::try_from(free).unwrap_or(usize::MAX).saturating_add(1)
+                }
+            };
+            let start = writer.bytes;
+            let mut bytes = start;
+            let mut end = next;
+            writer.record_buf.clear();
+            while end < records.len() && end - next < room {
+                let (namespace, key, payload) = records[end];
+                let length = record_bytes(payload);
+                if end > next && bytes + length > limit {
+                    break;
+                }
+                append_record(&mut writer.record_buf, namespace, &key, payload);
+                bytes += length;
+                end += 1;
+                if bytes >= limit {
+                    break;
+                }
             }
-            *slot = None;
-            return Err(unavailable("append", &path, &error));
-        }
-        let offset = writer.bytes;
-        writer.bytes += record_len;
-        self.appended_bytes.fetch_add(record_len, Ordering::Relaxed);
-        let should_seal = match &mut writer.mode {
-            WriterMode::Pack(pending) => {
-                let payload: Arc<[u8]> = Arc::from(bytes);
-                pending.push(PendingRecord {
-                    namespace,
-                    key: *key,
-                    payload: Arc::clone(&payload),
-                });
-                self.active.write().expect("log active lock").insert((namespace, *key), payload);
-                let pack_limit = self.config.log_segment_bytes_max.min(PACK_TRIGGER_BYTES);
-                writer.bytes >= pack_limit
+            assert!(end > next);
+            let written = (&*writer.file).write_all(&writer.record_buf);
+            if writer.record_buf.capacity() > SCAN_CHUNK_BYTES as usize {
+                writer.record_buf = Vec::with_capacity(4096);
             }
-            WriterMode::Log { segment, entries } => {
-                let entry_tag = tag(namespace, key);
-                let location = Location {
-                    segment: *segment,
-                    offset,
-                    length_hint: (bytes.len() as u64).min(LENGTH_INLINE_MAX),
-                };
-                self.index.write().expect("log index lock").insert(entry_tag, location)?;
-                entries.push((entry_tag, Location { segment: 0, ..location }.pack()));
-                writer.bytes >= self.config.log_segment_bytes_max
+            if let Err(error) = written {
+                let path = self.segment_path(&writer.name, SEGMENT_SUFFIX);
+                if self.config.sync_writes {
+                    let _ = writer.file.sync_data();
+                }
+                *slot = None;
+                return Err(unavailable("append", &path, &error));
             }
-        };
-        if should_seal {
-            let full = slot.take().expect("writer present");
-            self.seal(full)?;
+            writer.bytes = bytes;
+            self.appended_bytes.fetch_add(bytes - start, Ordering::Relaxed);
+            let group = &records[next..end];
+            match &mut writer.mode {
+                WriterMode::Pack(pending) => {
+                    let mut active = self.active.write().expect("log active lock");
+                    for &(namespace, key, payload) in group {
+                        let payload: Arc<[u8]> = Arc::from(payload);
+                        pending.push(PendingRecord {
+                            namespace,
+                            key,
+                            payload: Arc::clone(&payload),
+                        });
+                        active.insert((namespace, key), payload);
+                    }
+                }
+                WriterMode::Log { segment, entries } => {
+                    let mut index = self.index.write().expect("log index lock");
+                    let mut offset = start;
+                    for &(namespace, key, payload) in group {
+                        let entry_tag = tag(namespace, &key);
+                        let location = Location {
+                            segment: *segment,
+                            offset,
+                            length_hint: (payload.len() as u64).min(LENGTH_INLINE_MAX),
+                        };
+                        index.insert(entry_tag, location)?;
+                        entries.push((entry_tag, Location { segment: 0, ..location }.pack()));
+                        offset += record_bytes(payload);
+                    }
+                }
+            }
+            if writer.bytes >= limit {
+                let full = slot.take().expect("writer present");
+                self.seal(full)?;
+            }
+            next = end;
         }
         Ok(())
     }
 
+    fn writer_limit(&self, writer: &Writer) -> u64 {
+        match writer.mode {
+            WriterMode::Pack(_) => self.config.log_segment_bytes_max.min(PACK_TRIGGER_BYTES),
+            WriterMode::Log { .. } => self.config.log_segment_bytes_max,
+        }
+    }
+
     fn writable<'a>(&self, slot: &'a mut Option<Writer>, record_bytes: u64, bytes: &[u8]) -> Result<&'a mut Writer, StoreError> {
-        let must_rotate = slot.as_ref().is_some_and(|writer| {
-            let limit = match writer.mode {
-                WriterMode::Pack(_) => self.config.log_segment_bytes_max.min(PACK_TRIGGER_BYTES),
-                WriterMode::Log { .. } => self.config.log_segment_bytes_max,
-            };
-            writer.bytes > 0 && writer.bytes + record_bytes > limit
-        });
+        let must_rotate = slot
+            .as_ref()
+            .is_some_and(|writer| writer.bytes > 0 && writer.bytes + record_bytes > self.writer_limit(writer));
         if must_rotate {
             let full = slot.take().expect("writer present");
             self.seal(full)?;

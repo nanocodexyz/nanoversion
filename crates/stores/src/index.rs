@@ -77,6 +77,10 @@ impl Index {
         self.used
     }
 
+    pub fn free(&self) -> u64 {
+        self.entries_max - self.used
+    }
+
     pub fn bytes(&self) -> u64 {
         (self.slots.len() * 16) as u64
     }

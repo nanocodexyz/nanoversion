@@ -4,7 +4,7 @@ use crate::frame::{Base, Encoding, Header, decode, encode, parse, raw};
 use crate::hash::Hash;
 use crate::repo::Canary;
 use crate::store::{KeyHashed, Namespace, ObjectStore, RefStore, StoreError};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -19,6 +19,8 @@ const BLOB_HINT_BYTES_MIN: usize = 256;
 const BLOB_ANCHOR_BYTES: usize = 64;
 const BLOB_SANITY_BYTES: usize = 32;
 const FLAG_BASE: u8 = 4;
+const STAGE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+const STAGE_OBJECTS_MAX: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct FramedConfig {
@@ -105,6 +107,41 @@ impl DecodedShard {
             let live = |entry: &(Key, u64)| objects.get(&entry.0).is_some_and(|found| found.1 == entry.1);
             self.trees.retain(live);
             self.others.retain(live);
+        }
+    }
+}
+
+struct Staged {
+    namespace: Namespace,
+    key: Hash,
+    bytes: Arc<[u8]>,
+    frame: Vec<u8>,
+    depth: u8,
+}
+
+struct Stage {
+    batch: bool,
+    bytes: u64,
+    items: Vec<Staged>,
+    placed: HashMap<Key, usize, KeyHashed>,
+}
+
+impl Stage {
+    fn direct() -> Stage {
+        Stage {
+            batch: false,
+            bytes: 0,
+            items: Vec::new(),
+            placed: HashMap::default(),
+        }
+    }
+
+    fn batched(count: usize) -> Stage {
+        Stage {
+            batch: true,
+            bytes: 0,
+            items: Vec::with_capacity(count),
+            placed: HashMap::with_capacity_and_hasher(count, KeyHashed::default()),
         }
     }
 }
@@ -422,18 +459,18 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         }
     }
 
-    fn put_frame(&self, namespace: Namespace, key: &Hash, bytes: &[u8], frame: &[u8]) -> Result<(), StoreError> {
+    fn put_frame(&self, namespace: Namespace, key: &Hash, bytes: &[u8], frame: &[u8], depth: u8) -> Result<u8, StoreError> {
         match self.inner.put(namespace, key, frame) {
             Err(StoreError::Corrupt { .. }) => {}
-            other => return other,
+            other => return other.map(|()| depth),
         }
         let existing = self
             .inner
             .get(namespace, key)?
             .ok_or(StoreError::Corrupt { namespace, key: *key })?;
-        let (decoded, _) = self.materialize(namespace, key, &existing, 0)?;
+        let (decoded, stored_depth) = self.materialize(namespace, key, &existing, 0)?;
         if decoded == bytes {
-            return Ok(());
+            return Ok(stored_depth);
         }
         let addressed = matches!(namespace, Namespace::Blob | Namespace::Tree | Namespace::Changeset);
         assert!(
@@ -443,7 +480,131 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         Err(StoreError::Corrupt { namespace, key: *key })
     }
 
-    fn delta_base(&self, namespace: Namespace, base: &Hash, evict: bool) -> Result<Option<(DecodedBytes, u8, bool)>, StoreError> {
+    fn store_frame(
+        &self,
+        namespace: Namespace,
+        key: &Hash,
+        bytes: &[u8],
+        frame: Vec<u8>,
+        depth: u8,
+        stage: &mut Stage,
+    ) -> Result<(), StoreError> {
+        if !stage.batch {
+            let stored_depth = self.put_frame(namespace, key, bytes, &frame, depth)?;
+            self.remember(namespace, key, Arc::from(bytes), stored_depth);
+            return Ok(());
+        }
+        stage.bytes += (bytes.len() + frame.len()) as u64;
+        stage.placed.insert((namespace, *key), stage.items.len());
+        stage.items.push(Staged {
+            namespace,
+            key: *key,
+            bytes: Arc::from(bytes),
+            frame,
+            depth,
+        });
+        Ok(())
+    }
+
+    fn flush(&self, stage: Stage) -> Result<(), StoreError> {
+        let frames: Vec<(Namespace, Hash, &[u8])> = stage.items.iter().map(|item| (item.namespace, item.key, &item.frame[..])).collect();
+        match self.inner.put_many(&frames) {
+            Ok(()) => {}
+            Err(StoreError::Corrupt { .. }) => return self.settle(stage.items),
+            Err(error) => return Err(error),
+        }
+        for item in stage.items {
+            self.remember(item.namespace, &item.key, item.bytes, item.depth);
+        }
+        Ok(())
+    }
+
+    fn settle(&self, items: Vec<Staged>) -> Result<(), StoreError> {
+        let mut diverged: HashSet<Key, KeyHashed> = HashSet::default();
+        for item in items {
+            let base = parse(&item.frame).ok().and_then(|header| header.base).map(|base| base.key);
+            if let Some(base) = base
+                && diverged.contains(&(item.namespace, base))
+            {
+                if self.rebase(&item, &base)? != item.depth {
+                    diverged.insert((item.namespace, item.key));
+                }
+                continue;
+            }
+            match self.inner.put(item.namespace, &item.key, &item.frame) {
+                Ok(()) => self.remember(item.namespace, &item.key, item.bytes, item.depth),
+                Err(StoreError::Corrupt { .. }) => {
+                    let stored_depth = self.put_frame(item.namespace, &item.key, &item.bytes, &item.frame, item.depth)?;
+                    if stored_depth != item.depth {
+                        diverged.insert((item.namespace, item.key));
+                    }
+                    self.remember(item.namespace, &item.key, item.bytes, stored_depth);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn rebase(&self, item: &Staged, base: &Hash) -> Result<u8, StoreError> {
+        let namespace = item.namespace;
+        let found = self.delta_base(namespace, base, false, &Stage::direct())?;
+        let (frame, depth) = match found {
+            Some((base_bytes, base_depth, _)) if self.depth_allowed(base_depth) && base_depth < u8::MAX => {
+                let delta = Base {
+                    key: *base,
+                    depth: base_depth + 1,
+                };
+                (
+                    encode(&item.bytes, &self.encoding(None, Some((delta, base_bytes.as_slice())))),
+                    base_depth + 1,
+                )
+            }
+            _ => (encode(&item.bytes, &self.encoding(self.current_dictionary().as_deref(), None)), 0),
+        };
+        let stored_depth = self.put_frame(namespace, &item.key, &item.bytes, &frame, depth)?;
+        self.remember(namespace, &item.key, Arc::clone(&item.bytes), stored_depth);
+        Ok(stored_depth)
+    }
+
+    fn put_staged(&self, namespace: Namespace, key: &Hash, bytes: &[u8], stage: &mut Stage) -> Result<(), StoreError> {
+        if namespace != Namespace::Derived(DERIVED_DICTIONARY) {
+            self.sample(namespace, bytes)?;
+        }
+        self.encode_staged(namespace, key, bytes, stage)
+    }
+
+    fn encode_staged(&self, namespace: Namespace, key: &Hash, bytes: &[u8], stage: &mut Stage) -> Result<(), StoreError> {
+        if let Some(&index) = stage.placed.get(&(namespace, *key))
+            && stage.items[index].bytes[..] == bytes[..]
+        {
+            if namespace == Namespace::Blob && self.compressible(namespace, bytes) && self.hintable(bytes) {
+                self.hint_blob(key, bytes);
+            }
+            return Ok(());
+        }
+        if namespace == Namespace::Blob && self.compressible(namespace, bytes) && self.try_blob_delta(key, bytes, stage)? {
+            return Ok(());
+        }
+        let compress_full = self.compressible(namespace, bytes) && matches!(namespace, Namespace::Blob);
+        let frame = match compress_full {
+            true => encode(bytes, &self.encoding(self.current_dictionary().as_deref(), None)),
+            false => raw(bytes),
+        };
+        self.store_frame(namespace, key, bytes, frame, 0, stage)
+    }
+
+    fn delta_base(
+        &self,
+        namespace: Namespace,
+        base: &Hash,
+        evict: bool,
+        stage: &Stage,
+    ) -> Result<Option<(DecodedBytes, u8, bool)>, StoreError> {
+        if let Some(&index) = stage.placed.get(&(namespace, *base)) {
+            let item = &stage.items[index];
+            return Ok(Some((DecodedBytes::Cached(Arc::clone(&item.bytes)), item.depth, true)));
+        }
         let cached = match evict {
             true => self.take_cached_if_pressured(namespace, base),
             false => self.cached(namespace, base),
@@ -458,8 +619,8 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         Ok(Some((DecodedBytes::Owned(bytes), depth, false)))
     }
 
-    fn try_blob_delta(&self, key: &Hash, bytes: &[u8]) -> Result<bool, StoreError> {
-        if bytes.len() < BLOB_HINT_BYTES_MIN || bytes.len() as u64 > self.config.delta_base_bytes_max {
+    fn try_blob_delta(&self, key: &Hash, bytes: &[u8], stage: &mut Stage) -> Result<bool, StoreError> {
+        if !self.hintable(bytes) {
             return Ok(false);
         }
         let head = anchor_hash(&bytes[..BLOB_ANCHOR_BYTES]);
@@ -470,7 +631,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             .or_else(|| self.hint_lookup(tail).filter(|base| base != key));
         let mut stored = false;
         if let Some(base) = candidate
-            && let Some((base_bytes, base_depth, _)) = self.delta_base(Namespace::Blob, &base, false)?
+            && let Some((base_bytes, base_depth, _)) = self.delta_base(Namespace::Blob, &base, false, stage)?
             && self.depth_allowed(base_depth)
             && base_bytes.as_slice().len() as u64 <= self.config.delta_base_bytes_max
             && base_depth < u8::MAX
@@ -483,14 +644,22 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             let delta = Base { key: base, depth };
             let frame = encode(bytes, &self.encoding(None, Some((delta, base_bytes.as_slice()))));
             if frame.get(1).is_some_and(|flags| flags & FLAG_BASE != 0) && frame.len() * 4 <= bytes.len() {
-                self.put_frame(Namespace::Blob, key, bytes, &frame)?;
-                self.remember(Namespace::Blob, key, Arc::from(bytes), depth);
+                self.store_frame(Namespace::Blob, key, bytes, frame, depth, stage)?;
                 stored = true;
             }
         }
         self.hint_insert(head, *key);
         self.hint_insert(tail, *key);
         Ok(stored)
+    }
+
+    fn hintable(&self, bytes: &[u8]) -> bool {
+        bytes.len() >= BLOB_HINT_BYTES_MIN && bytes.len() as u64 <= self.config.delta_base_bytes_max
+    }
+
+    fn hint_blob(&self, key: &Hash, bytes: &[u8]) {
+        self.hint_insert(anchor_hash(&bytes[..BLOB_ANCHOR_BYTES]), *key);
+        self.hint_insert(anchor_hash(&bytes[bytes.len() - BLOB_ANCHOR_BYTES..]), *key);
     }
 
     pub fn compressible(&self, namespace: Namespace, bytes: &[u8]) -> bool {
@@ -504,20 +673,29 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
 
 impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
-        if namespace != Namespace::Derived(DERIVED_DICTIONARY) {
-            self.sample(namespace, bytes)?;
-        }
-        if namespace == Namespace::Blob && self.compressible(namespace, bytes) && self.try_blob_delta(key, bytes)? {
+        self.put_staged(namespace, key, bytes, &mut Stage::direct())
+    }
+
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        if objects.len() < 2 {
+            for (namespace, key, bytes) in objects {
+                self.put(*namespace, key, bytes)?;
+            }
             return Ok(());
         }
-        let compress_full = self.compressible(namespace, bytes) && matches!(namespace, Namespace::Blob);
-        let frame = match compress_full {
-            true => encode(bytes, &self.encoding(self.current_dictionary().as_deref(), None)),
-            false => raw(bytes),
-        };
-        self.put_frame(namespace, key, bytes, &frame)?;
-        self.remember(namespace, key, Arc::from(bytes), 0);
-        Ok(())
+        let mut stage = Stage::batched(objects.len().min(STAGE_OBJECTS_MAX));
+        let mut failure = Ok(());
+        for (namespace, key, bytes) in objects {
+            failure = self.put_staged(*namespace, key, bytes, &mut stage);
+            if failure.is_err() {
+                break;
+            }
+            if stage.bytes >= STAGE_BYTES_MAX || stage.items.len() >= STAGE_OBJECTS_MAX {
+                self.flush(std::mem::replace(&mut stage, Stage::batched(STAGE_OBJECTS_MAX)))?;
+            }
+        }
+        self.flush(stage)?;
+        failure
     }
 
     fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
@@ -525,7 +703,7 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
             return self.put(namespace, key, bytes);
         }
         let evict = namespace == Namespace::Tree && base != key;
-        let Some((base_bytes, base_depth, _)) = self.delta_base(namespace, base, evict)? else {
+        let Some((base_bytes, base_depth, _)) = self.delta_base(namespace, base, evict, &Stage::direct())? else {
             return self.put(namespace, key, bytes);
         };
         if !self.depth_allowed(base_depth) || base_bytes.as_slice().len() as u64 > self.config.delta_base_bytes_max || base_depth == u8::MAX
@@ -548,8 +726,8 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
         if !keep {
             return self.put(namespace, key, bytes);
         }
-        self.put_frame(namespace, key, bytes, &frame)?;
-        self.remember(namespace, key, Arc::from(bytes), depth);
+        let stored_depth = self.put_frame(namespace, key, bytes, &frame, depth)?;
+        self.remember(namespace, key, Arc::from(bytes), stored_depth);
         Ok(())
     }
 
