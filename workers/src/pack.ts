@@ -19,37 +19,42 @@ const HEX_VALUE = (() => {
   return table;
 })();
 
-const [CRC_T0, CRC_T1, CRC_T2, CRC_T3] = (() => {
-  const t0 = new Uint32Array(256);
-  const t1 = new Uint32Array(256);
-  const t2 = new Uint32Array(256);
-  const t3 = new Uint32Array(256);
+const CRC_TABLES = (() => {
+  const tables = new Uint32Array(8 * 256);
   for (let index = 0; index < 256; index++) {
     let value = index;
     for (let bit = 0; bit < 8; bit++) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
-    t0[index] = value >>> 0;
+    tables[index] = value >>> 0;
   }
-  for (let index = 0; index < 256; index++) {
-    const v1 = (t0[index] >>> 8) ^ t0[t0[index] & 0xff];
-    const v2 = (v1 >>> 8) ^ t0[v1 & 0xff];
-    const v3 = (v2 >>> 8) ^ t0[v2 & 0xff];
-    t1[index] = v1 >>> 0;
-    t2[index] = v2 >>> 0;
-    t3[index] = v3 >>> 0;
+  for (let slice = 1; slice < 8; slice++) {
+    for (let index = 0; index < 256; index++) {
+      const previous = tables[(slice - 1) * 256 + index];
+      tables[slice * 256 + index] = ((previous >>> 8) ^ tables[previous & 0xff]) >>> 0;
+    }
   }
-  return [t0, t1, t2, t3];
+  return tables;
 })();
 
 function crc32Range(bytes: Uint8Array, start: number, end: number): number {
+  const t = CRC_TABLES;
   let crc = 0xffffffff;
   let index = start;
-  const limit = end - 3;
-  while (index < limit) {
-    crc ^= bytes[index] | (bytes[index + 1] << 8) | (bytes[index + 2] << 16) | (bytes[index + 3] << 24);
-    crc = CRC_T3[crc & 0xff] ^ CRC_T2[(crc >>> 8) & 0xff] ^ CRC_T1[(crc >>> 16) & 0xff] ^ CRC_T0[crc >>> 24];
-    index += 4;
+  const limit8 = end - 7;
+  while (index < limit8) {
+    const low = crc ^ (bytes[index] | (bytes[index + 1] << 8) | (bytes[index + 2] << 16) | (bytes[index + 3] << 24));
+    const high = bytes[index + 4] | (bytes[index + 5] << 8) | (bytes[index + 6] << 16) | (bytes[index + 7] << 24);
+    crc =
+      t[1792 + (low & 0xff)] ^
+      t[1536 + ((low >>> 8) & 0xff)] ^
+      t[1280 + ((low >>> 16) & 0xff)] ^
+      t[1024 + (low >>> 24)] ^
+      t[768 + (high & 0xff)] ^
+      t[512 + ((high >>> 8) & 0xff)] ^
+      t[256 + ((high >>> 16) & 0xff)] ^
+      t[high >>> 24];
+    index += 8;
   }
-  while (index < end) crc = CRC_T0[(crc ^ bytes[index++]) & 0xff] ^ (crc >>> 8);
+  while (index < end) crc = t[(crc ^ bytes[index++]) & 0xff] ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
 }
 
@@ -76,11 +81,21 @@ function readU32LE(bytes: Uint8Array, offset: number): number {
   return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
 }
 
-function tag(id: string, slash: number): [number, number] {
-  const namespace = id.slice(0, slash);
-  const known = NAMESPACE_TAGS[namespace];
-  if (known !== undefined) return [known, 0];
-  return [NAMESPACE_DERIVED_TAG, Number(namespace.slice("derived-".length))];
+function tag(id: string, slash: number): number {
+  switch (id.charCodeAt(0)) {
+    case 98:
+      if (slash === 4) return 1;
+      break;
+    case 99:
+      if (slash === 9) return 2;
+      break;
+    case 116:
+      if (slash === 4) return 3;
+      break;
+  }
+  const known = NAMESPACE_TAGS[id.slice(0, slash)];
+  if (known !== undefined) return known;
+  return NAMESPACE_DERIVED_TAG | (Number(id.slice(slash > 8 ? 8 : 0, slash)) << 8);
 }
 
 export function encodePack(objects: Pending[]): { bytes: Uint8Array; offsets: number[] } {
@@ -95,11 +110,11 @@ export function encodePack(objects: Pending[]): { bytes: Uint8Array; offsets: nu
     const object = objects[index];
     const start = offset;
     const slash = object.id.indexOf("/");
-    const [first, second] = tag(object.id, slash);
+    const packed = tag(object.id, slash);
     writeU32LE(out, offset, RECORD_MAGIC);
     writeU32LE(out, offset + 4, object.bytes.length);
-    out[offset + 8] = first;
-    out[offset + 9] = second;
+    out[offset + 8] = packed & 0xff;
+    out[offset + 9] = packed >>> 8;
     writeHexInto(object.id, slash + 1, out, offset + 10);
     out.set(object.bytes, offset + RECORD_HEADER_BYTES);
     offsets[index] = offset + RECORD_HEADER_BYTES;
