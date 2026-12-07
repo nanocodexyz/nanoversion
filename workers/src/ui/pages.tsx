@@ -5,7 +5,7 @@ import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, 
 import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF } from "./assets";
 import { CSS_SLOT, RawHtml, styled } from "./css";
 import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
-import { blameLinesHtml, changedLineSpan, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
+import { blameLinesHtml, changedLineSpan, escapeHtml, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
 import { type HubSnapshot, type RepoRecord } from "./hub";
 import { LANES_MAX } from "../lanes";
 import { LIVE_PATH, type LandEvent, type Snapshot } from "./live";
@@ -938,24 +938,37 @@ function RefsView(props: { repo: string; refs: { name: string; id: string }[]; s
   );
 }
 
+function blameRowsHtml(repo: string, blame: BlameResult, lines: string[], now: number): string {
+  const starts = new Map<number, Summary | undefined>();
+  for (const range of blame.ranges) {
+    const start = Math.max(0, range.start);
+    if (start < Math.min(lines.length, range.end)) starts.set(start, blame.changesets[range.id]);
+  }
+  let rows = "";
+  for (let index = 0; index < lines.length; index++) {
+    rows += starts.has(index) ? "<tr data-group><td>" : "<tr><td>";
+    const changeset = starts.get(index);
+    if (changeset !== undefined) {
+      rows += '<a href="/' + repo + "/changeset/" + changeset.id + '">' + shortId(changeset.id) + "</a> " + escapeHtml(changeset.author) + " " + escapeHtml(ago(changeset.time, now));
+    }
+    rows += "<td>" + (index + 1) + "<td>" + (lines[index] || " ");
+  }
+  return rows;
+}
+
 function BlameView(props: {
   repo: string;
   resolved: ResolvedRef;
   blame: BlameResult;
   lines: string[];
+  style: string;
   clipped: boolean;
   now: number;
 }) {
-  const { repo, resolved, blame, lines, clipped, now } = props;
+  const { repo, resolved, blame, lines, style, clipped, now } = props;
   const raw = useRaw();
   const encRev = pathTarget(resolved.rev);
   const encPath = pathTarget(resolved.path);
-  const lineOwner: { id: string; groupStart: boolean }[] = new Array(lines.length);
-  for (const range of blame.ranges) {
-    const start = Math.max(0, range.start);
-    const end = Math.min(lines.length, range.end);
-    for (let i = start; i < end; i++) lineOwner[i] = { id: range.id, groupStart: i === start };
-  }
   return (
     <>
       <PathCrumbs repo={repo} rev={resolved.rev} path={resolved.path} />
@@ -970,28 +983,9 @@ function BlameView(props: {
       </Toolbar>
       <Frame head={<span>Blame: {resolved.path}</span>} lines={lines.length}>
         <div className="nv-blame-wrap">
+          {style !== "" && <style dangerouslySetInnerHTML={{ __html: raw(style) }} />}
           <table className="nv-blame">
-            <tbody>
-              {lines.map((html, index) => {
-                const owner = lineOwner[index];
-                const cs = owner ? blame.changesets[owner.id] : undefined;
-                return (
-                  <tr key={index} data-group={owner?.groupStart ? "" : undefined}>
-                    <td className="nv-blame-meta">
-                      {owner?.groupStart && cs ? (
-                        <>
-                          <a href={"/" + repo + "/changeset/" + cs.id}>{shortId(cs.id)}</a>{" "}
-                          <span>{cs.author}</span>{" "}
-                          <span className="nv-muted">{ago(cs.time, now)}</span>
-                        </>
-                      ) : null}
-                    </td>
-                    <td className="nv-blame-ln">{index + 1}</td>
-                    <td className="nv-blame-code" dangerouslySetInnerHTML={{ __html: html ? raw(html) : " " }} />
-                  </tr>
-                );
-              })}
-            </tbody>
+            <tbody dangerouslySetInnerHTML={{ __html: raw(blameRowsHtml(repo, blame, lines, now)) }} />
           </table>
         </div>
       </Frame>
@@ -1350,7 +1344,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
         if (located.bytes > BLOB_RENDER_BYTES_MAX) throw new ApiError(413, "file too large to blame inline (" + formatBytes(located.bytes) + ")");
         const [blame, bytes] = await Promise.all([blameData(repo, resolved.id, resolved.path), repo.blob(located.hash)]);
         if (isBinaryBytes(bytes)) throw new ApiError(400, "cannot blame a binary file");
-        const { lines, clipped } = blameLinesHtml(resolved.path, bytes);
+        const { lines, style, clipped } = blameLinesHtml(resolved.path, bytes);
         const navRef = resolved.ref ?? "main";
         const meta: PageMeta = {
           title: "Blame · " + resolved.path + " · " + repoName + " · nanoversion",
@@ -1363,7 +1357,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
           mode: "static",
         };
         const cache = resolved.ref === null ? IMMUTABLE : SSR_CACHE_CONTROL;
-        return streamHtml(<BlameView repo={repoName} resolved={resolved} blame={blame} lines={lines} clipped={clipped} now={now} />, meta, isFragment, 200, cache);
+        return streamHtml(<BlameView repo={repoName} resolved={resolved} blame={blame} lines={lines} style={style} clipped={clipped} now={now} />, meta, isFragment, 200, cache);
       });
     }
 

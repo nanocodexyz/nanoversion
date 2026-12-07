@@ -77,10 +77,17 @@ function shadowWrap(html: string): string {
   return '<diffs-container><template shadowrootmode="open">' + mergeTokens(html.replace(CORE_STYLE, CORE_LINK)) + "</template></diffs-container>";
 }
 
-function escapeHtml(input: string): string {
+const TEXT_ESCAPE = /[&<>]/g;
+
+function escapeText(input: string): string {
+  return input.replace(TEXT_ESCAPE, (ch) => (ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : "&gt;"));
+}
+
+export function escapeHtml(input: string): string {
   return input.replace(/[&<>"]/g, (ch) => (ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;"));
 }
 
+const TEXT_STYLE = ("color:" + themes.light.style["editor.foreground"] + ";--nv-t-dark:" + themes.dark.style["editor.foreground"]).toLowerCase();
 const HIGHLIGHT_BYTES_MAX = 128 * 1024;
 const HIGHLIGHT_LINES_MAX = 2000;
 const NEWLINE = 10;
@@ -128,9 +135,9 @@ function clipPlainLines(bytes: Uint8Array): { text: string; shown: number } {
   return { text: text.slice(0, end), shown };
 }
 
-export function blameLinesHtml(name: string, bytes: Uint8Array): { lines: string[]; clipped: boolean } {
-  if (withinHighlightBounds(bytes)) return { lines: highlightLinesHtml(name, PLAIN_DECODER.decode(bytes)), clipped: false };
-  return { lines: clipPlainLines(bytes).text.split("\n").map(escapeHtml), clipped: true };
+export function blameLinesHtml(name: string, bytes: Uint8Array): { lines: string[]; style: string; clipped: boolean } {
+  if (withinHighlightBounds(bytes)) return { ...highlightLinesHtml(name, PLAIN_DECODER.decode(bytes)), clipped: false };
+  return { lines: clipPlainLines(bytes).text.split("\n").map(escapeText), style: "", clipped: true };
 }
 
 export function plainFileHtml(bytes: Uint8Array, rawUrl: string): { html: string; lines: number } {
@@ -184,7 +191,7 @@ export async function renderDiffHtml(
   return shadowWrap(result.prerenderedHTML);
 }
 
-export function highlightLinesHtml(name: string, contents: string): string[] {
+export function highlightLinesHtml(name: string, contents: string): { lines: string[]; style: string } {
   const detected = getFiletypeFromFileName(name);
   const lang = isSupportedLanguage(detected) ? detected : "text";
   const result = codeToTokens(contents, {
@@ -193,20 +200,34 @@ export function highlightLinesHtml(name: string, contents: string): string[] {
     defaultColor: "light",
     cssVariablePrefix: "--nv-t-",
   });
-  return result.tokens.map((line) => {
+  const classes = new Map<string, string>();
+  let style = "";
+  const open = (css: string): string => {
+    let tag = classes.get(css);
+    if (tag === undefined) {
+      const className = "k" + classes.size.toString(36);
+      tag = '<span class="' + className + '">';
+      classes.set(css, tag);
+      style += "." + className + "{" + css + "}";
+    }
+    return tag;
+  };
+  const lines = result.tokens.map((line) => {
     let html = "";
     let run = "";
     let runCss = "";
     for (const token of line) {
-      const style = token.htmlStyle;
-      const css = !style ? "" : typeof style === "string" ? style : Object.entries(style).map(([k, v]) => k + ":" + v).join(";");
+      const tokenStyle = token.htmlStyle;
+      const styled = !tokenStyle ? "" : typeof tokenStyle === "string" ? tokenStyle : Object.entries(tokenStyle).map(([k, v]) => k + ":" + v).join(";");
+      const css = styled.toLowerCase() === TEXT_STYLE ? "" : styled;
       if (css !== runCss) {
-        html += runCss ? '<span style="' + escapeHtml(runCss) + '">' + escapeHtml(run) + "</span>" : escapeHtml(run);
+        html += runCss ? open(runCss) + escapeText(run) + "</span>" : escapeText(run);
         run = "";
         runCss = css;
       }
       run += token.content;
     }
-    return html + (runCss ? '<span style="' + escapeHtml(runCss) + '">' + escapeHtml(run) + "</span>" : escapeHtml(run));
+    return html + (runCss ? open(runCss) + escapeText(run) + "</span>" : escapeText(run));
   });
+  return { lines, style };
 }
