@@ -5,7 +5,7 @@ use crate::hash::Hash;
 use crate::repo::Canary;
 use crate::store::{KeyHashed, Namespace, ObjectStore, RefStore, StoreError};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub const DERIVED_DICTIONARY: u8 = 200;
@@ -29,6 +29,11 @@ const BLOB_SANITY_BYTES: usize = 32;
 const FLAG_BASE: u8 = 4;
 const STAGE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 const STAGE_OBJECTS_MAX: usize = 4096;
+const ANCESTOR_BITS: usize = match cfg!(target_arch = "wasm32") {
+    true => 1 << 20,
+    false => 1 << 25,
+};
+const ANCESTOR_FILL_INVERSE: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct FramedConfig {
@@ -62,7 +67,67 @@ impl FramedConfig {
 }
 
 type Key = (Namespace, Hash);
-type Decoded = (Arc<[u8]>, u8);
+type Decoded = (Arc<[u8]>, Lineage);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lineage {
+    depth: u8,
+    epoch: u64,
+}
+
+impl Lineage {
+    const ROOT: Lineage = Lineage { depth: 0, epoch: 0 };
+
+    fn valid_in(&self, epoch: u64) -> bool {
+        self.depth == 0 || self.epoch == epoch
+    }
+
+    fn above(&self, depth: u8, epoch: u64) -> Lineage {
+        let epoch = match self.valid_in(epoch) {
+            true => epoch,
+            false => u64::MAX,
+        };
+        Lineage { depth, epoch }
+    }
+}
+
+struct Ancestors {
+    words: Vec<u64>,
+    set: usize,
+}
+
+impl Ancestors {
+    fn new() -> Ancestors {
+        Ancestors {
+            words: vec![0; ANCESTOR_BITS / 64],
+            set: 0,
+        }
+    }
+
+    fn marks(key: &Hash) -> [(usize, u64); 4] {
+        [4, 8, 12, 16].map(|offset| {
+            let bit = u32::from_le_bytes(key.0[offset..offset + 4].try_into().expect("four bytes")) as usize % ANCESTOR_BITS;
+            (bit / 64, 1u64 << (bit % 64))
+        })
+    }
+
+    fn mark(&mut self, key: &Hash) {
+        for (word, mask) in Ancestors::marks(key) {
+            if self.words[word] & mask == 0 {
+                self.words[word] |= mask;
+                self.set += 1;
+            }
+        }
+    }
+
+    fn has(&self, key: &Hash) -> bool {
+        Ancestors::marks(key).iter().all(|(word, mask)| self.words[*word] & mask != 0)
+    }
+
+    fn full(&self) -> bool {
+        self.set * ANCESTOR_FILL_INVERSE > ANCESTOR_BITS
+    }
+}
 
 enum DecodedBytes {
     Cached(Arc<[u8]>),
@@ -124,7 +189,7 @@ struct Staged {
     key: Hash,
     bytes: Arc<[u8]>,
     frame: Vec<u8>,
-    depth: u8,
+    lineage: Lineage,
 }
 
 struct Stage {
@@ -287,6 +352,12 @@ pub struct FramedStore<S> {
     samples: Mutex<Samples>,
     decoded: Vec<Mutex<DecodedShard>>,
     blob_hints: Vec<Mutex<HintShard>>,
+    ancestors: Mutex<Ancestors>,
+    epoch: AtomicU64,
+}
+
+fn addressed(namespace: Namespace) -> bool {
+    matches!(namespace, Namespace::Blob | Namespace::Tree | Namespace::Changeset)
 }
 
 fn corrupt(namespace: Namespace, key: &Hash) -> impl Fn(crate::codec::DecodeError) -> StoreError + '_ {
@@ -309,6 +380,8 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             known: RwLock::new(BTreeMap::new()),
             decoded: (0..DECODED_SHARDS_COUNT).map(|_| Mutex::new(DecodedShard::default())).collect(),
             blob_hints: (0..BLOB_HINTS_SHARDS_COUNT).map(|_| Mutex::new(HintShard::default())).collect(),
+            ancestors: Mutex::new(Ancestors::new()),
+            epoch: AtomicU64::new(0),
         };
         if let Some(hash) = store.inner.get_ref(DICTIONARY_REF)? {
             let dictionary = store.dictionary(&Dictionary::id_of(&hash))?;
@@ -409,13 +482,13 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         shard.objects.get(&(namespace, *key)).map(|entry| entry.0.clone())
     }
 
-    fn remember(&self, namespace: Namespace, key: &Hash, bytes: Arc<[u8]>, depth: u8) {
+    fn remember(&self, namespace: Namespace, key: &Hash, bytes: Arc<[u8]>, lineage: Lineage) {
         let (mutex, shard_bytes_max) = self.shard(key);
         if bytes.len() as u64 > shard_bytes_max {
             return;
         }
         let mut shard = mutex.lock().expect("decoded lock");
-        if shard.objects.contains_key(&(namespace, *key)) {
+        if shard.objects.contains_key(&(namespace, *key)) || !lineage.valid_in(self.epoch.load(Ordering::Acquire)) {
             return;
         }
         let tree = namespace == Namespace::Tree;
@@ -434,7 +507,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             true => shard.trees.push_back(((namespace, *key), seq)),
             false => shard.others.push_back(((namespace, *key), seq)),
         }
-        shard.objects.insert((namespace, *key), ((bytes, depth), seq));
+        shard.objects.insert((namespace, *key), ((bytes, lineage), seq));
     }
 
     fn take_cached_if_pressured(&self, namespace: Namespace, key: &Hash) -> Option<Decoded> {
@@ -464,7 +537,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             .insert(anchor, key);
     }
 
-    fn materialize(&self, namespace: Namespace, key: &Hash, frame: &[u8], hops: u8) -> Result<(Vec<u8>, u8), StoreError> {
+    fn materialize(&self, namespace: Namespace, key: &Hash, frame: &[u8], hops: u8) -> Result<(Vec<u8>, Lineage), StoreError> {
         let header: Header = parse(frame).map_err(corrupt(namespace, key))?;
         let dictionary = match &header.dictionary {
             Some(id) => Some(self.dictionary(id)?),
@@ -484,7 +557,11 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             self.config.canary,
         )
         .map_err(corrupt(namespace, key))?;
-        Ok((bytes, header.base.map_or(0, |base| base.depth)))
+        let lineage = match (&header.base, &base) {
+            (Some(header_base), Some((_, base_lineage))) => self.descend(base_lineage, &header_base.key, header_base.depth),
+            _ => Lineage::ROOT,
+        };
+        Ok((bytes, lineage))
     }
 
     fn resolve(&self, namespace: Namespace, key: &Hash, hops: u8) -> Result<Decoded, StoreError> {
@@ -495,10 +572,10 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             .inner
             .get(namespace, key)?
             .ok_or(StoreError::Corrupt { namespace, key: *key })?;
-        let (bytes, depth) = self.materialize(namespace, key, &frame, hops)?;
+        let (bytes, lineage) = self.materialize(namespace, key, &frame, hops)?;
         let bytes: Arc<[u8]> = Arc::from(bytes);
-        self.remember(namespace, key, Arc::clone(&bytes), depth);
-        Ok((bytes, depth))
+        self.remember(namespace, key, Arc::clone(&bytes), lineage);
+        Ok((bytes, lineage))
     }
 
     fn encoding<'a>(&self, dictionary: Option<&'a Dictionary>, base: Option<(Base, &'a [u8])>) -> Encoding<'a> {
@@ -510,22 +587,21 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         }
     }
 
-    fn put_frame(&self, namespace: Namespace, key: &Hash, bytes: &[u8], frame: &[u8], depth: u8) -> Result<u8, StoreError> {
+    fn put_frame(&self, namespace: Namespace, key: &Hash, bytes: &[u8], frame: &[u8], lineage: Lineage) -> Result<Lineage, StoreError> {
         match self.inner.put(namespace, key, frame) {
             Err(StoreError::Corrupt { .. }) => {}
-            other => return other.map(|()| depth),
+            other => return other.map(|()| lineage),
         }
         let existing = self
             .inner
             .get(namespace, key)?
             .ok_or(StoreError::Corrupt { namespace, key: *key })?;
-        let (decoded, stored_depth) = self.materialize(namespace, key, &existing, 0)?;
+        let (decoded, stored_lineage) = self.materialize(namespace, key, &existing, 0)?;
         if decoded == bytes {
-            return Ok(stored_depth);
+            return Ok(stored_lineage);
         }
-        let addressed = matches!(namespace, Namespace::Blob | Namespace::Tree | Namespace::Changeset);
         assert!(
-            !addressed || Hash::of(&decoded) != *key,
+            !addressed(namespace) || Hash::of(&decoded) != *key,
             "immutable object rewritten with different bytes"
         );
         Err(StoreError::Corrupt { namespace, key: *key })
@@ -537,12 +613,12 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         key: &Hash,
         bytes: &[u8],
         frame: Vec<u8>,
-        depth: u8,
+        lineage: Lineage,
         stage: &mut Stage,
     ) -> Result<(), StoreError> {
         if !stage.batch {
-            let stored_depth = self.put_frame(namespace, key, bytes, &frame, depth)?;
-            self.remember(namespace, key, Arc::from(bytes), stored_depth);
+            let stored_lineage = self.put_frame(namespace, key, bytes, &frame, lineage)?;
+            self.remember(namespace, key, Arc::from(bytes), stored_lineage);
             return Ok(());
         }
         stage.bytes += (bytes.len() + frame.len()) as u64;
@@ -552,7 +628,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             key: *key,
             bytes: Arc::from(bytes),
             frame,
-            depth,
+            lineage,
         });
         Ok(())
     }
@@ -565,7 +641,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             Err(error) => return Err(error),
         }
         for item in stage.items {
-            self.remember(item.namespace, &item.key, item.bytes, item.depth);
+            self.remember(item.namespace, &item.key, item.bytes, item.lineage);
         }
         Ok(())
     }
@@ -577,19 +653,19 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             if let Some(base) = base
                 && diverged.contains(&(item.namespace, base))
             {
-                if self.rebase(&item, &base)? != item.depth {
+                if self.rebase(&item, &base)? != item.lineage {
                     diverged.insert((item.namespace, item.key));
                 }
                 continue;
             }
             match self.inner.put(item.namespace, &item.key, &item.frame) {
-                Ok(()) => self.remember(item.namespace, &item.key, item.bytes, item.depth),
+                Ok(()) => self.remember(item.namespace, &item.key, item.bytes, item.lineage),
                 Err(StoreError::Corrupt { .. }) => {
-                    let stored_depth = self.put_frame(item.namespace, &item.key, &item.bytes, &item.frame, item.depth)?;
-                    if stored_depth != item.depth {
+                    let stored_lineage = self.put_frame(item.namespace, &item.key, &item.bytes, &item.frame, item.lineage)?;
+                    if stored_lineage != item.lineage {
                         diverged.insert((item.namespace, item.key));
                     }
-                    self.remember(item.namespace, &item.key, item.bytes, stored_depth);
+                    self.remember(item.namespace, &item.key, item.bytes, stored_lineage);
                 }
                 Err(error) => return Err(error),
             }
@@ -597,25 +673,34 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         Ok(())
     }
 
-    fn rebase(&self, item: &Staged, base: &Hash) -> Result<u8, StoreError> {
+    fn rebase(&self, item: &Staged, base: &Hash) -> Result<Lineage, StoreError> {
         let namespace = item.namespace;
         let found = self.delta_base(namespace, base, false, &Stage::direct())?;
-        let (frame, depth) = match found {
-            Some((base_bytes, base_depth, _)) if self.depth_allowed(base_depth) && base_depth < u8::MAX => {
+        let (frame, lineage) = match found {
+            Some((base_bytes, base_lineage, _))
+                if self.depth_allowed(base_lineage.depth)
+                    && base_lineage.depth < u8::MAX
+                    && *base != item.key
+                    && self.deltable(&base_lineage, &item.key) =>
+            {
+                let lineage = self.descend(&base_lineage, base, base_lineage.depth + 1);
                 let delta = Base {
                     key: *base,
-                    depth: base_depth + 1,
+                    depth: lineage.depth,
                 };
                 (
                     encode(&item.bytes, &self.encoding(None, Some((delta, base_bytes.as_slice())))),
-                    base_depth + 1,
+                    lineage,
                 )
             }
-            _ => (encode(&item.bytes, &self.encoding(self.current_dictionary().as_deref(), None)), 0),
+            _ => (
+                encode(&item.bytes, &self.encoding(self.current_dictionary().as_deref(), None)),
+                Lineage::ROOT,
+            ),
         };
-        let stored_depth = self.put_frame(namespace, &item.key, &item.bytes, &frame, depth)?;
-        self.remember(namespace, &item.key, Arc::clone(&item.bytes), stored_depth);
-        Ok(stored_depth)
+        let stored_lineage = self.put_frame(namespace, &item.key, &item.bytes, &frame, lineage)?;
+        self.remember(namespace, &item.key, Arc::clone(&item.bytes), stored_lineage);
+        Ok(stored_lineage)
     }
 
     fn put_staged(&self, namespace: Namespace, key: &Hash, bytes: &[u8], stage: &mut Stage) -> Result<(), StoreError> {
@@ -634,6 +719,12 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             }
             return Ok(());
         }
+        if self.settled(namespace, key, bytes) {
+            if namespace == Namespace::Blob && self.compressible(namespace, bytes) && self.hintable(bytes) {
+                self.hint_blob(key, bytes);
+            }
+            return Ok(());
+        }
         if namespace == Namespace::Blob && self.compressible(namespace, bytes) && self.try_blob_delta(key, bytes, stage)? {
             return Ok(());
         }
@@ -642,7 +733,7 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             true => encode(bytes, &self.encoding(self.current_dictionary().as_deref(), None)),
             false => raw(bytes),
         };
-        self.store_frame(namespace, key, bytes, frame, 0, stage)
+        self.store_frame(namespace, key, bytes, frame, Lineage::ROOT, stage)
     }
 
     fn delta_base(
@@ -651,38 +742,38 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
         base: &Hash,
         evict: bool,
         stage: &Stage,
-    ) -> Result<Option<(DecodedBytes, u8, bool)>, StoreError> {
+    ) -> Result<Option<(DecodedBytes, Lineage, bool)>, StoreError> {
         if let Some(&index) = stage.placed.get(&(namespace, *base)) {
             let item = &stage.items[index];
-            return Ok(Some((DecodedBytes::Cached(Arc::clone(&item.bytes)), item.depth, true)));
+            return Ok(Some((DecodedBytes::Cached(Arc::clone(&item.bytes)), item.lineage, true)));
         }
         let cached = match evict {
             true => self.take_cached_if_pressured(namespace, base),
             false => self.cached(namespace, base),
         };
-        if let Some((bytes, depth)) = cached {
-            return Ok(Some((DecodedBytes::Cached(bytes), depth, true)));
+        if let Some((bytes, lineage)) = cached {
+            return Ok(Some((DecodedBytes::Cached(bytes), lineage, true)));
         }
         let Some(frame) = self.inner.get(namespace, base)? else {
             return Ok(None);
         };
-        let (bytes, depth) = self.materialize(namespace, base, &frame, 0)?;
-        Ok(Some((DecodedBytes::Owned(bytes), depth, false)))
+        let (bytes, lineage) = self.materialize(namespace, base, &frame, 0)?;
+        Ok(Some((DecodedBytes::Owned(bytes), lineage, false)))
     }
 
-    fn hint_base(&self, base: &Hash, stage: &Stage) -> Result<Option<(DecodedBytes, u8)>, StoreError> {
+    fn hint_base(&self, base: &Hash, stage: &Stage) -> Result<Option<(DecodedBytes, Lineage)>, StoreError> {
         if HINT_BASE_STORE_READS {
             return Ok(self
                 .delta_base(Namespace::Blob, base, false, stage)?
-                .map(|(bytes, depth, _)| (bytes, depth)));
+                .map(|(bytes, lineage, _)| (bytes, lineage)));
         }
         if let Some(&index) = stage.placed.get(&(Namespace::Blob, *base)) {
             let item = &stage.items[index];
-            return Ok(Some((DecodedBytes::Cached(Arc::clone(&item.bytes)), item.depth)));
+            return Ok(Some((DecodedBytes::Cached(Arc::clone(&item.bytes)), item.lineage)));
         }
         Ok(self
             .cached(Namespace::Blob, base)
-            .map(|(bytes, depth)| (DecodedBytes::Cached(bytes), depth)))
+            .map(|(bytes, lineage)| (DecodedBytes::Cached(bytes), lineage)))
     }
 
     fn try_blob_delta(&self, key: &Hash, bytes: &[u8], stage: &mut Stage) -> Result<bool, StoreError> {
@@ -697,26 +788,66 @@ impl<S: ObjectStore + RefStore> FramedStore<S> {
             .or_else(|| self.hint_lookup(tail).filter(|base| base != key));
         let mut stored = false;
         if let Some(base) = candidate
-            && let Some((base_bytes, base_depth)) = self.hint_base(&base, stage)?
-            && self.depth_allowed(base_depth)
+            && let Some((base_bytes, base_lineage)) = self.hint_base(&base, stage)?
+            && self.depth_allowed(base_lineage.depth)
+            && self.deltable(&base_lineage, key)
             && base_bytes.as_slice().len() as u64 <= self.config.delta_base_bytes_max
-            && base_depth < u8::MAX
+            && base_lineage.depth < u8::MAX
             && bytes.len().abs_diff(base_bytes.as_slice().len()) <= DELTA_LITERALS_MAX
             && base_bytes.as_slice().len() >= BLOB_SANITY_BYTES
             && (bytes[..BLOB_SANITY_BYTES] == base_bytes.as_slice()[..BLOB_SANITY_BYTES]
                 || bytes[bytes.len() - BLOB_SANITY_BYTES..] == base_bytes.as_slice()[base_bytes.as_slice().len() - BLOB_SANITY_BYTES..])
         {
-            let depth = base_depth + 1;
-            let delta = Base { key: base, depth };
+            let lineage = self.descend(&base_lineage, &base, base_lineage.depth + 1);
+            let delta = Base {
+                key: base,
+                depth: lineage.depth,
+            };
             let frame = encode(bytes, &self.encoding(None, Some((delta, base_bytes.as_slice()))));
             if frame.get(1).is_some_and(|flags| flags & FLAG_BASE != 0) && frame.len() * 4 <= bytes.len() {
-                self.store_frame(Namespace::Blob, key, bytes, frame, depth, stage)?;
+                self.store_frame(Namespace::Blob, key, bytes, frame, lineage, stage)?;
                 stored = true;
             }
         }
         self.hint_insert(head, *key);
         self.hint_insert(tail, *key);
         Ok(stored)
+    }
+
+    fn deltable(&self, base_lineage: &Lineage, key: &Hash) -> bool {
+        base_lineage.valid_in(self.epoch.load(Ordering::Acquire)) && !self.ancestors.lock().expect("ancestors lock").has(key)
+    }
+
+    fn descend(&self, base_lineage: &Lineage, base: &Hash, depth: u8) -> Lineage {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let full = {
+            let mut ancestors = self.ancestors.lock().expect("ancestors lock");
+            ancestors.mark(base);
+            ancestors.full()
+        };
+        if full {
+            self.forget_ancestors();
+        }
+        base_lineage.above(depth, epoch)
+    }
+
+    fn forget_ancestors(&self) {
+        {
+            let mut ancestors = self.ancestors.lock().expect("ancestors lock");
+            if !ancestors.full() {
+                return;
+            }
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            ancestors.words.fill(0);
+            ancestors.set = 0;
+        }
+        for shard in &self.decoded {
+            *shard.lock().expect("decoded lock") = DecodedShard::default();
+        }
+    }
+
+    fn settled(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> bool {
+        addressed(namespace) && self.cached(namespace, key).is_some_and(|(cached, _)| cached[..] == bytes[..])
     }
 
     fn hintable(&self, bytes: &[u8]) -> bool {
@@ -765,14 +896,17 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
     }
 
     fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
-        if !self.compressible(namespace, bytes) {
+        if !self.compressible(namespace, bytes) || base == key || self.settled(namespace, key, bytes) {
             return self.put(namespace, key, bytes);
         }
         let evict = namespace == Namespace::Tree && base != key;
-        let Some((base_bytes, base_depth, _)) = self.delta_base(namespace, base, evict, &Stage::direct())? else {
+        let Some((base_bytes, base_lineage, _)) = self.delta_base(namespace, base, evict, &Stage::direct())? else {
             return self.put(namespace, key, bytes);
         };
-        if !self.depth_allowed(base_depth) || base_bytes.as_slice().len() as u64 > self.config.delta_base_bytes_max || base_depth == u8::MAX
+        if !self.depth_allowed(base_lineage.depth)
+            || base_bytes.as_slice().len() as u64 > self.config.delta_base_bytes_max
+            || base_lineage.depth == u8::MAX
+            || !self.deltable(&base_lineage, key)
         {
             return self.put(namespace, key, bytes);
         }
@@ -782,8 +916,11 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
         } else {
             self.current_dictionary()
         };
-        let depth = base_depth + 1;
-        let delta = Base { key: *base, depth };
+        let lineage = self.descend(&base_lineage, base, base_lineage.depth + 1);
+        let delta = Base {
+            key: *base,
+            depth: lineage.depth,
+        };
         let frame = encode(bytes, &self.encoding(dictionary.as_deref(), Some((delta, base_bytes.as_slice()))));
         let keep = match namespace {
             Namespace::Tree => frame.get(1).is_some_and(|flags| flags & FLAG_BASE != 0) && frame.len() < bytes.len(),
@@ -792,8 +929,8 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
         if !keep {
             return self.put(namespace, key, bytes);
         }
-        let stored_depth = self.put_frame(namespace, key, bytes, &frame, depth)?;
-        self.remember(namespace, key, Arc::from(bytes), stored_depth);
+        let stored_lineage = self.put_frame(namespace, key, bytes, &frame, lineage)?;
+        self.remember(namespace, key, Arc::from(bytes), stored_lineage);
         Ok(())
     }
 
@@ -804,9 +941,9 @@ impl<S: ObjectStore + RefStore> ObjectStore for FramedStore<S> {
         let Some(frame) = self.inner.get(namespace, key)? else {
             return Ok(None);
         };
-        let (bytes, depth) = self.materialize(namespace, key, &frame, 0)?;
+        let (bytes, lineage) = self.materialize(namespace, key, &frame, 0)?;
         if namespace == Namespace::Tree {
-            self.remember(namespace, key, Arc::from(&bytes[..]), depth);
+            self.remember(namespace, key, Arc::from(&bytes[..]), lineage);
         }
         Ok(Some(bytes))
     }
