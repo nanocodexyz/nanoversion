@@ -36,10 +36,16 @@ pub enum StoreError {
 pub trait ObjectStore: Send + Sync {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError>;
     fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
-        for (namespace, key, bytes) in objects {
-            self.put(*namespace, key, bytes)?;
+        let Some(((namespace, key, bytes), rest)) = objects.split_last() else {
+            return Ok(());
+        };
+        if !rest.is_empty() {
+            let _batch = enter_put_batch();
+            for (namespace, key, bytes) in rest {
+                self.put(*namespace, key, bytes)?;
+            }
         }
-        Ok(())
+        self.put(*namespace, key, bytes)
     }
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError>;
     fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {

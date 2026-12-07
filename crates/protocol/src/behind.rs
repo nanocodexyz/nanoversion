@@ -432,10 +432,13 @@ impl<S: ObjectStore + RefStore> ObjectStore for WriteBehind<S> {
             .iter()
             .any(|(namespace, _, _)| matches!(namespace, Namespace::Derived(DERIVED_ROOT_TREE)))
         {
-            for (namespace, key, bytes) in objects {
-                self.put(*namespace, key, bytes)?;
-            }
-            return Ok(());
+            let (roots, others): (Vec<_>, Vec<_>) = objects
+                .iter()
+                .copied()
+                .partition(|(namespace, _, _)| matches!(namespace, Namespace::Derived(DERIVED_ROOT_TREE)));
+            self.put_many(&others)?;
+            self.drain_before_publish()?;
+            return self.repo.store.put_many(&roots);
         }
         match &self.queue {
             None => self.repo.store.put_many(objects),
