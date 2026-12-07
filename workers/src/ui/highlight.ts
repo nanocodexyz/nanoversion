@@ -212,6 +212,7 @@ export function compactGutter(html: string): string {
 
 const DIFF_LINE_OPEN = /<div data-line="\d+"(?: data-alt-line="\d+")? data-line-type="(context|change-addition|change-deletion)" data-line-index="[\d,]+"(?: contenteditable="false")?>/g;
 const DIFF_NUMBER = /<div data-line-type="(context|change-addition|change-deletion)" data-column-number="(\d+)" data-line-index="[\d,]+"><span data-line-number-content="">\d+<\/span><\/div>/g;
+const DIFF_EMPTY_SPRITE = /<svg data-icon-sprite data-icon-sprite-partial aria-hidden="true" width="0" height="0"><\/svg>/g;
 const DIFF_SEPARATOR_OPEN = /(<div data-separator="line-info" data-expand-index="\d+"(?: data-separator-first="")?) contenteditable="false">/g;
 
 // Context and addition numbers merge into one spanning block per run, which paints identically. A deletion
@@ -253,7 +254,8 @@ export function compactDiff(html: string): string {
   if (count > 0) out += diffNumberRun(type, numbers, count);
   return (out + html.slice(copied))
     .replace(DIFF_LINE_OPEN, (_, kind: string) => (kind === "context" ? '<div data-line="">' : '<div data-line="" data-line-type="' + kind + '">'))
-    .replace(DIFF_SEPARATOR_OPEN, "$1>");
+    .replace(DIFF_SEPARATOR_OPEN, "$1>")
+    .replace(DIFF_EMPTY_SPRITE, "");
 }
 
 const TEXT_ESCAPE = /[&<>]/g;
