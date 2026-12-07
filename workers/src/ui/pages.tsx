@@ -432,9 +432,9 @@ function RepoTemplate(props: { now: number }) {
 function HubView(props: { snapshot: HubSnapshot }) {
   const { snapshot } = props;
   const now = snapshot.now;
-  const totalRepos = snapshot.repos.length;
+  const totalRepos = snapshot.repoCount;
   const visibleRepos = snapshot.repos.slice(0, HUB_REPOS_SSR_MAX);
-  const totalLands = snapshot.repos.reduce((sum, r) => sum + r.lands, 0);
+  const totalLands = snapshot.landsTotal;
   const globalSeries = combineRates(snapshot.repos);
   const recent = snapshot.feed.slice(-HUB_FEED_SSR_MAX).reverse();
   const reposMeta = totalRepos > visibleRepos.length ? "top " + visibleRepos.length + " of " + plural(totalRepos, "repo") : plural(totalRepos, "repo");

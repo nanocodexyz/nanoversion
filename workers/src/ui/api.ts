@@ -1,4 +1,4 @@
-import { type HubSnapshot, type RepoRecord } from "./hub";
+import { HUB_REPOS_MAX, type HubSnapshot, type RepoRecord } from "./hub";
 import { BINARY_TYPE } from "../codec";
 import { type ChangesetJson, type EntryJson, type FileKind, type WriteEditInput, decodeBlame, decodeBool, decodeChangeset, decodeHash, decodeHashes, decodeLand, decodeOptionHash, decodeRefs, decodeTree, decodeWriteResult, encodeCas, encodeMergeRequest, encodeWriteRequest } from "./wire";
 
@@ -541,11 +541,11 @@ async function raw(request: Request, context: ExecutionContext, repo: Repo, id: 
   return response;
 }
 
-async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
+async function fetchHubSnapshot(env: UiEnv, all = false): Promise<HubCacheEntry> {
   const [hubData, r2Prefixes] = await Promise.all([
     env.HUB
       ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
-          .fetch("https://hub/hub/live")
+          .fetch(all ? "https://hub/hub/live?all=1" : "https://hub/hub/live")
           .then(async (response) => (response.ok ? ((await response.json()) as HubSnapshot) : null))
           .catch(() => null)
       : Promise.resolve(null),
@@ -556,20 +556,30 @@ async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
   const listed = new Map<string, RepoRecord>();
   let feed: HubSnapshot["feed"] = [];
   let now = Date.now();
+  let repoCount = 0;
+  let landsTotal = 0;
+  let complete = true;
   if (hubData !== null) {
+    repoCount = hubData.repoCount ?? hubData.repos?.length ?? 0;
+    landsTotal = hubData.landsTotal ?? 0;
+    complete = repoCount <= (hubData.repos?.length ?? 0);
     for (const repo of hubData.repos ?? []) listed.set(repo.name, repo);
     feed = hubData.feed ?? [];
     now = hubData.now ?? now;
   }
-  for (const prefix of r2Prefixes) {
-    const name = prefix.replace(/\/$/, "");
-    if (REPO_NAME.test(name) && !listed.has(name)) {
-      listed.set(name, { name, heads: {}, lands: 0, updated: 0, last: null, rates: [] });
+  if (complete) {
+    for (const prefix of r2Prefixes) {
+      const name = prefix.replace(/\/$/, "");
+      if (REPO_NAME.test(name) && !listed.has(name)) {
+        listed.set(name, { name, heads: {}, lands: 0, updated: 0, last: null, rates: [] });
+      }
     }
+    repoCount = listed.size;
   }
-  const reposList = [...listed.values()].sort((left, right) => right.updated - left.updated || left.name.localeCompare(right.name));
-  const entry: HubCacheEntry = { snapshot: { type: "hello", repos: reposList, feed, now }, byName: listed, atMs: Date.now() };
-  hubCache = entry;
+  const sorted = [...listed.values()].sort((left, right) => right.updated - left.updated || left.name.localeCompare(right.name));
+  const reposList = all ? sorted : sorted.slice(0, HUB_REPOS_MAX);
+  const entry: HubCacheEntry = { snapshot: { type: "hello", repos: reposList, repoCount, landsTotal, feed, now }, byName: listed, atMs: Date.now() };
+  if (!all) hubCache = entry;
   return entry;
 }
 
@@ -609,7 +619,7 @@ export async function lookupRepoPresence(env: UiEnv, repoName: string): Promise<
 }
 
 async function repos(env: UiEnv): Promise<Response> {
-  const snapshot = await hubSnapshot(env);
+  const snapshot = (await fetchHubSnapshot(env, true)).snapshot;
   return json({ repos: snapshot.repos }, FRESH);
 }
 

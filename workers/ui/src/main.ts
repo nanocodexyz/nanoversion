@@ -35,6 +35,8 @@ interface RepoRecord {
 interface LiveMessage {
   type: "hello" | "lands";
   repos?: RepoRecord[];
+  repoCount?: number;
+  landsTotal?: number;
   feed?: LandEvent[];
   items?: LiveItem[];
   agents?: number;
@@ -54,6 +56,7 @@ interface Page {
 }
 
 const FEED_ROWS_MAX = 80;
+const HUB_CARDS_MAX = 48;
 const SERIES_SECONDS = 61;
 const HEAT_TAU_MS = 5000;
 const HEAT_FLOOR = 0.08;
@@ -383,9 +386,9 @@ function mount(root: Element): void {
     const globalR = series(Array.isArray(seed) ? seed : []);
     const reposList = $(page, '[data-stream="repos"]');
     const repoTpl = $<HTMLTemplateElement>(page, 'template[data-tpl="repo"]');
-    const totals = new Map<string, number>();
+    let repoCount = 0;
+    let landsTotal = 0;
     const upsert = (r: RepoRecord, create: boolean) => {
-      totals.set(r.name, r.lands);
       if (!reposList) return;
       const rates = r.rates ?? [];
       const vals = {
@@ -404,16 +407,16 @@ function mount(root: Element): void {
         $(card, "a")?.setAttribute("href", "/" + r.name);
         $(reposList, "[data-empty]")?.remove();
         reposList.prepend(card);
+        reposList.children[HUB_CARDS_MAX]?.remove();
       }
       if (card && create) flash(card);
     };
     paint = (msg) => {
       msg?.repos?.forEach((r) => upsert(r, msg.type === "lands"));
-      const t = now();
-      let sum = 0;
-      for (const n of totals.values()) sum += n;
-      const values = globalR.values(t);
-      fill(page, { repos: "" + totals.size, lands: fmt(sum), rate: rate(perSecond(values, 5)), spark: { values } });
+      repoCount = msg?.repoCount ?? repoCount;
+      landsTotal = msg?.landsTotal ?? landsTotal;
+      const values = globalR.values(now());
+      fill(page, { repos: "" + repoCount, lands: fmt(landsTotal), rate: rate(perSecond(values, 5)), spark: { values } });
     };
     take = (item, t) => globalR.add(countOf(item), t);
   }
