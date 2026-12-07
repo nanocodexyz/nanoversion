@@ -18,7 +18,8 @@ pub const INDEX_MAGIC: [u8; 4] = *b"nvi2";
 pub const PACK_TRIGGER_BYTES: u64 = 2 << 20;
 pub const SOLID_BLOCK_TARGET_BYTES: usize = 256 * 1024;
 pub const BLOCK_RECORDS_MAX: usize = 16_384;
-pub const SOLID_CACHE_BLOCKS_MAX: usize = 128;
+pub const SOLID_CACHE_BLOCKS_MAX: usize = 1024;
+pub const SOLID_CACHE_BYTES_MAX: u64 = 64 << 20;
 pub const PASSTHROUGH_CACHE_BLOCKS_MAX: usize = 64;
 const PACK_COMPRESS_CHAIN_STEPS: usize = 2;
 const PACK_COMPRESS_UNFRAMED_CHAIN_STEPS: usize = 1;
@@ -60,7 +61,7 @@ pub struct PackedOutput {
 
 pub struct DecodedSolidBlock {
     pub records: Vec<SolidEntry>,
-    pub arena: Vec<u8>,
+    raw: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +70,41 @@ pub struct SolidEntry {
     pub key_id: u32,
     pub start: u32,
     pub len: u32,
+    pub subs: u32,
+    pub sub_count: u32,
+}
+
+impl DecodedSolidBlock {
+    fn weight(&self) -> u64 {
+        (self.raw.capacity() + self.records.capacity() * std::mem::size_of::<SolidEntry>()) as u64
+    }
+
+    pub fn stripped(&self, entry: &SolidEntry) -> &[u8] {
+        &self.raw[entry.start as usize..entry.start as usize + entry.len as usize]
+    }
+
+    pub fn restore_into(
+        &self,
+        entry: &SolidEntry,
+        mut resolve_hash: impl FnMut(u32) -> Result<Hash, StoreError>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), StoreError> {
+        let stripped = self.stripped(entry);
+        out.reserve(stripped.len() + entry.sub_count as usize * HASH_BYTES);
+        let mut pos = entry.subs as usize;
+        let mut cursor = 0usize;
+        for _ in 0..entry.sub_count {
+            let gap = read_varint(&self.raw, &mut pos).expect("decode validated the gap") as usize;
+            let rel = zigzag_decode(read_varint(&self.raw, &mut pos).expect("decode validated the hash id"));
+            let hash_id = u32::try_from(i64::from(entry.key_id) + rel).expect("decode validated the hash id");
+            assert!(stripped.len() - cursor >= gap);
+            out.extend_from_slice(&stripped[cursor..cursor + gap]);
+            cursor += gap;
+            out.extend_from_slice(&resolve_hash(hash_id)?.0);
+        }
+        out.extend_from_slice(&stripped[cursor..]);
+        Ok(())
+    }
 }
 
 pub struct PassthroughHeader {
@@ -112,28 +148,36 @@ const LRU_NIL: u32 = u32::MAX;
 
 struct LruSlot<V> {
     key: u64,
-    value: V,
+    value: Option<V>,
+    weight: u64,
     newer: u32,
     older: u32,
 }
 
 pub struct Lru<V> {
     slots: Vec<LruSlot<V>>,
+    free: Vec<u32>,
     index: HashMap<u64, u32, BuildHasherDefault<BlockKeyHasher>>,
     newest: u32,
     oldest: u32,
     entries_max: usize,
+    weight: u64,
+    weight_max: u64,
 }
 
 impl<V: Clone> Lru<V> {
-    pub fn new(entries_max: usize) -> Lru<V> {
+    pub fn new(entries_max: usize, weight_max: u64) -> Lru<V> {
         assert!(entries_max > 0 && entries_max < LRU_NIL as usize);
+        assert!(weight_max > 0);
         Lru {
-            slots: Vec::with_capacity(entries_max),
+            slots: Vec::new(),
+            free: Vec::new(),
             index: HashMap::with_capacity_and_hasher(entries_max, BuildHasherDefault::default()),
             newest: LRU_NIL,
             oldest: LRU_NIL,
             entries_max,
+            weight: 0,
+            weight_max,
         }
     }
 
@@ -168,38 +212,53 @@ impl<V: Clone> Lru<V> {
             self.unlink(slot);
             self.link_newest(slot);
         }
-        Some(self.slots[slot as usize].value.clone())
+        Some(self.slots[slot as usize].value.clone().expect("linked slot holds a value"))
     }
 
-    pub fn insert(&mut self, key: u64, value: V) {
+    fn remove_slot(&mut self, slot: u32) {
+        self.unlink(slot);
+        let entry = &mut self.slots[slot as usize];
+        assert!(entry.value.take().is_some());
+        assert!(self.weight >= entry.weight);
+        self.weight -= entry.weight;
+        let key = entry.key;
+        assert_eq!(self.index.remove(&key), Some(slot));
+        self.free.push(slot);
+    }
+
+    pub fn insert(&mut self, key: u64, value: V, weight: u64) {
         if let Some(&slot) = self.index.get(&key) {
-            self.slots[slot as usize].value = value;
-            if slot != self.newest {
-                self.unlink(slot);
-                self.link_newest(slot);
-            }
+            self.remove_slot(slot);
+        }
+        if weight > self.weight_max {
             return;
         }
-        let slot = if self.slots.len() < self.entries_max {
-            self.slots.push(LruSlot {
-                key,
-                value,
-                newer: LRU_NIL,
-                older: LRU_NIL,
-            });
-            (self.slots.len() - 1) as u32
-        } else {
-            let victim = self.oldest;
-            assert_ne!(victim, LRU_NIL);
-            self.unlink(victim);
-            let evicted = std::mem::replace(&mut self.slots[victim as usize].key, key);
-            self.index.remove(&evicted);
-            self.slots[victim as usize].value = value;
-            victim
+        while self.index.len() >= self.entries_max || self.weight + weight > self.weight_max {
+            assert_ne!(self.oldest, LRU_NIL);
+            self.remove_slot(self.oldest);
+        }
+        let entry = LruSlot {
+            key,
+            value: Some(value),
+            weight,
+            newer: LRU_NIL,
+            older: LRU_NIL,
+        };
+        let slot = match self.free.pop() {
+            Some(slot) => {
+                self.slots[slot as usize] = entry;
+                slot
+            }
+            None => {
+                self.slots.push(entry);
+                (self.slots.len() - 1) as u32
+            }
         };
         self.link_newest(slot);
         self.index.insert(key, slot);
-        assert!(self.index.len() == self.slots.len() && self.slots.len() <= self.entries_max);
+        self.weight += weight;
+        assert!(self.index.len() + self.free.len() == self.slots.len() && self.index.len() <= self.entries_max);
+        assert!(self.weight <= self.weight_max);
     }
 }
 
@@ -216,8 +275,8 @@ pub struct BlockCache {
 impl Default for BlockCache {
     fn default() -> Self {
         BlockCache {
-            solid: Lru::new(SOLID_CACHE_BLOCKS_MAX),
-            passthrough: Lru::new(PASSTHROUGH_CACHE_BLOCKS_MAX),
+            solid: Lru::new(SOLID_CACHE_BLOCKS_MAX, SOLID_CACHE_BYTES_MAX),
+            passthrough: Lru::new(PASSTHROUGH_CACHE_BLOCKS_MAX, PASSTHROUGH_CACHE_BLOCKS_MAX as u64),
         }
     }
 }
@@ -229,7 +288,8 @@ impl BlockCache {
     }
 
     pub fn insert_solid(&mut self, key: (u16, u32), value: Arc<DecodedSolidBlock>) {
-        self.solid.insert(block_key(key), value);
+        let weight = value.weight();
+        self.solid.insert(block_key(key), value, weight);
     }
 
     #[inline]
@@ -238,7 +298,7 @@ impl BlockCache {
     }
 
     pub fn insert_passthrough(&mut self, key: (u16, u32), value: Arc<PassthroughHeader>) {
-        self.passthrough.insert(block_key(key), value);
+        self.passthrough.insert(block_key(key), value, 1);
     }
 }
 
@@ -986,12 +1046,7 @@ pub fn read_passthrough_header(file: &File, meta: BlockMeta, path: &Path) -> Res
     })
 }
 
-pub fn decode_solid_block(
-    file: &File,
-    meta: BlockMeta,
-    path: &Path,
-    mut resolve_hash: impl FnMut(u32) -> Result<Hash, StoreError>,
-) -> Result<DecodedSolidBlock, StoreError> {
+pub fn decode_solid_block(file: &File, meta: BlockMeta, path: &Path) -> Result<DecodedSolidBlock, StoreError> {
     let corrupt = || StoreError::Protocol {
         what: format!("{} has a corrupt solid block", path.display()),
     };
@@ -1012,27 +1067,25 @@ pub fn decode_solid_block(
     if 10 + stored_len != body_end {
         return Err(corrupt());
     }
-    let stored = &block[10..10 + stored_len];
-    let decompressed;
-    let raw: &[u8] = match flag {
+    let raw: Vec<u8> = match flag {
         0 => {
-            if stored.len() != raw_len {
+            if stored_len != raw_len {
                 return Err(corrupt());
             }
-            stored
+            block.truncate(body_end);
+            block.drain(..10);
+            block
         }
-        1 => {
-            decompressed = decompress(stored, None, &[], raw_len).map_err(|_| corrupt())?;
-            &decompressed
-        }
+        1 => decompress(&block[10..body_end], None, &[], raw_len).map_err(|_| corrupt())?,
         _ => return Err(corrupt()),
     };
+    assert_eq!(raw.len(), raw_len);
     let mut pos = 0usize;
-    let count = usize::try_from(read_varint(raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
-    let ns_len = usize::try_from(read_varint(raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
-    let key_len = usize::try_from(read_varint(raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
-    let sub_len = usize::try_from(read_varint(raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
-    let len_len = usize::try_from(read_varint(raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
+    let count = usize::try_from(read_varint(&raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
+    let ns_len = usize::try_from(read_varint(&raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
+    let key_len = usize::try_from(read_varint(&raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
+    let sub_len = usize::try_from(read_varint(&raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
+    let len_len = usize::try_from(read_varint(&raw, &mut pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
     let take_slice = |cursor: &mut usize, n: usize| -> Result<&[u8], StoreError> {
         if raw.len() - *cursor < n {
             return Err(corrupt());
@@ -1043,57 +1096,45 @@ pub fn decode_solid_block(
     };
     let ns_col = take_slice(&mut pos, ns_len)?;
     let key_col = take_slice(&mut pos, key_len)?;
+    let sub_base = pos;
     let sub_col = take_slice(&mut pos, sub_len)?;
     let len_col = take_slice(&mut pos, len_len)?;
+    let data_base = pos;
     let data_col = &raw[pos..];
     let (mut ns_pos, mut key_pos, mut sub_pos, mut len_pos, mut data_pos) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut records = Vec::with_capacity(count);
-    let mut arena = Vec::with_capacity(raw.len() * 2);
     let mut prev_key_id = 0i64;
-    let mut sub_ops: Vec<(usize, u32)> = Vec::new();
     for _ in 0..count {
         let namespace = read_namespace(ns_col, &mut ns_pos).ok_or_else(corrupt)?;
         let delta = zigzag_decode(read_varint(key_col, &mut key_pos).map_err(|_| corrupt())?);
         let key_id_i64 = prev_key_id + delta;
         let key_id = u32::try_from(key_id_i64).map_err(|_| corrupt())?;
         prev_key_id = key_id_i64;
-        let sub_count = usize::try_from(read_varint(sub_col, &mut sub_pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
+        let sub_count = u32::try_from(read_varint(sub_col, &mut sub_pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
         let stripped_len = usize::try_from(read_varint(len_col, &mut len_pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
         if data_col.len() - data_pos < stripped_len {
             return Err(corrupt());
         }
-        let stripped = &data_col[data_pos..data_pos + stripped_len];
-        data_pos += stripped_len;
-        let start = arena.len() as u32;
-        if sub_count == 0 {
-            arena.extend_from_slice(stripped);
-        } else {
-            sub_ops.clear();
-            for _ in 0..sub_count {
-                let gap = usize::try_from(read_varint(sub_col, &mut sub_pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
-                let rel = zigzag_decode(read_varint(sub_col, &mut sub_pos).map_err(|_| corrupt())?);
-                let hash_id = u32::try_from(i64::from(key_id) + rel).map_err(|_| corrupt())?;
-                sub_ops.push((gap, hash_id));
+        let subs = sub_base + sub_pos;
+        let mut covered = 0usize;
+        for _ in 0..sub_count {
+            let gap = usize::try_from(read_varint(sub_col, &mut sub_pos).map_err(|_| corrupt())?).map_err(|_| corrupt())?;
+            let rel = zigzag_decode(read_varint(sub_col, &mut sub_pos).map_err(|_| corrupt())?);
+            u32::try_from(i64::from(key_id) + rel).map_err(|_| corrupt())?;
+            if stripped_len - covered < gap {
+                return Err(corrupt());
             }
-            let mut cursor = 0usize;
-            for &(gap, hash_id) in &sub_ops {
-                if stripped.len() - cursor < gap {
-                    return Err(corrupt());
-                }
-                arena.extend_from_slice(&stripped[cursor..cursor + gap]);
-                cursor += gap;
-                let hash = resolve_hash(hash_id)?;
-                arena.extend_from_slice(&hash.0);
-            }
-            arena.extend_from_slice(&stripped[cursor..]);
+            covered += gap;
         }
-        let len = (arena.len() as u32) - start;
         records.push(SolidEntry {
             namespace,
             key_id,
-            start,
-            len,
+            start: u32::try_from(data_base + data_pos).expect("raw length fits u32"),
+            len: u32::try_from(stripped_len).expect("raw length fits u32"),
+            subs: u32::try_from(subs).expect("raw length fits u32"),
+            sub_count,
         });
+        data_pos += stripped_len;
     }
     if ns_pos != ns_col.len()
         || key_pos != key_col.len()
@@ -1103,7 +1144,7 @@ pub fn decode_solid_block(
     {
         return Err(corrupt());
     }
-    Ok(DecodedSolidBlock { records, arena })
+    Ok(DecodedSolidBlock { records, raw })
 }
 
 pub fn reconstruct_passthrough_frame(

@@ -377,19 +377,7 @@ impl LogStore {
         let decoded = match cached {
             Some(block) => block,
             None => {
-                let loaded = if pack.is_own {
-                    let pool = self.pack.own_pool.read().expect("log pool lock");
-                    let hashes = pool.hashes();
-                    Arc::new(decode_solid_block(&pack.file, meta, &self.root, |id| {
-                        hashes.get(id as usize).copied().ok_or_else(|| StoreError::Protocol {
-                            what: format!("hash id {id} missing from own pool"),
-                        })
-                    })?)
-                } else {
-                    let mut peer_pools = self.pack.peer_pools.lock().expect("log peer pools lock");
-                    let pool = peer_pools.pool(&self.segments_dir, &pack.owner_instance)?;
-                    Arc::new(decode_solid_block(&pack.file, meta, &self.root, |id| pool.hash(id))?)
-                };
+                let loaded = Arc::new(decode_solid_block(&pack.file, meta, &self.root)?);
                 self.pack
                     .block_cache
                     .lock()
@@ -404,9 +392,28 @@ impl LogStore {
         if entry.namespace != namespace || self.resolve_hash(pack, entry.key_id)? != *key {
             return Ok(None);
         }
-        let start = entry.start as usize;
-        let end = start + entry.len as usize;
-        Ok(Some(visit(&decoded.arena[start..end])))
+        if entry.sub_count == 0 {
+            return Ok(Some(visit(decoded.stripped(&entry))));
+        }
+        let mut record = Vec::new();
+        if pack.is_own {
+            let pool = self.pack.own_pool.read().expect("log pool lock");
+            let hashes = pool.hashes();
+            decoded.restore_into(
+                &entry,
+                |id| {
+                    hashes.get(id as usize).copied().ok_or_else(|| StoreError::Protocol {
+                        what: format!("hash id {id} missing from own pool"),
+                    })
+                },
+                &mut record,
+            )?;
+        } else {
+            let mut peer_pools = self.pack.peer_pools.lock().expect("log peer pools lock");
+            let pool = peer_pools.pool(&self.segments_dir, &pack.owner_instance)?;
+            decoded.restore_into(&entry, |id| pool.hash(id), &mut record)?;
+        }
+        Ok(Some(visit(&record)))
     }
 
     fn find_many(&self, objects: &[(Namespace, Hash, &[u8])], found: &mut [Found]) -> Result<(), StoreError> {
