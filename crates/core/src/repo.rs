@@ -223,7 +223,7 @@ pub struct Repo<S> {
 
 impl<S: ObjectStore + RefStore> Repo<S> {
     pub fn new(store: S, config: Config) -> Self {
-        let tree_cache = Arc::new(TreeCache::new(0));
+        let tree_cache = Arc::new(TreeCache::new(config.land_tree_cache_entries_max));
         Self { store, config, tree_cache }
     }
 
