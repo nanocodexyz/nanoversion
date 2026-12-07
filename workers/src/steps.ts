@@ -85,6 +85,7 @@ async function fetchIds(bucket: Bucket, context: Context, wanted: Set<string>, l
     context.counters.lookasides++;
     const indexed = new Map(await context.index(ids));
     for (const [id, bytes] of indexed) {
+      if (held(context, id) || context.cache.get(id) !== undefined) continue;
       context.fetched.set(id, bytes);
       context.cache.set(id, bytes);
       context.counters.fetched++;
