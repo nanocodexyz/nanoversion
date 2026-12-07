@@ -208,11 +208,15 @@ fn listen<H: Handler>(
             let pooled = Pooled::new(handler, workers_count, config.connections_pending_max.max(queue_requests_min))?;
             let cached = ReadCached::new(pooled, read_cache);
             let gate = Arc::new(FastGet::new(Gate::new(cached, auth, Limits::standard()), fast_cache));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            nanoversion_http::stop_on_signals().map_err(|error| format!("{error:?}"))?;
             eprintln!(
                 "nv-server {role} listening on http://{address} ({mode}, {} loops, {workers_count} workers)",
                 config.workers_count
             );
-            server.serve(gate).map_err(|error| format!("{error:?}"))
+            let served = server.serve(gate).map_err(|error| format!("{error:?}"));
+            eprintln!("nv-server {role} stopped");
+            served
         }
         (None, None) => {
             let cached = ReadCached::new(handler, read_cache);
@@ -594,11 +598,24 @@ process_rss_kb {}
                 process_rss_kb()
             ));
         }
-        let counted = Counted {
-            inner: &*self.service.repo,
-            counters: &self.counters,
+        let objects = match &self.service.combiner {
+            Some(combiner) => {
+                let view = combiner.view();
+                let counted = Counted {
+                    inner: &view,
+                    counters: &self.counters,
+                };
+                serve_objects(&counted, &request, &self.limits)
+            }
+            None => {
+                let counted = Counted {
+                    inner: &*self.service.repo,
+                    counters: &self.counters,
+                };
+                serve_objects(&counted, &request, &self.limits)
+            }
         };
-        if let Some(response) = serve_objects(&counted, &request, &self.limits) {
+        if let Some(response) = objects {
             return response;
         }
         self.service.handle(request)

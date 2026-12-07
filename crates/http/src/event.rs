@@ -20,6 +20,30 @@ const TIMER_NONE: u32 = u32::MAX;
 const BUCKET_NONE: u16 = u16::MAX;
 const WAKE_TOKEN: u64 = u64::MAX;
 const LISTEN_TOKEN: u64 = u64::MAX - 1;
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+const SIGNAL_ERROR: usize = usize::MAX;
+const ACCEPT_IDLE_MS: u64 = 2;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+extern "C" fn on_stop_signal(_signum: i32) {
+    STOP.store(true, Ordering::Release);
+}
+
+pub fn stop_on_signals() -> Result<(), HttpError> {
+    let handler = on_stop_signal as extern "C" fn(i32) as usize;
+    for signum in [SIGINT, SIGTERM] {
+        if unsafe { signal(signum, handler) } == SIGNAL_ERROR {
+            return Err(io_error("install stop signal handler", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct Inbox {
@@ -126,6 +150,9 @@ impl<H: Handler> EventLoop<H> {
             let wait_ms = sweep_ms.saturating_sub(now_ms);
             if let Err(error) = self.poller.wait(wait_ms, &mut events) {
                 panic!("event loop wait: {error}");
+            }
+            if STOP.load(Ordering::Acquire) {
+                return;
             }
             let now_ms = self.clock.now_ms();
             for event in &events {
@@ -496,6 +523,7 @@ pub fn serve<H: Handler>(listener: TcpListener, config: ServerConfig, handler: A
     match spawn_listeners(listener, &shared_config) {
         Ok(listeners) => {
             let mut primary = None;
+            let mut threads = Vec::new();
             for (id, listener) in listeners.into_iter().enumerate() {
                 let (_, event_loop) = build_loop(
                     id as u64,
@@ -508,17 +536,22 @@ pub fn serve<H: Handler>(listener: TcpListener, config: ServerConfig, handler: A
                 if id == 0 {
                     primary = Some(event_loop);
                 } else {
-                    std::thread::Builder::new()
+                    let thread = std::thread::Builder::new()
                         .name(format!("http-loop-{id}"))
                         .spawn(move || event_loop.run())
                         .map_err(|error| io_error("spawn event loop", error))?;
+                    threads.push(thread);
                 }
             }
             primary.expect("at least one event loop").run();
+            for thread in threads {
+                let _ = thread.join();
+            }
             Ok(())
         }
         Err(listener) => {
             let mut loops: Vec<Arc<Shared>> = Vec::with_capacity(shared_config.workers_count as usize);
+            let mut threads = Vec::with_capacity(shared_config.workers_count as usize);
             for id in 0..shared_config.workers_count {
                 let (shared, event_loop) = build_loop(
                     id,
@@ -528,15 +561,26 @@ pub fn serve<H: Handler>(listener: TcpListener, config: ServerConfig, handler: A
                     Arc::clone(&active),
                     None,
                 )?;
-                std::thread::Builder::new()
+                let thread = std::thread::Builder::new()
                     .name(format!("http-loop-{id}"))
                     .spawn(move || event_loop.run())
                     .map_err(|error| io_error("spawn event loop", error))?;
+                threads.push(thread);
                 loops.push(shared);
             }
+            listener
+                .set_nonblocking(true)
+                .map_err(|error| io_error("listener nonblocking", error))?;
             let mut next: usize = 0;
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
+            while !STOP.load(Ordering::Acquire) {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(ACCEPT_IDLE_MS));
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
                 let prev = active.fetch_add(1, Ordering::AcqRel);
                 if prev >= shared_config.connections_max {
                     active.fetch_sub(1, Ordering::AcqRel);
@@ -549,6 +593,9 @@ pub fn serve<H: Handler>(listener: TcpListener, config: ServerConfig, handler: A
                 }
                 loops[next % loops.len()].adopt(stream);
                 next = next.wrapping_add(1);
+            }
+            for thread in threads {
+                let _ = thread.join();
             }
             Ok(())
         }

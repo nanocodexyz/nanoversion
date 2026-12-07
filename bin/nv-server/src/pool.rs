@@ -3,6 +3,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 pub const WORKER_SHARDS_MAX: u64 = 16;
 pub const WORKER_QUEUE_REQUESTS_MIN: u64 = 65_536;
@@ -26,6 +27,7 @@ struct Shard {
 
 pub struct WorkerPool {
     shards: Vec<Arc<Shard>>,
+    threads: Vec<JoinHandle<()>>,
     seed: AtomicUsize,
     queue_requests_max: u64,
 }
@@ -39,6 +41,7 @@ impl WorkerPool {
         let per_shard_max = total_max.div_ceil(shards_count as u64).max(WORKER_SHARD_QUEUE_MIN) as usize;
         let effective_queue_max = per_shard_max as u64 * shards_count as u64;
         let mut shards = Vec::with_capacity(shards_count);
+        let mut threads = Vec::with_capacity(workers_count as usize);
         for shard_index in 0..shards_count {
             let shard = Arc::new(Shard {
                 state: Mutex::new(ShardState {
@@ -54,15 +57,17 @@ impl WorkerPool {
             for worker_index in 0..shard_workers {
                 let shard = Arc::clone(&shard);
                 let handler = Arc::clone(&handler);
-                std::thread::Builder::new()
+                let thread = std::thread::Builder::new()
                     .name(format!("nv-worker-{shard_index}-{worker_index}"))
                     .spawn(move || run_worker(&shard, handler.as_ref()))
                     .map_err(|error| format!("spawn worker {shard_index}-{worker_index}: {error}"))?;
+                threads.push(thread);
             }
             shards.push(shard);
         }
         Ok(WorkerPool {
             shards,
+            threads,
             seed: AtomicUsize::new(0),
             queue_requests_max: effective_queue_max,
         })
@@ -102,8 +107,13 @@ impl Drop for WorkerPool {
         for shard in &self.shards {
             let mut state = shard.state.lock().expect("worker shard lock");
             state.closed = true;
+            let abandoned = std::mem::take(&mut state.queue);
             drop(state);
+            drop(abandoned);
             shard.wake.notify_all();
+        }
+        for thread in std::mem::take(&mut self.threads) {
+            let _ = thread.join();
         }
     }
 }

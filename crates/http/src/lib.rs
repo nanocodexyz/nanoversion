@@ -13,6 +13,8 @@ mod wire;
 pub use client::{Client, ClientConfig};
 pub use conn::{Conn, OUTPUT_AHEAD_BYTES_MAX};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use event::stop_on_signals;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use poll::{Poller, Readiness, connect_nonblocking, take_socket_error};
 pub use server::{Handler, Reply, Server, ServerConfig, Session, encode_wire, serve_connection};
 pub use timed::{Clock, Pace, SystemClock, Timed, Transport};
