@@ -24,6 +24,7 @@ const PATHS_MAX = 5000;
 const R2_LIST_TTL_MS = 15_000;
 const PATHS_DEFAULT = 2000;
 const BLAME_CHANGESETS_MAX = 256;
+export const BLAME_LINES_MAX = 2000;
 export const SUMMARY_PATHS_MAX = 6;
 const MEMO_ENTRIES_MAX = 20000;
 const FETCH_PARALLEL_MAX = 16;
@@ -61,7 +62,6 @@ export interface DiffFile {
 
 export interface DiffResult {
   changeset: Summary;
-  full: ChangesetJson;
   files: DiffFile[];
   truncated: number;
 }
@@ -465,7 +465,7 @@ export async function diffData(repo: Repo, id: string): Promise<DiffResult> {
       newBytes: change.bytes ?? 0,
     };
   });
-  return { changeset: summarize(changeset), full: changeset, files, truncated: changeset.changes.length - shown.length };
+  return { changeset: summarize(changeset), files, truncated: changeset.changes.length - shown.length };
 }
 
 async function summaries(repo: Repo, ids: string[]): Promise<Record<string, Summary>> {
@@ -496,13 +496,13 @@ async function historyIds(repo: Repo, id: string, path: string, limit: number): 
 async function blameRanges(repo: Repo, id: string, path: string): Promise<{ start: number; end: number; id: string }[]> {
   const target = (changeset: string) => "/v1/blame/" + changeset + "/" + pathTarget(path);
   try {
-    return decodeBlame(await repo.proto(target(id)));
+    return decodeBlame(await repo.proto(target(id)), BLAME_LINES_MAX);
   } catch (error) {
     if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
   }
   const changes = await historyIds(repo, id, path, BLAME_WARM_CHANGESETS_MAX);
   for (const changeset of changes.reverse()) await repo.proto(target(changeset)).catch(() => undefined);
-  return decodeBlame(await repo.proto(target(id)));
+  return decodeBlame(await repo.proto(target(id)), BLAME_LINES_MAX);
 }
 
 export async function blameData(repo: Repo, id: string, path: string): Promise<BlameResult> {

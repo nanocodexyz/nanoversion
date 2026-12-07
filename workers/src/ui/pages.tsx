@@ -796,7 +796,7 @@ function ChangesetView(props: {
   now: number;
 }) {
   const { repo, diff, view, rendered, now } = props;
-  const cs = diff.full;
+  const cs = diff.changeset;
   const baseHref = "/" + repo + "/changeset/" + cs.id;
   return (
     <>
@@ -820,7 +820,7 @@ function ChangesetView(props: {
         </a>
       </Toolbar>
       <div className="nv-msg">{cs.message || "(no message)"}</div>
-      <Section title="Changed files" meta={plural(cs.changes.length, "file")}>
+      <Section title="Changed files" meta={plural(cs.files, "file")}>
         <Rows>
           {diff.files.map((file, index) => (
             <Row
@@ -1337,6 +1337,7 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
         if (resolved.path === "") throw new ApiError(400, "blame requires a file path");
         const located = await entryData(repo, resolved.id, resolved.path);
         if (located.kind === "dir") throw new ApiError(400, "cannot blame a directory");
+        if (located.bytes > BLOB_RENDER_BYTES_MAX) throw new ApiError(413, "file too large to blame inline (" + formatBytes(located.bytes) + ")");
         const [blame, bytes] = await Promise.all([blameData(repo, resolved.id, resolved.path), repo.blob(located.hash)]);
         if (isBinaryBytes(bytes)) throw new ApiError(400, "cannot blame a binary file");
         const { lines, clipped } = blameLinesHtml(resolved.path, bytes);
