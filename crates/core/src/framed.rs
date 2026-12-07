@@ -13,8 +13,15 @@ pub const DICTIONARY_REF: &str = "nv/dictionary";
 pub const DICTIONARIES_MAX: usize = 64;
 pub const DECODED_SHARDS_COUNT: usize = 16;
 pub const DELTA_HOPS_MAX: u8 = u8::MAX;
-const BLOB_HINTS_SHARDS_COUNT: usize = 16;
-const BLOB_HINTS_BUCKETS_PER_SHARD: usize = 8192;
+const BLOB_HINTS_SHARD_BITS: u32 = 4;
+const BLOB_HINTS_SHARDS_COUNT: usize = 1 << BLOB_HINTS_SHARD_BITS;
+const BLOB_HINTS_BUCKETS_FIRST: usize = 16;
+const BLOB_HINTS_BUCKETS_PER_SHARD_MAX: usize = match cfg!(target_arch = "wasm32") {
+    true => 512,
+    false => 8192,
+};
+const BLOB_HINT_WAYS_COUNT: usize = 4;
+const EMPTY_HINT: Hash = Hash([0; 32]);
 const BLOB_HINT_BYTES_MIN: usize = 256;
 const BLOB_ANCHOR_BYTES: usize = 64;
 const BLOB_SANITY_BYTES: usize = 32;
@@ -148,22 +155,42 @@ impl Stage {
 
 #[derive(Clone, Copy)]
 struct HintBucket {
-    slots: [(u64, Hash); 4],
+    tags: [u32; BLOB_HINT_WAYS_COUNT],
+    keys: [Hash; BLOB_HINT_WAYS_COUNT],
     next: u8,
 }
 
 impl Default for HintBucket {
     fn default() -> HintBucket {
         HintBucket {
-            slots: [(0, Hash([0; 32])); 4],
+            tags: [0; BLOB_HINT_WAYS_COUNT],
+            keys: [EMPTY_HINT; BLOB_HINT_WAYS_COUNT],
             next: 0,
         }
+    }
+}
+
+impl HintBucket {
+    fn place(&mut self, tag: u32, key: Hash) -> bool {
+        for (stored, found) in self.tags.iter().zip(self.keys.iter_mut()) {
+            if *stored == tag && *found != EMPTY_HINT {
+                *found = key;
+                return false;
+            }
+        }
+        let slot = usize::from(self.next) % BLOB_HINT_WAYS_COUNT;
+        let filled = self.keys[slot] == EMPTY_HINT;
+        self.tags[slot] = tag;
+        self.keys[slot] = key;
+        self.next = self.next.wrapping_add(1);
+        filled
     }
 }
 
 #[derive(Default)]
 struct HintShard {
     buckets: Vec<HintBucket>,
+    filled: usize,
 }
 
 impl HintShard {
@@ -171,30 +198,53 @@ impl HintShard {
         if self.buckets.is_empty() {
             return None;
         }
-        let bucket = &self.buckets[((anchor >> 4) as usize) & (BLOB_HINTS_BUCKETS_PER_SHARD - 1)];
-        for (stored, hash) in bucket.slots {
-            if stored == anchor {
-                return Some(hash);
+        let tag = hint_tag(anchor);
+        let bucket = &self.buckets[tag as usize & (self.buckets.len() - 1)];
+        for (stored, key) in bucket.tags.iter().zip(&bucket.keys) {
+            if *stored == tag && *key != EMPTY_HINT {
+                return Some(*key);
             }
         }
         None
     }
 
     fn insert(&mut self, anchor: u64, key: Hash) {
+        assert_ne!(key, EMPTY_HINT);
         if self.buckets.is_empty() {
-            self.buckets = vec![HintBucket::default(); BLOB_HINTS_BUCKETS_PER_SHARD];
+            self.buckets = vec![HintBucket::default(); BLOB_HINTS_BUCKETS_FIRST];
         }
-        let bucket = &mut self.buckets[((anchor >> 4) as usize) & (BLOB_HINTS_BUCKETS_PER_SHARD - 1)];
-        for (stored, hash) in &mut bucket.slots {
-            if *stored == anchor {
-                *hash = key;
-                return;
+        let slots = self.buckets.len() * BLOB_HINT_WAYS_COUNT;
+        if self.filled * 2 >= slots && self.buckets.len() < BLOB_HINTS_BUCKETS_PER_SHARD_MAX {
+            self.grow();
+        }
+        let tag = hint_tag(anchor);
+        let mask = self.buckets.len() - 1;
+        if self.buckets[tag as usize & mask].place(tag, key) {
+            self.filled += 1;
+        }
+        assert!(self.filled <= self.buckets.len() * BLOB_HINT_WAYS_COUNT);
+    }
+
+    fn grow(&mut self) {
+        let doubled = vec![HintBucket::default(); self.buckets.len() * 2];
+        let old = std::mem::replace(&mut self.buckets, doubled);
+        assert!(self.buckets.len().is_power_of_two() && self.buckets.len() <= BLOB_HINTS_BUCKETS_PER_SHARD_MAX);
+        let mask = self.buckets.len() - 1;
+        self.filled = 0;
+        for bucket in &old {
+            for way in 0..BLOB_HINT_WAYS_COUNT {
+                let slot = (usize::from(bucket.next) + way) % BLOB_HINT_WAYS_COUNT;
+                let (tag, key) = (bucket.tags[slot], bucket.keys[slot]);
+                if key != EMPTY_HINT && self.buckets[tag as usize & mask].place(tag, key) {
+                    self.filled += 1;
+                }
             }
         }
-        let slot = usize::from(bucket.next & 3);
-        bucket.slots[slot] = (anchor, key);
-        bucket.next = bucket.next.wrapping_add(1);
     }
+}
+
+fn hint_tag(anchor: u64) -> u32 {
+    (anchor >> BLOB_HINTS_SHARD_BITS) as u32
 }
 
 fn anchor_hash(bytes: &[u8]) -> u64 {
