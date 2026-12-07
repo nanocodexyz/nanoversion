@@ -1,6 +1,6 @@
 use crate::bits::{BitReader, BitWriter};
 use crate::codec::DecodeError;
-use crate::dictionary::{DICTIONARY_ID_BYTES, Dictionary};
+use crate::dictionary::{DICTIONARY_ID_BYTES, Dictionary, TOKEN_CURSOR_START, TokenCursor, TokenTable};
 use crate::frame::{read_varint, write_varint};
 use crate::huffman::{CODE_BITS_MAX, Code, Table, code_lengths, lengths_cost_bits, read_lengths, write_lengths};
 use crate::lz::{MATCH_BYTES_MIN, Matcher, Prefix, Sequence, delta_parse_into, with_scratch};
@@ -387,25 +387,30 @@ pub fn compress(input: &[u8], context: &Context) -> Compressed {
             return compressed;
         }
     }
-    let mut token_candidate: Option<Vec<u8>> = None;
+    let mut token_candidate: Option<(&TokenTable, TokenCursor, BitWriter)> = None;
     if context.base.is_empty()
         && input.len() <= BLOCK_BYTES_MAX
+        && context.canary == Canary::None
         && let Some(dictionary) = context.dictionary
         && let Some(token_table) = &dictionary.token_table
     {
-        let mut writer = BitWriter::new(Vec::with_capacity(input.len() / 2 + 16));
+        let fast_bytes_max = input.len() / TOKEN_FAST_RATIO;
+        let mut writer = BitWriter::new(Vec::with_capacity(fast_bytes_max + 16));
         writer.bits(1, 1);
         writer.bits(BLOCK_SPECIAL, 2);
         writer.bits((input.len() - 1) as u32, BLOCK_BYTES_BITS);
-        token_table.encode_into(input, &mut writer);
-        let stream = writer.finish();
-        if context.canary == Canary::None && stream.len() * TOKEN_FAST_RATIO <= input.len() {
-            return Compressed {
-                stream,
-                uses_dictionary: true,
-            };
+        let mut cursor = TOKEN_CURSOR_START;
+        if token_table.encode_into(input, &mut cursor, &mut writer, fast_bytes_max) {
+            let stream = writer.finish();
+            if stream.len() <= fast_bytes_max {
+                return Compressed {
+                    stream,
+                    uses_dictionary: true,
+                };
+            }
+            writer = BitWriter::new(stream);
         }
-        token_candidate = Some(stream);
+        token_candidate = Some((token_table, cursor, writer));
     }
     let lz = with_scratch(|scratch| {
         scratch.local.clear();
@@ -451,14 +456,18 @@ pub fn compress(input: &[u8], context: &Context) -> Compressed {
             uses_dictionary,
         }
     });
-    if let Some(stream) = token_candidate {
+    if let Some((token_table, mut cursor, mut writer)) = token_candidate {
         let lz_cost = lz.stream.len() + if lz.uses_dictionary { DICTIONARY_ID_BYTES } else { 0 };
-        let token_cost = stream.len() + DICTIONARY_ID_BYTES;
-        if token_cost <= lz_cost && context.canary == Canary::None {
-            return Compressed {
-                stream,
-                uses_dictionary: true,
-            };
+        if let Some(token_bytes_max) = lz_cost.checked_sub(DICTIONARY_ID_BYTES)
+            && token_table.encode_into(input, &mut cursor, &mut writer, token_bytes_max)
+        {
+            let stream = writer.finish();
+            if stream.len() <= token_bytes_max {
+                return Compressed {
+                    stream,
+                    uses_dictionary: true,
+                };
+            }
         }
     }
     lz

@@ -34,6 +34,17 @@ struct TokenEntry {
     ends_newline: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TokenCursor {
+    pub position: usize,
+    pub at_line_start: bool,
+}
+
+pub const TOKEN_CURSOR_START: TokenCursor = TokenCursor {
+    position: 0,
+    at_line_start: true,
+};
+
 #[derive(Debug, Clone)]
 pub struct TokenTable {
     pub tokens: Vec<Vec<u8>>,
@@ -146,11 +157,17 @@ impl TokenTable {
     }
 
     #[inline]
-    pub fn encode_into(&self, input: &[u8], writer: &mut BitWriter) {
+    pub fn encode_into(&self, input: &[u8], cursor: &mut TokenCursor, writer: &mut BitWriter, stream_bytes_max: usize) -> bool {
+        assert!(cursor.position <= input.len());
         let len = input.len();
-        let mut position = 0usize;
-        let mut at_line_start = true;
+        let mut position = cursor.position;
+        let mut at_line_start = cursor.at_line_start;
         while position + 1 < len {
+            if writer.out.len() > stream_bytes_max {
+                cursor.position = position;
+                cursor.at_line_start = at_line_start;
+                return false;
+            }
             let active = if at_line_start { &self.line_start_code } else { &self.code };
             match match_token(&self.buckets, &self.entries, input, position) {
                 Some(entry) => {
@@ -170,6 +187,9 @@ impl TokenTable {
             let active = if at_line_start { &self.line_start_code } else { &self.code };
             self.put_literal(active, writer, input[position]);
         }
+        cursor.position = len;
+        cursor.at_line_start = false;
+        true
     }
 
     pub fn decode_into(&self, reader: &mut BitReader, out: &mut Vec<u8>, end: usize) -> Result<(), DecodeError> {
