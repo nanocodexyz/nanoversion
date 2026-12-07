@@ -1634,4 +1634,4 @@ async function main(): Promise<void> {
 }
 
 if (isMainThread) await main();
-else await driverMain();
+else void driverMain();
