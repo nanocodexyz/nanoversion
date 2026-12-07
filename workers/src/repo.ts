@@ -44,7 +44,9 @@ export const WS_LANE_HEADER = "x-nv-ws-lane";
 export const WS_HINT_HEADER = "x-nv-ws-hint";
 export const WS_INFLIGHT_MAX = 8192;
 export const WS_INFLIGHT_BYTES_MAX = 16 * 1024 * 1024;
-export const SEED_KEY_SUFFIX = "/seed";
+export const SEED_KEY_SUFFIX = "/seed-bundle";
+export const SEED_INLINE_BYTES_MAX = 8 * 1024 * 1024;
+export const SEED_CACHE_BYTES_MAX = 32 * 1024 * 1024;
 export const SEED_RECHECK_MS = 1000;
 
 const RECORD_OVERHEAD_BYTES = RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES;
@@ -52,6 +54,7 @@ const RECORD_OVERHEAD_BYTES = RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES;
 interface SeedManifest {
   key: string;
   index: EncodedIndex;
+  pack: Uint8Array | null;
 }
 
 interface PackSlice {
@@ -61,16 +64,46 @@ interface PackSlice {
 }
 
 const seedManifests = new Map<string, SeedManifest>();
+const seedLoads = new Map<string, Promise<SeedManifest | null>>();
+let seedCacheBytes = 0;
+
+function seedBytes(manifest: SeedManifest): number {
+  return manifest.index.fingerprints.length + manifest.index.entries.length + (manifest.pack?.length ?? 0);
+}
+
+function forgetSeed(repo: string): void {
+  const known = seedManifests.get(repo);
+  if (known === undefined) return;
+  seedManifests.delete(repo);
+  seedCacheBytes -= seedBytes(known);
+}
+
+function keepSeed(repo: string, manifest: SeedManifest): void {
+  forgetSeed(repo);
+  const bytes = seedBytes(manifest);
+  if (bytes > SEED_CACHE_BYTES_MAX) return;
+  for (const oldest of seedManifests.keys()) {
+    if (seedCacheBytes + bytes <= SEED_CACHE_BYTES_MAX) break;
+    forgetSeed(oldest);
+  }
+  seedManifests.set(repo, manifest);
+  seedCacheBytes += bytes;
+}
 
 function encodeSeed(manifest: SeedManifest): Uint8Array {
   const key = encoder.encode(manifest.key);
-  const out = new Uint8Array(8 + key.length + manifest.index.fingerprints.length + manifest.index.entries.length);
+  const fingerprints = manifest.index.fingerprints;
+  const entries = manifest.index.entries;
+  const pack = manifest.pack ?? new Uint8Array(0);
+  const out = new Uint8Array(12 + key.length + fingerprints.length + entries.length + pack.length);
   const view = new DataView(out.buffer);
   view.setUint32(0, key.length, true);
   out.set(key, 4);
-  view.setUint32(4 + key.length, manifest.index.fingerprints.length, true);
-  out.set(manifest.index.fingerprints, 8 + key.length);
-  out.set(manifest.index.entries, 8 + key.length + manifest.index.fingerprints.length);
+  view.setUint32(4 + key.length, fingerprints.length, true);
+  view.setUint32(8 + key.length, entries.length, true);
+  out.set(fingerprints, 12 + key.length);
+  out.set(entries, 12 + key.length + fingerprints.length);
+  out.set(pack, 12 + key.length + fingerprints.length + entries.length);
   return out;
 }
 
@@ -79,13 +112,18 @@ function decodeSeed(bytes: Uint8Array): SeedManifest {
   const keyLength = view.getUint32(0, true);
   const key = decoder.decode(bytes.subarray(4, 4 + keyLength));
   const fingerprintsLength = view.getUint32(4 + keyLength, true);
-  const fingerprintsStart = 8 + keyLength;
+  const entriesLength = view.getUint32(8 + keyLength, true);
+  const fingerprintsStart = 12 + keyLength;
+  const entriesStart = fingerprintsStart + fingerprintsLength;
+  const packStart = entriesStart + entriesLength;
+  if (packStart > bytes.length) throw new Error("seed bundle truncated");
   return {
     key,
     index: {
-      fingerprints: bytes.slice(fingerprintsStart, fingerprintsStart + fingerprintsLength),
-      entries: bytes.slice(fingerprintsStart + fingerprintsLength),
+      fingerprints: bytes.slice(fingerprintsStart, entriesStart),
+      entries: bytes.slice(entriesStart, packStart),
     },
+    pack: packStart < bytes.length ? bytes.slice(packStart) : null,
   };
 }
 
@@ -296,10 +334,9 @@ export class RepoObject extends DurableObject<Env> {
   private wsFlushing = false;
   private wsInflight = 0;
   private wsInflightBytes = 0;
-  private seedLoad: Promise<SeedManifest | null> | null = null;
   private seedCheckedMs = -SEED_RECHECK_MS;
   readonly rpcs = { write: 0, writeBatch: 0, wsWrite: 0, land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
-  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0, seedPublishes: 0, seedReads: 0, seedHits: 0 };
+  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0, seedPublishes: 0, seedLoads: 0, seedReads: 0, seedHits: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
@@ -367,6 +404,7 @@ export class RepoObject extends DurableObject<Env> {
       this.counts.sqliteRows++;
     }
     this.repo = repo;
+    if (scope.lanes > 1 && scope.hint !== scope.lane) void this.seedManifest();
     const cache = new ObjectCache(Number(this.env.REPO_CACHE_BYTES_MAX));
     for (const object of this.warmed) cache.set(object.id, object.bytes);
     this.warmed = [];
@@ -649,7 +687,7 @@ export class RepoObject extends DurableObject<Env> {
       const entries: PackEntry[] = direct.map((object, position) => ({ id: object.id, offset: offsets[position], length: object.bytes.length }));
       const published = await this.putPack(bytes, entries);
       this.counts.directPacks++;
-      if (seeding) await this.publishSeed(published);
+      if (seeding) await this.publishSeed({ ...published, pack: bytes.length <= SEED_INLINE_BYTES_MAX ? bytes : null });
     }
     const encoded = chunks.map((chunk) => {
       const { bytes, offsets } = encodePack(chunk);
@@ -695,7 +733,7 @@ export class RepoObject extends DurableObject<Env> {
     }
   }
 
-  private async putPack(bytes: Uint8Array, entries: PackEntry[]): Promise<SeedManifest> {
+  private async putPack(bytes: Uint8Array, entries: PackEntry[]): Promise<{ key: string; index: EncodedIndex }> {
     const key = this.repo + "/packs/" + crypto.randomUUID();
     await withRetry(R2_RETRY_MAX, R2_RETRY_BASE_MS, () => this.env.OBJECTS.put(key, bytes));
     return { key, index: this.indexPack(key, entries) };
@@ -704,7 +742,7 @@ export class RepoObject extends DurableObject<Env> {
   private async publishSeed(manifest: SeedManifest): Promise<void> {
     try {
       await withRetry(R2_RETRY_MAX, R2_RETRY_BASE_MS, () => this.env.OBJECTS.put(this.repo + SEED_KEY_SUFFIX, encodeSeed(manifest)));
-      seedManifests.set(this.repo, manifest);
+      keepSeed(this.repo, manifest);
       this.counts.seedPublishes++;
     } catch (error) {
       console.error("publishing the seed index failed: " + String(error));
@@ -712,26 +750,29 @@ export class RepoObject extends DurableObject<Env> {
   }
 
   private seedManifest(): Promise<SeedManifest | null> {
-    const known = seedManifests.get(this.repo);
-    if (known !== undefined) return Promise.resolve(known);
-    if (this.seedLoad !== null) return this.seedLoad;
-    if (Date.now() - this.seedCheckedMs < SEED_RECHECK_MS) return Promise.resolve(null);
     const repo = this.repo;
+    const known = seedManifests.get(repo);
+    if (known !== undefined) return Promise.resolve(known);
+    const loading = seedLoads.get(repo);
+    if (loading !== undefined) return loading;
+    if (Date.now() - this.seedCheckedMs < SEED_RECHECK_MS) return Promise.resolve(null);
+    const bucket = this.env.OBJECTS;
     const load = (async (): Promise<SeedManifest | null> => {
       try {
-        const object = await withRetry(R2_RETRY_MAX, R2_RETRY_BASE_MS, () => this.env.OBJECTS.get(repo + SEED_KEY_SUFFIX));
+        const object = await withRetry(R2_RETRY_MAX, R2_RETRY_BASE_MS, () => bucket.get(repo + SEED_KEY_SUFFIX));
+        this.counts.seedLoads++;
         if (object === null) return null;
         const manifest = decodeSeed(new Uint8Array(await object.arrayBuffer()));
-        seedManifests.set(repo, manifest);
+        keepSeed(repo, manifest);
         return manifest;
       } catch {
         return null;
       } finally {
         this.seedCheckedMs = Date.now();
-        this.seedLoad = null;
+        seedLoads.delete(repo);
       }
     })();
-    this.seedLoad = load;
+    seedLoads.set(repo, load);
     return load;
   }
 
@@ -746,10 +787,19 @@ export class RepoObject extends DurableObject<Env> {
     this.counts.seedReads++;
     if (slices.length === 0) return [];
     const found: [string, Uint8Array][] = [];
+    const pack = manifest.pack;
+    if (pack !== null) {
+      for (const slice of slices) {
+        if (slice.offset + slice.length > pack.length) throw new Error("seed slice past the seed pack");
+        found.push([slice.id, pack.subarray(slice.offset, slice.offset + slice.length)]);
+      }
+      this.counts.seedHits += found.length;
+      return found;
+    }
     try {
       await this.readRanges(new Map([[manifest.key, slices]]), found);
     } catch {
-      if (seedManifests.get(this.repo) === manifest) seedManifests.delete(this.repo);
+      if (seedManifests.get(this.repo) === manifest) forgetSeed(this.repo);
       return [];
     }
     this.counts.seedHits += found.length;
