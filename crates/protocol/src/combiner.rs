@@ -1,6 +1,7 @@
 use crate::behind::{WriteBehind, Writers};
 use nanoversion_core::combine::{LandSnapshot, LiveTrees, fast_prepare};
 use nanoversion_core::derived::DERIVED_ROOT_TREE;
+use nanoversion_core::store::enter_put_batch;
 use nanoversion_core::{
     Changeset, Hash, LandLog, LandOutcome, Namespace, ObjectStore, Prepare, Prepared, RefStore, Refusal, Repo, StoreError,
 };
@@ -12,7 +13,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const TREE_PERSIST_WAIT_MS_MAX: u64 = 5000;
+const TREE_CHECKPOINT_WAIT_MS_MAX: u64 = 1000;
 const TREE_PERSIST_WAIT_RATIO: u32 = 4;
+const TREE_CHECKPOINT_ROOTS_MAX: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CombinerConfig {
@@ -22,6 +25,7 @@ pub struct CombinerConfig {
     pub writers_count: u64,
     pub writer_queue_puts_max: u64,
     pub history_tree_cache_entries_max: u64,
+    pub capture_trees: bool,
 }
 
 impl CombinerConfig {
@@ -33,6 +37,7 @@ impl CombinerConfig {
             writers_count: 0,
             writer_queue_puts_max: 1 << 16,
             history_tree_cache_entries_max: 1 << 16,
+            capture_trees: true,
         }
     }
 }
@@ -270,6 +275,11 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
         self.view().read_file(changeset, path)
     }
 
+    pub fn share_trees(&mut self) {
+        assert!(self.lanes.lock().expect("combiner lanes lock").is_empty());
+        self.config.capture_trees = false;
+    }
+
     pub fn live_trees_count(&self) -> (u64, u64) {
         self.live_trees.len()
     }
@@ -449,6 +459,7 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
                 live_trees: Arc::clone(&self.live_trees),
                 queue: Arc::clone(&self.tree_queue),
                 lane: self.live_trees.lane(),
+                capture: self.config.capture_trees,
             })
         } else {
             None
@@ -473,7 +484,8 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
         let repo = Arc::clone(&self.repo);
         let queue = Arc::clone(&self.tree_queue);
         let live_trees = Arc::clone(&self.live_trees);
-        *thread = Some(spawn("trees".to_string(), move || run_trees(&repo, &queue, &live_trees))?);
+        let capture = self.config.capture_trees;
+        *thread = Some(spawn("trees".to_string(), move || run_trees(&repo, &queue, &live_trees, capture))?);
         Ok(())
     }
 
@@ -499,38 +511,100 @@ fn spawn(name: String, body: impl FnOnce() + Send + 'static) -> Result<JoinHandl
     })
 }
 
-fn run_trees<S: ObjectStore + RefStore>(repo: &Repo<S>, queue: &TreeQueue, live_trees: &LiveTrees) {
+fn run_trees<S: ObjectStore + RefStore>(repo: &Repo<S>, queue: &TreeQueue, live_trees: &LiveTrees, capture: bool) {
     let mut wait = Duration::ZERO;
-    let wait_max = Duration::from_millis(TREE_PERSIST_WAIT_MS_MAX);
+    let wait_max = Duration::from_millis(if capture {
+        TREE_CHECKPOINT_WAIT_MS_MAX
+    } else {
+        TREE_PERSIST_WAIT_MS_MAX
+    });
+    let mut persisted: BTreeMap<u64, (Option<Hash>, u64)> = BTreeMap::new();
     while let Some(lanes) = queue.take(wait) {
         let started = Instant::now();
-        let roots: Vec<(Namespace, Hash, &[u8])> = lanes
-            .values()
-            .flat_map(|(roots, _)| {
-                roots
-                    .iter()
-                    .map(|(top, root)| (Namespace::Derived(DERIVED_ROOT_TREE), *top, &root.0[..]))
-            })
-            .collect();
-        match repo.store.put_many(&roots) {
-            Ok(()) => {
-                for (lane, (_, seq)) in &lanes {
-                    live_trees.evict_through(*lane, *seq);
+        if capture {
+            match checkpoint(repo, live_trees, &lanes, &persisted) {
+                Ok(done) => {
+                    for (lane, root, seq) in done {
+                        let kept = root.or(persisted.get(&lane).and_then(|(root, _)| *root));
+                        if let Some((_, previous_seq)) = persisted.insert(lane, (kept, seq)) {
+                            live_trees.evict_through(lane, previous_seq);
+                        }
+                    }
                 }
+                Err(_) => queue.restore(lanes),
             }
-            Err(_) => {
-                drop(roots);
-                queue.restore(lanes);
+        } else {
+            let roots: Vec<(Namespace, Hash, &[u8])> = lanes
+                .values()
+                .flat_map(|(roots, _)| {
+                    roots
+                        .iter()
+                        .map(|(top, root)| (Namespace::Derived(DERIVED_ROOT_TREE), *top, &root.0[..]))
+                })
+                .collect();
+            match repo.store.put_many(&roots) {
+                Ok(()) => {
+                    for (lane, (_, seq)) in &lanes {
+                        live_trees.evict_through(*lane, *seq);
+                    }
+                }
+                Err(_) => {
+                    drop(roots);
+                    queue.restore(lanes);
+                }
             }
         }
         wait = started.elapsed().saturating_mul(TREE_PERSIST_WAIT_RATIO).min(wait_max);
     }
 }
 
+type Checkpointed = Vec<(u64, Option<Hash>, u64)>;
+
+fn checkpoint<S: ObjectStore + RefStore>(
+    repo: &Repo<S>,
+    live_trees: &LiveTrees,
+    lanes: &BTreeMap<u64, LaneRoots>,
+    persisted: &BTreeMap<u64, (Option<Hash>, u64)>,
+) -> Result<Checkpointed, Refusal> {
+    let mut trees = Vec::new();
+    let mut roots: Vec<(Namespace, Hash, [u8; 32])> = Vec::new();
+    let mut done: Checkpointed = Vec::with_capacity(lanes.len());
+    for (lane, (tops, seq)) in lanes {
+        if tops.is_empty() {
+            continue;
+        }
+        let stride = tops.len().div_ceil(TREE_CHECKPOINT_ROOTS_MAX);
+        let mut previous = persisted.get(lane).and_then(|(root, _)| *root);
+        let mut advanced = None;
+        for &(top, root) in tops.iter().rev().step_by(stride).collect::<Vec<_>>().iter().rev() {
+            if let Some(found) = repo.live_unpersisted(live_trees, root, previous)? {
+                trees.extend(found);
+                roots.push((Namespace::Derived(DERIVED_ROOT_TREE), *top, root.0));
+                previous = Some(*root);
+                advanced = Some(*root);
+            }
+        }
+        done.push((*lane, advanced, *seq));
+    }
+    {
+        let _batch = enter_put_batch();
+        for (key, bytes, base) in &trees {
+            match base {
+                Some(base) if base != key => repo.store.put_delta(Namespace::Tree, key, bytes, base)?,
+                _ => repo.store.put(Namespace::Tree, key, bytes)?,
+            }
+        }
+    }
+    let pointers: Vec<(Namespace, Hash, &[u8])> = roots.iter().map(|(namespace, top, root)| (*namespace, *top, &root[..])).collect();
+    repo.store.put_many(&pointers)?;
+    Ok(done)
+}
+
 struct DeferredTrees {
     live_trees: Arc<LiveTrees>,
     queue: Arc<TreeQueue>,
     lane: u64,
+    capture: bool,
 }
 
 fn run_lane<S: ObjectStore + RefStore>(
@@ -549,6 +623,7 @@ fn run_lane<S: ObjectStore + RefStore>(
     }
     if let Some(deferred) = &deferred {
         log.set_defer_trees(true, Arc::clone(&deferred.live_trees), deferred.lane);
+        log.set_capture_trees(deferred.capture);
     }
     let mut waiting: Vec<((Landed, Staged), Prepared)> = Vec::new();
     loop {
