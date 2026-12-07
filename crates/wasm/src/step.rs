@@ -4,6 +4,7 @@ use crate::pack::{PACK_PREFIX, pack, pack_target};
 use crate::round::{ROUND_PATH, decode_calls, encode_responses, round};
 use crate::shared::Shared;
 use crate::stack::Stacks;
+use crate::walk::walk;
 use crate::write::{COMMIT_PATH, commit_for_land, encode_committed};
 use nanoversion_core::cache::TreeCache;
 use nanoversion_core::codec::DecodeError;
@@ -190,6 +191,7 @@ impl<H: Host> Edge<H> {
             match decode_calls(&request.body, &config.limits) {
                 Ok(calls) => {
                     prefetch(overlay, calls.iter().flat_map(|call| hints(call, config)), config);
+                    walk(&service.repo, &calls, &config.limits);
                     if overlay.needs_count() > 0 {
                         return Outcome::Need(overlay.needs());
                     }

@@ -114,6 +114,7 @@ export class Combiner {
     batches: 0,
     batchMax: 0,
     rounds: 0,
+    chased: 0,
     fetched: 0,
     storeReads: 0,
     put: 0,
@@ -438,6 +439,7 @@ export class Combiner {
     this.totals.batches++;
     this.totals.batchMax = Math.max(this.totals.batchMax, calls);
     this.totals.rounds += context.counters.rounds;
+    this.totals.chased += context.counters.chased;
     this.totals.fetched += context.counters.fetched;
     this.totals.storeReads += context.counters.storeReads;
     this.totals.storeReadMs += context.counters.storeReadMs;

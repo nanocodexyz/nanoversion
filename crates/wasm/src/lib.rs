@@ -9,6 +9,7 @@ mod round;
 mod shared;
 mod stack;
 mod step;
+mod walk;
 mod write;
 
 pub use auth::{AUTH_KEYS_BYTES_MAX, AUTHORIZATION_BYTES_MAX, EdgeAuth, authorize_call, decode_edge_auth};
@@ -22,4 +23,5 @@ pub use step::{
     ADOPT_PATH, COMMITTED_HEADER, Call, EDGE_DECODED_CACHE_BYTES_MAX, EDGE_REPOS_MAX, Edge, Outcome, StepConfig, TRAIN_BYTES_PATH,
     TRAIN_PATH, step,
 };
+pub use walk::{WALK_TREES_MAX, walk};
 pub use write::{COMMIT_PATH, commit_for_land, encode_committed};

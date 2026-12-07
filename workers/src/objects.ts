@@ -126,6 +126,7 @@ export interface Counters {
   stepMs: number;
   steps: number;
   rounds: number;
+  chased: number;
   fetched: number;
   fetchedBytes: number;
   put: number;
@@ -134,7 +135,7 @@ export interface Counters {
 }
 
 export function counters(): Counters {
-  return { storeReads: 0, storeReadMs: 0, lookasides: 0, stepMs: 0, steps: 0, rounds: 0, fetched: 0, fetchedBytes: 0, put: 0, putBytes: 0, putMs: 0 };
+  return { storeReads: 0, storeReadMs: 0, lookasides: 0, stepMs: 0, steps: 0, rounds: 0, chased: 0, fetched: 0, fetchedBytes: 0, put: 0, putBytes: 0, putMs: 0 };
 }
 
 export async function parallel<T>(items: T[], workersMax: number, work: (item: T) => Promise<void>): Promise<void> {
