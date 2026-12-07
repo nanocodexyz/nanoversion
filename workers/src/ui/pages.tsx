@@ -5,7 +5,7 @@ import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, 
 import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF, FONT_HREF } from "./assets";
 import { CSS_SLOT, styled } from "./css";
 import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
-import { blameLinesHtml, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
+import { blameLinesHtml, changedLineSpan, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
 import { type HubSnapshot, type RepoRecord } from "./hub";
 import { LANES_MAX } from "../lanes";
 import { LIVE_PATH, type LandEvent, type Snapshot } from "./live";
@@ -38,6 +38,8 @@ const README_NAME = /^readme(\.(md|markdown|txt|rst))?$/i;
 const BLOB_RENDER_BYTES_MAX = 512 * 1024;
 const DIFF_FILE_BYTES_MAX = 512 * 1024;
 const DIFF_FILES_HIGHLIGHT_MAX = 40;
+const DIFF_FILE_LINES_MAX = 1500;
+const DIFF_PAGE_LINES_MAX = 2500;
 const BLOB_FETCH_PARALLEL = 12;
 const LOG_PAGE = 40;
 const TREE_PAGE = 500;
@@ -1005,7 +1007,7 @@ async function renderBlobContent(repo: Repo, id: string, path: string, file: Ext
 
 async function renderDiffFiles(repo: Repo, files: DiffFile[], view: "unified" | "split"): Promise<RenderedDiffFile[]> {
   const capped = files.slice(0, DIFF_FILES_HIGHLIGHT_MAX);
-  const rendered = await parallel(capped, BLOB_FETCH_PARALLEL, async (file): Promise<RenderedDiffFile> => {
+  const loaded = await parallel(capped, BLOB_FETCH_PARALLEL, async (file): Promise<RenderedDiffFile | { file: DiffFile; oldText: string; newText: string }> => {
     if (file.status === "mode") return { file, html: null, note: "Mode changed to " + file.kind + ".", lines: 1 };
     if (file.oldBytes > DIFF_FILE_BYTES_MAX || file.newBytes > DIFF_FILE_BYTES_MAX) {
       return { file, html: null, note: "Large file diff omitted (" + formatBytes(Math.max(file.oldBytes, file.newBytes)) + ").", lines: 2 };
@@ -1017,12 +1019,27 @@ async function renderDiffFiles(repo: Repo, files: DiffFile[], view: "unified" | 
     if ((oldBytes && isBinaryBytes(oldBytes)) || (newBytes && isBinaryBytes(newBytes))) {
       return { file, html: null, note: "Binary file changed.", lines: 2 };
     }
-    const oldText = oldBytes ? utf8.decode(oldBytes) : "";
-    const newText = newBytes ? utf8.decode(newBytes) : "";
-    const html = await renderDiffHtml({ name: file.path, contents: oldText }, { name: file.path, contents: newText }, view);
-    const lines = Math.max(oldText.split("\n").length, newText.split("\n").length);
-    return { file, html, note: null, lines };
+    return { file, oldText: oldBytes ? utf8.decode(oldBytes) : "", newText: newBytes ? utf8.decode(newBytes) : "" };
   });
+  const rendered: RenderedDiffFile[] = [];
+  let budget = DIFF_PAGE_LINES_MAX;
+  for (const item of loaded) {
+    if (!("oldText" in item)) {
+      rendered.push(item);
+      continue;
+    }
+    const { file, oldText, newText } = item;
+    const lines = Math.max(oldText.split("\n").length, newText.split("\n").length);
+    const changed = changedLineSpan(oldText, newText);
+    if (changed > DIFF_FILE_LINES_MAX) {
+      rendered.push({ file, html: null, note: "Diff too large to display inline (" + plural(changed, "changed line") + ").", lines: 2 });
+    } else if (changed > budget) {
+      rendered.push({ file, html: null, note: "Diff omitted: this page already shows " + DIFF_PAGE_LINES_MAX + " changed lines.", lines: 2 });
+    } else {
+      budget -= changed;
+      rendered.push({ file, html: await renderDiffHtml({ name: file.path, contents: oldText }, { name: file.path, contents: newText }, view), note: null, lines });
+    }
+  }
   for (const file of files.slice(DIFF_FILES_HIGHLIGHT_MAX)) {
     rendered.push({ file, html: null, note: "Diff omitted beyond first " + DIFF_FILES_HIGHLIGHT_MAX + " files.", lines: 1 });
   }

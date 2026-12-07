@@ -53,6 +53,18 @@ export function withinHighlightBounds(bytes: Uint8Array): boolean {
   return true;
 }
 
+export function changedLineSpan(oldText: string, newText: string): number {
+  if (oldText === newText) return 0;
+  const a = oldText.split("\n");
+  const b = newText.split("\n");
+  const most = Math.min(a.length, b.length);
+  let head = 0;
+  while (head < most && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < most - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  return a.length + b.length - 2 * (head + tail);
+}
+
 function clipPlainLines(bytes: Uint8Array): { text: string; shown: number } {
   const head = bytes.subarray(0, Math.min(bytes.length, HIGHLIGHT_BYTES_MAX));
   const text = PLAIN_DECODER.decode(head);
