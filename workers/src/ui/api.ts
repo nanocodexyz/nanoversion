@@ -1,5 +1,6 @@
 import { type HubSnapshot, type RepoRecord } from "./hub";
-import { type ChangesetJson, type EntryJson, type FileKind, decodeBlame, decodeChangeset, decodeHash, decodeHashes, decodeOptionHash, decodeRefs, decodeTree } from "./wire";
+import { BINARY_TYPE } from "../codec";
+import { type ChangesetJson, type EntryJson, type FileKind, type WriteEditInput, decodeBlame, decodeBool, decodeChangeset, decodeHash, decodeHashes, decodeLand, decodeOptionHash, decodeRefs, decodeTree, decodeWriteResult, encodeCas, encodeMergeRequest, encodeWriteRequest } from "./wire";
 
 export interface UiEnv {
   REPOS: DurableObjectNamespace<import("../repo").RepoObject>;
@@ -33,6 +34,9 @@ const LADDER_PROBES_MAX = 4096;
 const ROUNDS_FULL = /rounds_max/;
 const LOG_EDGE_STEPS_MAX = 8;
 const EDGE_PROTO_TARGET = /^\/v1\/(history|blame)\/[0-9a-f]{64}\//;
+const WRITE_JSON_BYTES_MAX = 16 * 1024 * 1024;
+const WRITE_FILES_MAX = 4096;
+const textEncoder = new TextEncoder();
 
 export interface Summary {
   id: string;
@@ -170,6 +174,19 @@ export class Repo {
     return bytes;
   }
 
+  async postProto(target: string, body: Uint8Array): Promise<Uint8Array> {
+    const headers: Record<string, string> = { "content-type": BINARY_TYPE };
+    if (this.authorization !== null) headers.authorization = this.authorization;
+    const response = await this.inner(new Request(this.origin + "/" + this.name + target, { method: "POST", headers, body }));
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (response.status !== 200) {
+      const message = new TextDecoder().decode(bytes.subarray(0, 512)).replace(/[\x00-\x1f\x7f-\x9f\ufffd]+/g, " ").trim();
+      const status = response.status >= 400 && response.status < 600 ? response.status : 502;
+      throw new ApiError(status, message || "status " + response.status);
+    }
+    return bytes;
+  }
+
   private probes = 0;
 
   async ladder<T>(id: string, probe: (changeset: string) => Promise<T>): Promise<T> {
@@ -263,6 +280,17 @@ function limitOf(url: URL, fallback: number, max: number): number {
 }
 
 export async function handleUi(request: Request, env: UiEnv, context: ExecutionContext, inner: Inner): Promise<Response> {
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "content-type, authorization",
+        "access-control-max-age": "86400",
+      },
+    });
+  }
   const url = new URL(request.url);
   const parts = url.pathname.split("/").slice(2);
   try {
@@ -282,8 +310,12 @@ export async function handleUi(request: Request, env: UiEnv, context: ExecutionC
     if (endpoint === "refs") return json({ refs: decodeRefs(await repo.proto("/v1/refs")) }, FRESH);
     if (endpoint === "ref") {
       const name = rest.join("/");
+      if (request.method === "POST") return await setRefJson(request, repo, name);
+      if (request.method !== "GET") throw new ApiError(405, "GET or POST only");
       return json({ name, id: decodeOptionHash(await repo.proto("/v1/ref/" + encodeURIComponent(name))) }, FRESH);
     }
+    if (request.method === "POST" && endpoint === "write" && rest.length === 0) return await writeJson(request, repo);
+    if (request.method === "POST" && endpoint === "merge" && rest.length === 0) return await mergeJson(request, repo);
     if (request.method !== "GET") throw new ApiError(405, "GET only");
     if (endpoint === "raw") return await raw(request, context, repo, hex(rest[0]), rest.slice(1).join("/"));
     return await immutable(request, context, () => cached(repo, endpoint, rest, url));
@@ -579,4 +611,128 @@ export async function lookupRepoPresence(env: UiEnv, repoName: string): Promise<
 async function repos(env: UiEnv): Promise<Response> {
   const snapshot = await hubSnapshot(env);
   return json({ repos: snapshot.repos }, FRESH);
+}
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const raw = new Uint8Array(await request.arrayBuffer());
+  if (raw.byteLength > WRITE_JSON_BYTES_MAX) throw new ApiError(413, "request body exceeds limit");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder("utf-8").decode(raw));
+  } catch {
+    throw new ApiError(400, "invalid json body");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new ApiError(400, "want a json object");
+  return parsed as Record<string, unknown>;
+}
+
+function decodeBase64(encoded: string): Uint8Array {
+  let binary: string;
+  try {
+    binary = atob(encoded);
+  } catch {
+    throw new ApiError(400, "invalid base64 content");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+function parseKind(value: unknown): FileKind {
+  if (value === undefined || value === "file") return "file";
+  if (value === "exec" || value === "link") return value;
+  throw new ApiError(400, "file kind must be file, exec or link");
+}
+
+function parseEdits(raw: unknown): WriteEditInput[] {
+  if (!Array.isArray(raw)) throw new ApiError(400, "files must be an array");
+  if (raw.length > WRITE_FILES_MAX) throw new ApiError(413, "too many files in one write");
+  return raw.map((item) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) throw new ApiError(400, "file entry must be an object");
+    const entry = item as Record<string, unknown>;
+    const path = entry.path;
+    if (typeof path !== "string" || path.length === 0) throw new ApiError(400, "file path must be a non-empty string");
+    if (entry.delete === true) return { path, content: null };
+    const kind = parseKind(entry.kind);
+    if (typeof entry.text === "string") return { path, content: { kind, bytes: textEncoder.encode(entry.text) } };
+    if (typeof entry.base64 === "string") return { path, content: { kind, bytes: decodeBase64(entry.base64) } };
+    throw new ApiError(400, "file " + path + " needs text, base64 or delete: true");
+  });
+}
+
+async function resolveRev(repo: Repo, value: string, label: string): Promise<string> {
+  if (HEX.test(value)) return value;
+  const resolved = await repo.ref(value);
+  if (resolved === null) throw new ApiError(404, label + " ref " + value + " not found");
+  return resolved;
+}
+
+async function writeJson(request: Request, repo: Repo): Promise<Response> {
+  const body = await readJsonBody(request);
+  const message = body.message;
+  if (typeof message !== "string" || message.trim().length === 0) throw new ApiError(400, "message must be a non-empty string");
+  const author = typeof body.author === "string" && body.author.trim().length > 0 ? body.author.trim() : "agent";
+  const timeMs = typeof body.time === "number" && Number.isFinite(body.time) && body.time >= 0 ? Math.trunc(body.time) : Date.now();
+  let land: string | null;
+  if (body.ref === undefined) land = "main";
+  else if (body.ref === null) land = null;
+  else if (typeof body.ref === "string" && body.ref.length > 0) land = body.ref;
+  else throw new ApiError(400, "ref must be a non-empty string or null");
+  const base = body.base === undefined ? null : typeof body.base === "string" && body.base.length > 0 ? body.base : null;
+  if (body.base !== undefined && base === null) throw new ApiError(400, "base must be a non-empty ref name");
+  let parent: string | null;
+  if (body.parent === null) {
+    parent = null;
+  } else if (typeof body.parent === "string") {
+    parent = hex(body.parent);
+  } else if (body.parent === undefined) {
+    const current = land === null ? null : await repo.ref(land);
+    if (current !== null) parent = current;
+    else if (base !== null) parent = await resolveRev(repo, base, "base");
+    else parent = null;
+  } else {
+    throw new ApiError(400, "parent must be a 64-hex hash or null");
+  }
+  const edits = parseEdits(body.files);
+  const encoded = encodeWriteRequest({ parent, author, message, timeMs, edits, land });
+  const answered = await repo.postProto("/v1/write", encoded);
+  const result = decodeWriteResult(answered);
+  const id = result.landed?.id ?? result.changeset;
+  return json({ repo: repo.name, ref: land, changeset: id, landed: result.landed, url: repo.origin + "/" + repo.name + "/changeset/" + id }, FRESH);
+}
+
+async function mergeJson(request: Request, repo: Repo): Promise<Response> {
+  const body = await readJsonBody(request);
+  if (typeof body.ours !== "string" || body.ours.length === 0) throw new ApiError(400, "ours must be a ref name or 64-hex changeset id");
+  if (typeof body.theirs !== "string" || body.theirs.length === 0) throw new ApiError(400, "theirs must be a ref name or 64-hex changeset id");
+  const author = typeof body.author === "string" && body.author.trim().length > 0 ? body.author.trim() : "agent";
+  const message = typeof body.message === "string" && body.message.trim().length > 0 ? body.message : "merge " + body.theirs + " into " + body.ours;
+  const timeMs = typeof body.time === "number" && Number.isFinite(body.time) && body.time >= 0 ? Math.trunc(body.time) : Date.now();
+  let land: string | null;
+  if (body.land === undefined) land = HEX.test(body.ours) ? null : body.ours;
+  else if (body.land === null) land = null;
+  else if (typeof body.land === "string" && body.land.length > 0) land = body.land;
+  else throw new ApiError(400, "land must be a non-empty ref name or null");
+  const [oursId, theirsId] = await Promise.all([resolveRev(repo, body.ours, "ours"), resolveRev(repo, body.theirs, "theirs")]);
+  const merged = decodeHash(await repo.postProto("/v1/merge", encodeMergeRequest({ ours: oursId, theirs: theirsId, author, message, timeMs })));
+  const landed = land === null ? null : decodeLand(await repo.postProto("/v1/land/" + encodeURIComponent(land) + "/" + merged, new Uint8Array(0)));
+  const id = landed?.id ?? merged;
+  return json({ repo: repo.name, ref: land, changeset: id, landed, url: repo.origin + "/" + repo.name + "/changeset/" + id }, FRESH);
+}
+
+async function setRefJson(request: Request, repo: Repo, name: string): Promise<Response> {
+  if (name.length === 0) throw new ApiError(400, "ref name required");
+  const body = await readJsonBody(request);
+  let target: string;
+  if (typeof body.target === "string") target = hex(body.target);
+  else if (typeof body.from === "string" && body.from.length > 0) target = await resolveRev(repo, body.from, "from");
+  else throw new ApiError(400, "want target (64-hex) or from (ref name)");
+  let expected: string | null;
+  if (body.expected === undefined) expected = await repo.ref(name);
+  else if (body.expected === null) expected = null;
+  else if (typeof body.expected === "string") expected = hex(body.expected);
+  else throw new ApiError(400, "expected must be a 64-hex hash or null");
+  const updated = decodeBool(await repo.postProto("/v1/ref/" + encodeURIComponent(name), encodeCas(expected, target)));
+  if (!updated) return json({ error: "ref moved concurrently", updated: false }, FRESH, 409);
+  return json({ repo: repo.name, name, id: target, updated: true }, FRESH);
 }

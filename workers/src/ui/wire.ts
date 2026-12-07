@@ -214,3 +214,137 @@ export function writeLandRef(bytes: Uint8Array): string | null {
   }
   return reader.u8() === 0 ? null : reader.str();
 }
+
+const encoder = new TextEncoder();
+
+class WireWriter {
+  private chunks: Uint8Array[] = [];
+  private length = 0;
+  u8(value: number): void {
+    this.push(Uint8Array.of(value));
+  }
+  u32(value: number): void {
+    const bytes = new Uint8Array(4);
+    new DataView(bytes.buffer).setUint32(0, value, true);
+    this.push(bytes);
+  }
+  u64(value: number): void {
+    const bytes = new Uint8Array(8);
+    new DataView(bytes.buffer).setBigUint64(0, BigInt(Math.max(0, Math.trunc(value))), true);
+    this.push(bytes);
+  }
+  hash(hex: string): void {
+    this.push(fromHex(hex));
+  }
+  optionHash(hex: string | null): void {
+    if (hex === null) {
+      this.u8(0);
+    } else {
+      this.u8(1);
+      this.hash(hex);
+    }
+  }
+  bytes(value: Uint8Array): void {
+    this.u32(value.length);
+    this.push(value);
+  }
+  str(value: string): void {
+    this.bytes(encoder.encode(value));
+  }
+  push(bytes: Uint8Array): void {
+    this.chunks.push(bytes);
+    this.length += bytes.length;
+  }
+  finish(): Uint8Array {
+    const out = new Uint8Array(this.length);
+    let offset = 0;
+    for (const chunk of this.chunks) {
+      out.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return out;
+  }
+}
+
+export function fromHex(hex: string): Uint8Array {
+  if (hex.length !== HASH_BYTES * 2) throw new Error("want a 64-hex hash");
+  const out = new Uint8Array(HASH_BYTES);
+  for (let index = 0; index < HASH_BYTES; index++) {
+    const byte = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    if (Number.isNaN(byte)) throw new Error("invalid hex hash");
+    out[index] = byte;
+  }
+  return out;
+}
+
+function kindTag(kind: FileKind): number {
+  if (kind === "file") return 1;
+  if (kind === "exec") return 2;
+  if (kind === "link") return 3;
+  throw new Error("unknown file kind " + String(kind));
+}
+
+export interface WriteEditInput {
+  path: string;
+  content: { kind: FileKind; bytes: Uint8Array } | null;
+}
+
+export function encodeWriteRequest(input: {
+  parent: string | null;
+  author: string;
+  message: string;
+  timeMs: number;
+  edits: WriteEditInput[];
+  land: string | null;
+}): Uint8Array {
+  const writer = new WireWriter();
+  writer.optionHash(input.parent);
+  writer.str(input.author);
+  writer.str(input.message);
+  writer.u64(input.timeMs);
+  writer.u32(input.edits.length);
+  for (const edit of input.edits) {
+    writer.str(edit.path);
+    if (edit.content === null) {
+      writer.u8(0);
+    } else {
+      writer.u8(kindTag(edit.content.kind));
+      writer.bytes(edit.content.bytes);
+    }
+  }
+  if (input.land === null) {
+    writer.u8(0);
+  } else {
+    writer.u8(1);
+    writer.str(input.land);
+  }
+  return writer.finish();
+}
+
+export function decodeWriteResult(bytes: Uint8Array): { changeset: string; landed: LandJson | null } {
+  const reader = new Reader(bytes);
+  const changeset = reader.hash();
+  const landed = reader.u8() === 1 ? readLand(reader) : null;
+  return { changeset, landed };
+}
+
+export function encodeMergeRequest(input: { ours: string; theirs: string; author: string; message: string; timeMs: number }): Uint8Array {
+  const writer = new WireWriter();
+  writer.hash(input.ours);
+  writer.hash(input.theirs);
+  writer.str(input.author);
+  writer.str(input.message);
+  writer.u64(input.timeMs);
+  return writer.finish();
+}
+
+export function encodeCas(expected: string | null, next: string): Uint8Array {
+  const writer = new WireWriter();
+  writer.optionHash(expected);
+  writer.hash(next);
+  return writer.finish();
+}
+
+export function decodeBool(bytes: Uint8Array): boolean {
+  return new Reader(bytes).u8() === 1;
+}
