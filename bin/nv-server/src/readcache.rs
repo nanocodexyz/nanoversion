@@ -1,5 +1,5 @@
 use nanoversion_core::Hash;
-use nanoversion_http::{Handler, Reply, Request, Response};
+use nanoversion_http::{Handler, Reply, Request, Response, encode_wire};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, RwLock};
 pub const READ_CACHE_BYTES_DEFAULT: u64 = 64 * 1024 * 1024;
 const SHARDS_COUNT: usize = 256;
 const L1_SETS_COUNT: usize = 2048;
-const L1_BYTES_MAX: u64 = 4 * 1024 * 1024;
-const L1_ENTRY_BYTES_MAX: u64 = 64 * 1024;
+const L1_BYTES_MAX: u64 = 8 * 1024 * 1024;
+const L1_ENTRY_BYTES_MAX: u64 = 128 * 1024;
 const INFLIGHT_WAITERS_MAX: usize = 4096;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -58,6 +58,7 @@ struct CachedResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    wire: Box<[u8]>,
     bytes: u64,
 }
 
@@ -93,7 +94,8 @@ impl ShardInner {
             return;
         }
         let headers_bytes: u64 = response.headers.iter().map(|(name, value)| (name.len() + value.len()) as u64).sum();
-        let bytes = key_arc.len() as u64 + headers_bytes + response.body.len() as u64;
+        let wire = encode_wire(response, false).into_boxed_slice();
+        let bytes = key_arc.len() as u64 + headers_bytes + response.body.len() as u64 + wire.len() as u64;
         if bytes == 0 || bytes > shard_bytes_max {
             return;
         }
@@ -110,6 +112,7 @@ impl ShardInner {
             status: response.status,
             headers: response.headers.clone(),
             body: response.body.clone(),
+            wire,
             bytes,
         });
         self.order.push_back(Arc::clone(&key_arc));
@@ -171,6 +174,20 @@ impl L1Cache {
             }
         }
         None
+    }
+
+    fn append(&self, cache_id: u64, hash: u64, key: &str, out: &mut Vec<u8>) -> bool {
+        if self.cache_id != cache_id || self.sets.is_empty() {
+            return false;
+        }
+        let set = &self.sets[(hash as usize) & (L1_SETS_COUNT - 1)];
+        for entry in set.ways.iter().flatten() {
+            if entry.key.as_ref() == key {
+                out.extend_from_slice(&entry.wire);
+                return true;
+            }
+        }
+        false
     }
 
     fn insert(&mut self, cache_id: u64, hash: u64, entry: Arc<CachedResponse>) {
@@ -326,6 +343,27 @@ impl ReadCache {
         Some(response)
     }
 
+    pub fn append_wire(&self, key: &str, out: &mut Vec<u8>) -> bool {
+        if self.bytes_max == 0 {
+            return false;
+        }
+        let hash = fast_hash_64(key.as_bytes());
+        if THREAD_L1.with(|l1| l1.borrow().append(self.id, hash, key, out)) {
+            return true;
+        }
+        let shard_index = ((hash >> 11) as usize) & (SHARDS_COUNT - 1);
+        let entry = {
+            let shard = self.shards[shard_index].lock.read().expect("read cache shard lock");
+            shard.entries.get(key).map(Arc::clone)
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        out.extend_from_slice(&entry.wire);
+        THREAD_L1.with(|l1| l1.borrow_mut().insert(self.id, hash, entry));
+        true
+    }
+
     fn lookup_or_claim(&self, key: &str, reply: Reply) -> LookupOrClaim {
         let hash = fast_hash_64(key.as_bytes());
         if let Some(response) = THREAD_L1.with(|l1| l1.borrow().lookup(self.id, hash, key)) {
@@ -443,6 +481,78 @@ pub fn cache_key(request: &Request) -> Option<Cow<'_, str>> {
     match accept_encoding {
         None => Some(Cow::Borrowed(&request.target)),
         Some(encoding) => Some(Cow::Owned(format!("{}\n{encoding}", request.target))),
+    }
+}
+
+fn plain_headers(headers: &[u8]) -> bool {
+    let mut rest = headers;
+    while let Some(newline) = rest.iter().position(|byte| *byte == b'\n') {
+        let line = &rest[..newline.saturating_sub(1)];
+        rest = &rest[newline + 1..];
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            return false;
+        };
+        let name = &line[..colon];
+        let value = line[colon + 1..].trim_ascii();
+        let refused = match name.len() {
+            5 => name.eq_ignore_ascii_case(b"range"),
+            6 => name.eq_ignore_ascii_case(b"expect"),
+            7 => {
+                if name.eq_ignore_ascii_case(b"x-nv-id") {
+                    if value != Hash::SCHEME.as_bytes() {
+                        return false;
+                    }
+                    false
+                } else {
+                    name.eq_ignore_ascii_case(b"upgrade")
+                }
+            }
+            10 => name.eq_ignore_ascii_case(b"connection"),
+            13 => name.eq_ignore_ascii_case(b"if-none-match"),
+            14 => name.eq_ignore_ascii_case(b"content-length"),
+            15 => name.eq_ignore_ascii_case(b"accept-encoding") && !value.is_empty(),
+            17 => name.eq_ignore_ascii_case(b"if-modified-since") || name.eq_ignore_ascii_case(b"transfer-encoding"),
+            _ => false,
+        };
+        if refused {
+            return false;
+        }
+    }
+    true
+}
+
+pub struct FastGet<H> {
+    inner: H,
+    cache: Option<Arc<ReadCache>>,
+}
+
+impl<H> FastGet<H> {
+    pub fn new(inner: H, cache: Option<Arc<ReadCache>>) -> FastGet<H> {
+        FastGet { inner, cache }
+    }
+}
+
+impl<H: Handler> Handler for FastGet<H> {
+    fn admit(&self, request: &Request) -> Option<Response> {
+        self.inner.admit(request)
+    }
+
+    fn fast_get(&self, target: &[u8], headers: &[u8], out: &mut Vec<u8>) -> bool {
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        let Ok(path) = std::str::from_utf8(target) else {
+            return false;
+        };
+        is_immutable_path(path) && plain_headers(headers) && cache.append_wire(path, out)
+    }
+
+    fn handle(&self, request: Request) -> Response {
+        self.inner.handle(request)
+    }
+
+    fn handle_async(&self, request: Request, reply: Reply) {
+        self.inner.handle_async(request, reply)
     }
 }
 

@@ -10,6 +10,10 @@ pub trait Handler: Send + Sync + 'static {
         let _ = request;
         None
     }
+    fn fast_get(&self, target: &[u8], headers: &[u8], out: &mut Vec<u8>) -> bool {
+        let _ = (target, headers, out);
+        false
+    }
     fn handle(&self, request: Request) -> Response;
     fn handle_async(&self, request: Request, reply: Reply) {
         reply.send(self.handle(request));
@@ -302,9 +306,19 @@ fn respond<S: Session>(reader: &mut BufReader<S>, config: &ServerConfig, respons
 }
 
 pub(crate) fn encode_response(out: &mut Vec<u8>, response: Response, close: bool) {
+    append_response(out, &response, close);
+}
+
+fn append_response(out: &mut Vec<u8>, response: &Response, close: bool) {
     let extra = close.then_some(("connection", "close"));
     let start = format!("HTTP/1.1 {} {}", response.status, reason(response.status));
     append_message(out, &start, &response.headers, extra, &response.body, true);
+}
+
+pub fn encode_wire(response: &Response, close: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_response(&mut out, response, close);
+    out
 }
 
 enum Incoming {

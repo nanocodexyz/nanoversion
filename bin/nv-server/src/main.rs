@@ -16,7 +16,7 @@ use nanoversion_protocol::{
 use nanoversion_stores::address::Credentials;
 use nanoversion_stores::{AnyStore, Cached};
 use pool::{Pooled, WORKER_QUEUE_REQUESTS_MIN};
-use readcache::{READ_CACHE_BYTES_DEFAULT, ReadCache, ReadCached};
+use readcache::{FastGet, READ_CACHE_BYTES_DEFAULT, ReadCache, ReadCached};
 use segments::SegmentCache;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -194,6 +194,7 @@ fn listen<H: Handler>(
     let server = Server::bind(required(flags, "listen")?, config).map_err(|error| format!("{error:?}"))?;
     let address = server.local_addr().map_err(|error| format!("{error:?}"))?;
     let auth = auth(flags)?;
+    let fast_cache = read_cache.clone().filter(|_| auth.is_none());
     let mode = match &auth {
         Some(auth) => format!(
             "tokens for repository {} with keys {:?}",
@@ -206,7 +207,7 @@ fn listen<H: Handler>(
         (None, None) if !config.threads_per_connection => {
             let pooled = Pooled::new(handler, workers_count, config.connections_pending_max.max(queue_requests_min))?;
             let cached = ReadCached::new(pooled, read_cache);
-            let gate = Arc::new(Gate::new(cached, auth, Limits::standard()));
+            let gate = Arc::new(FastGet::new(Gate::new(cached, auth, Limits::standard()), fast_cache));
             eprintln!(
                 "nv-server {role} listening on http://{address} ({mode}, {} loops, {workers_count} workers)",
                 config.workers_count

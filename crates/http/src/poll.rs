@@ -7,6 +7,7 @@ pub struct Readiness {
     pub token: u64,
     pub readable: bool,
     pub writable: bool,
+    pub hangup: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -299,6 +300,7 @@ mod sys {
                     token,
                     readable: flags & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0,
                     writable: flags & (EPOLLOUT | EPOLLHUP | EPOLLERR) != 0,
+                    hangup: flags & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) != 0,
                 });
             }
             Ok(())
@@ -614,6 +616,7 @@ mod sys {
                     token: event.udata.addr() as u64,
                     readable: event.filter == EVFILT_READ || broken,
                     writable: event.filter == EVFILT_WRITE || broken,
+                    hangup: broken,
                 });
             }
             Ok(())

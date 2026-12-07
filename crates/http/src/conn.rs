@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 pub const OUTPUT_AHEAD_BYTES_MAX: usize = 1024 * 1024;
 const COMPACT_BYTES_MIN: usize = 4096;
+const FAST_HEAD_BYTES_MAX: usize = 4096;
+const FAST_REQUESTS_RESERVE_MAX: usize = 64;
 
 enum Chunked {
     Size { bytes_left: u64 },
@@ -193,11 +195,13 @@ impl Conn {
                         }
                         return None;
                     }
-                    self.phase = Phase::Head(Box::new(HeadState {
-                        start_ms: now_ms,
-                        parser: HeadParser::default(),
-                        bytes_left: self.config.limits.head_bytes_max,
-                    }));
+                    if !self.fast_get(handler, now_ms) {
+                        self.phase = Phase::Head(Box::new(HeadState {
+                            start_ms: now_ms,
+                            parser: HeadParser::default(),
+                            bytes_left: self.config.limits.head_bytes_max,
+                        }));
+                    }
                     Parsed::Again
                 }
                 Phase::Head(_) => self.parse_head(handler, now_ms),
@@ -229,6 +233,66 @@ impl Conn {
                 }
             }
         }
+    }
+
+    fn fast_get<H: Handler + ?Sized>(&mut self, handler: &H, now_ms: u64) -> bool {
+        if self.config.limits.canary != HttpCanary::None || self.served + 1 >= self.config.requests_per_connection_max {
+            return false;
+        }
+        self.start_output(now_ms);
+        let available = &self.input[self.consumed..];
+        if !available.starts_with(b"GET /") {
+            return false;
+        }
+        let window = &available[..available.len().min(FAST_HEAD_BYTES_MAX)];
+        let Some(blank) = window.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+            return false;
+        };
+        let head_len = blank + 4;
+        let Some(line_end) = window[..head_len].iter().position(|byte| *byte == b'\r') else {
+            return false;
+        };
+        let Some(target) = window[4..line_end].strip_suffix(b" HTTP/1.1") else {
+            return false;
+        };
+        if target.is_empty() || target.contains(&b' ') {
+            return false;
+        }
+        let headers = &window[line_end + 2..blank + 2];
+        let mut rest = headers;
+        let mut headers_count = 0u64;
+        while !rest.is_empty() {
+            let Some(newline) = rest.iter().position(|byte| *byte == b'\n') else {
+                return false;
+            };
+            if newline == 0 || rest[newline - 1] != b'\r' {
+                return false;
+            }
+            let Some(colon) = rest[..newline - 1].iter().position(|byte| *byte == b':') else {
+                return false;
+            };
+            if colon == 0 || rest[..colon].iter().any(u8::is_ascii_whitespace) {
+                return false;
+            }
+            headers_count += 1;
+            if headers_count > self.config.limits.headers_max {
+                return false;
+            }
+            rest = &rest[newline + 1..];
+        }
+        let before = self.output.len();
+        if !handler.fast_get(target, headers, &mut self.output) {
+            assert_eq!(self.output.len(), before);
+            return false;
+        }
+        let produced = self.output.len() - before;
+        self.consumed += head_len;
+        self.served += 1;
+        let more = (self.unparsed() / head_len).min(FAST_REQUESTS_RESERVE_MAX);
+        if more > 0 {
+            self.output.reserve(produced * more);
+        }
+        true
     }
 
     fn parse_head<H: Handler + ?Sized>(&mut self, handler: &H, now_ms: u64) -> Parsed {

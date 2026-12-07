@@ -90,6 +90,7 @@ struct Slot {
     timer_bucket: u16,
     readable: bool,
     writable: bool,
+    hangup: bool,
 }
 
 struct EventLoop<H> {
@@ -140,6 +141,7 @@ impl<H: Handler> EventLoop<H> {
                 let Some(slot) = self.live(event.token) else { continue };
                 slot.readable |= event.readable;
                 slot.writable |= event.writable;
+                slot.hangup |= event.hangup;
                 self.drive(index, now_ms);
             }
             if now_ms >= sweep_ms {
@@ -222,6 +224,7 @@ impl<H: Handler> EventLoop<H> {
             timer_bucket: BUCKET_NONE,
             readable: true,
             writable: true,
+            hangup: false,
         });
         self.drive(index as usize, now_ms);
     }
@@ -336,6 +339,7 @@ impl<H: Handler> EventLoop<H> {
                     }
                     Ok(count) => {
                         slot.conn.receive(&self.buffer[..count], now_ms);
+                        slot.readable = slot.hangup || count == self.buffer.len();
                         progressed = true;
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => slot.readable = false,
