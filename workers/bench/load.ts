@@ -4,6 +4,7 @@ import http2 from "node:http2";
 import net from "node:net";
 import { performance } from "node:perf_hooks";
 import tls from "node:tls";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 
 const HASH_BYTES = 32;
 const FRAMES_WANTS_MAX = 4096;
@@ -14,6 +15,7 @@ const FNV_PRIME = 0x01000193;
 const WRITES_BATCH_MAX = 256;
 const H2_SESSIONS_DEFAULT = 24;
 const BATCH_FLUSH_WAIT_MS = 2;
+const DRIVER_WORKERS_MAX = 64;
 const DO_MEMORY_GB = 128 / 1024;
 const R2_CLASS_A_ACTIONS = new Set([
   "ListBuckets",
@@ -55,6 +57,7 @@ interface Options {
   batchSize: number;
   sessions: number;
   wsConns: number;
+  workers: number;
 }
 
 function options(): Options {
@@ -89,6 +92,10 @@ function options(): Options {
   if (!Number.isInteger(wsConns) || wsConns < 0 || wsConns > 128) {
     throw new Error("ws-conns must be an integer from 0 to 128");
   }
+  const workers = Number(value("workers", "1"));
+  if (!Number.isInteger(workers) || workers < 1 || workers > DRIVER_WORKERS_MAX) {
+    throw new Error("workers must be an integer from 1 to " + DRIVER_WORKERS_MAX);
+  }
   return {
     url,
     agents: Number(value("agents", "64")),
@@ -106,6 +113,7 @@ function options(): Options {
     batchSize,
     sessions,
     wsConns,
+    workers,
   };
 }
 
@@ -1149,43 +1157,59 @@ function billedFromAnalytics(raw: AnalyticsResponse | string, ok: number): Recor
   };
 }
 
-async function main(): Promise<void> {
-  const opts = options();
-  const pool = new HttpPool(opts);
+interface WritePlan {
+  seedHead: number[];
+  lanesCount: number;
+  agentRefs: string[];
+  agentLanes: number[];
+}
+
+interface Written {
+  samples: number[];
+  coldSamples: number[];
+  steadySamples: number[];
+  statuses: [number, number][];
+  rebased: number;
+  httpWriteRequests: number;
+  wsUpgrades: number;
+  wsMessages: number;
+  elapsedMs: number;
+  cost: typeof cost;
+  phases: [string, number[]][];
+  lanes: [number, number[]][];
+}
+
+function allAgents(agents: number, index: number, stride: number): number[] {
+  const chosen: number[] = [];
+  for (let agent = index; agent < agents; agent += stride) chosen.push(agent);
+  return chosen;
+}
+
+async function writeAgents(opts: Options, pool: HttpPool, plan: WritePlan, agents: number[], ready: () => Promise<void>): Promise<Written> {
+  const seedHead = Uint8Array.from(plan.seedHead);
+  const { lanesCount, agentRefs, agentLanes } = plan;
+  const costBefore = { ...cost };
   const wsAll: WsWriteClient[] = [];
-  try {
-    const seedEdits: [string, string][] = Array.from({ length: opts.seedFiles }, (_, file) => {
-      const path = "src/d" + (file % 50) + "/f" + file + ".txt";
-      return [path, lines(path, 20)];
-    });
-    const seeded = await callPool(pool, "POST", "/v1/write", writeRequest(null, "seed", seedEdits, opts.ref));
-    if (seeded.status !== 200) throw new Error("seed write answered " + seeded.status + ": " + decoder.decode(seeded.body));
-    const seedHead = landedHead(seeded.body).head;
-    const before = await stats(pool);
-    const lanesCount = Math.max(1, before.get("repo_lanes") ?? 1);
-    const agentRefs = Array.from({ length: opts.agents }, (_, agent) => (opts.refs === 1 ? opts.ref : opts.ref + "-" + (agent % opts.refs)));
-    const agentLanes = agentRefs.map((ref) => laneOf(ref, lanesCount));
-    const agentsPerLane = new Map<number, number>();
-    const refsPerLane = new Map<number, Set<string>>();
-    for (let agent = 0; agent < opts.agents; agent++) {
-      const lane = agentLanes[agent];
-      agentsPerLane.set(lane, (agentsPerLane.get(lane) ?? 0) + 1);
-      let refs = refsPerLane.get(lane);
-      if (refs === undefined) {
-        refs = new Set<string>();
-        refsPerLane.set(lane, refs);
-      }
-      refs.add(agentRefs[agent]);
+  const agentsPerLane = new Map<number, number>();
+  const refsPerLane = new Map<number, Set<string>>();
+  for (const agent of agents) {
+    const lane = agentLanes[agent];
+    agentsPerLane.set(lane, (agentsPerLane.get(lane) ?? 0) + 1);
+    let refs = refsPerLane.get(lane);
+    if (refs === undefined) {
+      refs = new Set<string>();
+      refsPerLane.set(lane, refs);
     }
+    refs.add(agentRefs[agent]);
+  }
+  try {
     const wsByLane = new Map<number, WsWriteClient[]>();
     let wsUpgrades = 0;
     let wsMessages = 0;
-    const costBefore = { ...cost };
-    const startedIso = new Date().toISOString();
     if (opts.transport === "ws") {
       const seedLane = laneOf(opts.ref, lanesCount);
       const activeLanes = [...agentsPerLane.keys()];
-      const connsPerLane = opts.wsConns > 0 ? opts.wsConns : activeLanes.length === 1 ? Math.max(1, Math.min(16, Math.ceil(opts.agents / 64))) : 1;
+      const connsPerLane = opts.wsConns > 0 ? opts.wsConns : activeLanes.length === 1 ? Math.max(1, Math.min(16, Math.ceil(agents.length / 64))) : 1;
       await Promise.all(
         activeLanes.map(async (lane) => {
           const laneRefs = refsPerLane.get(lane)!;
@@ -1207,10 +1231,11 @@ async function main(): Promise<void> {
     const statuses = new Map<number, number>();
     let rebased = 0;
     let httpWriteRequests = 0;
+    await ready();
     const started = performance.now();
     await Promise.all(
-      Array.from({ length: opts.agents }, async (_, agent) => {
-        let base = seedHead;
+      agents.map(async (agent) => {
+        let base: Uint8Array = seedHead;
         const ref = agentRefs[agent];
         const lane = agentLanes[agent];
         const wsList = wsByLane.get(lane);
@@ -1251,10 +1276,135 @@ async function main(): Promise<void> {
         }
       }),
     );
-    const elapsed = performance.now() - started;
+    const elapsedMs = performance.now() - started;
     for (const ws of wsAll) ws.close();
     if (opts.transport === "batch") httpWriteRequests = batcher!.httpRequests;
     if (opts.transport === "ws") httpWriteRequests = wsUpgrades;
+    return {
+      samples,
+      coldSamples,
+      steadySamples,
+      statuses: [...statuses],
+      rebased,
+      httpWriteRequests,
+      wsUpgrades,
+      wsMessages,
+      elapsedMs,
+      cost: Object.fromEntries((Object.keys(cost) as (keyof typeof cost)[]).map((key) => [key, cost[key] - costBefore[key]])) as typeof cost,
+      phases: [...phaseSamples],
+      lanes: [...laneSamples],
+    };
+  } finally {
+    for (const ws of wsAll) ws.close();
+  }
+}
+
+async function writeInWorkers(opts: Options, plan: WritePlan): Promise<Written> {
+  const workers = Array.from({ length: opts.workers }, (_, index) => new Worker(new URL(import.meta.url), { workerData: { opts, plan, index, stride: opts.workers } }));
+  let readyCount = 0;
+  let goSent = 0;
+  const results = await Promise.all(
+    workers.map(
+      (worker) =>
+        new Promise<Written>((resolve, reject) => {
+          worker.on("message", (message: { kind: string; written?: Written; error?: string }) => {
+            if (message.kind === "ready") {
+              readyCount++;
+              if (readyCount === workers.length) {
+                goSent = performance.now();
+                for (const each of workers) each.postMessage({ kind: "go" });
+              }
+            } else if (message.kind === "done") resolve(message.written!);
+            else reject(new Error(message.error ?? "driver worker failed"));
+          });
+          worker.on("error", reject);
+        }),
+    ),
+  );
+  const elapsedMs = performance.now() - goSent;
+  await Promise.all(workers.map((worker) => worker.terminate()));
+  const merged: Written = {
+    samples: [],
+    coldSamples: [],
+    steadySamples: [],
+    statuses: [],
+    rebased: 0,
+    httpWriteRequests: 0,
+    wsUpgrades: 0,
+    wsMessages: 0,
+    elapsedMs,
+    cost: { durable: 0, r2Reads: 0, r2Writes: 0, requests: 0, bytesIn: 0, bytesOut: 0 },
+    phases: [],
+    lanes: [],
+  };
+  const statuses = new Map<number, number>();
+  const phases = new Map<string, number[]>();
+  const lanes = new Map<number, number[]>();
+  for (const result of results) {
+    for (const value of result.samples) merged.samples.push(value);
+    for (const value of result.coldSamples) merged.coldSamples.push(value);
+    for (const value of result.steadySamples) merged.steadySamples.push(value);
+    for (const [status, count] of result.statuses) statuses.set(status, (statuses.get(status) ?? 0) + count);
+    for (const [name, values] of result.phases) phases.set(name, [...(phases.get(name) ?? []), ...values]);
+    for (const [lane, values] of result.lanes) lanes.set(lane, [...(lanes.get(lane) ?? []), ...values]);
+    merged.rebased += result.rebased;
+    merged.httpWriteRequests += result.httpWriteRequests;
+    merged.wsUpgrades += result.wsUpgrades;
+    merged.wsMessages += result.wsMessages;
+    for (const key of Object.keys(merged.cost) as (keyof typeof cost)[]) merged.cost[key] += result.cost[key];
+  }
+  merged.statuses = [...statuses];
+  merged.phases = [...phases];
+  merged.lanes = [...lanes];
+  return merged;
+}
+
+async function driverMain(): Promise<void> {
+  const { opts, plan, index, stride } = workerData as { opts: Options; plan: WritePlan; index: number; stride: number };
+  const port = parentPort!;
+  const pool = new HttpPool(opts);
+  try {
+    const go = new Promise<void>((resolve) => port.once("message", () => resolve()));
+    const ready = async (): Promise<void> => {
+      port.postMessage({ kind: "ready" });
+      await go;
+    };
+    const written = await writeAgents(opts, pool, plan, allAgents(opts.agents, index, stride), ready);
+    port.postMessage({ kind: "done", written });
+  } catch (error) {
+    port.postMessage({ kind: "error", error: String(error) });
+  } finally {
+    pool.close();
+  }
+}
+
+async function main(): Promise<void> {
+  const opts = options();
+  const pool = new HttpPool(opts);
+  try {
+    const seedEdits: [string, string][] = Array.from({ length: opts.seedFiles }, (_, file) => {
+      const path = "src/d" + (file % 50) + "/f" + file + ".txt";
+      return [path, lines(path, 20)];
+    });
+    const seeded = await callPool(pool, "POST", "/v1/write", writeRequest(null, "seed", seedEdits, opts.ref));
+    if (seeded.status !== 200) throw new Error("seed write answered " + seeded.status + ": " + decoder.decode(seeded.body));
+    const seedHead = landedHead(seeded.body).head;
+    const before = await stats(pool);
+    const lanesCount = Math.max(1, before.get("repo_lanes") ?? 1);
+    const agentRefs = Array.from({ length: opts.agents }, (_, agent) => (opts.refs === 1 ? opts.ref : opts.ref + "-" + (agent % opts.refs)));
+    const agentLanes = agentRefs.map((ref) => laneOf(ref, lanesCount));
+    const costBefore = { ...cost };
+    const startedIso = new Date().toISOString();
+    const plan: WritePlan = { seedHead: Array.from(seedHead), lanesCount, agentRefs, agentLanes };
+    const written = opts.workers > 1 ? await writeInWorkers(opts, plan) : await writeAgents(opts, pool, plan, allAgents(opts.agents, 0, 1), async () => {});
+    if (opts.workers > 1) {
+      for (const [name, values] of written.phases) phaseSamples.set(name, [...(phaseSamples.get(name) ?? []), ...values]);
+      for (const [lane, values] of written.lanes) laneSamples.set(lane, [...(laneSamples.get(lane) ?? []), ...values]);
+      for (const key of Object.keys(cost) as (keyof typeof cost)[]) cost[key] = costBefore[key] + written.cost[key];
+    }
+    const { samples, coldSamples, steadySamples, rebased, wsUpgrades, wsMessages, httpWriteRequests } = written;
+    const statuses = new Map<number, number>(written.statuses);
+    const elapsed = written.elapsedMs;
     if (opts.settleMs > 0) await new Promise((resolve) => setTimeout(resolve, opts.settleMs));
     const after = await stats(pool);
     const landCost = { durable: cost.durable - costBefore.durable, r2Reads: cost.r2Reads - costBefore.r2Reads, r2Writes: cost.r2Writes - costBefore.r2Writes };
@@ -1367,9 +1517,9 @@ async function main(): Promise<void> {
     };
     console.log(JSON.stringify(report, null, 2));
   } finally {
-    for (const ws of wsAll) ws.close();
     pool.close();
   }
 }
 
-await main();
+if (isMainThread) await main();
+else await driverMain();

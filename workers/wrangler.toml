@@ -39,4 +39,4 @@ new_sqlite_classes = ["HubObject"]
 [vars]
 CACHE_BYTES_MAX = "33554432"
 REPO_CACHE_BYTES_MAX = "67108864"
-LANES = "64"
+LANES = "128"

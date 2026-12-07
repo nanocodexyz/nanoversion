@@ -1,6 +1,6 @@
 import { encodeRefs } from "./codec";
 
-export const LANES_MAX = 128;
+export const LANES_MAX = 256;
 export const LANE_NAME_SEPARATOR = "#lane-";
 const FNV_OFFSET = 0x811c9dc5;
 const FNV_PRIME = 0x01000193;
