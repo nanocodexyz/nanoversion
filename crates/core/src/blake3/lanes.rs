@@ -1,4 +1,6 @@
 use super::{BLOCK_BYTES, CHUNK_BLOCKS, CHUNK_BYTES, CHUNK_END, CHUNK_START, IV, OUT_BYTES, PARENT, SCHEDULE};
+#[cfg(target_arch = "x86_64")]
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const LANES_MAX: usize = 16;
 
@@ -116,8 +118,197 @@ unsafe fn compress<V: Lanes>(h: &mut [V; 8], m: &[V; 16], counter_low: V, counte
     }
 }
 
-pub(super) fn compress_one(cv: &mut [u32; 8], message: &[u32; 16], counter: u64, block_len: u32, flags: u32) {
+fn compress_one(cv: &mut [u32; 8], message: &[u32; 16], counter: u64, block_len: u32, flags: u32) {
     unsafe { compress::<u32>(cv, message, counter as u32, (counter >> 32) as u32, block_len, flags) }
+}
+
+fn words_of(block: &[u8; BLOCK_BYTES]) -> [u32; 16] {
+    let mut words = [0u32; 16];
+    for (word, quad) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*quad);
+    }
+    words
+}
+
+fn bytes_of(cv: &[u32; 8]) -> Cv {
+    let mut out = [0u8; OUT_BYTES];
+    for (quad, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(cv) {
+        *quad = word.to_le_bytes();
+    }
+    out
+}
+
+fn chunk_portable(input: &[u8], counter: u64, flags_last: u32) -> Cv {
+    assert!(input.len() <= CHUNK_BYTES);
+    let blocks = input.len().div_ceil(BLOCK_BYTES).max(1);
+    let mut cv = IV;
+    for index in 0..blocks {
+        let start = index * BLOCK_BYTES;
+        let end = (start + BLOCK_BYTES).min(input.len());
+        let mut block = [0u8; BLOCK_BYTES];
+        block[..end - start].copy_from_slice(&input[start..end]);
+        let mut flags = if index == 0 { CHUNK_START } else { 0 };
+        if index == blocks - 1 {
+            flags |= CHUNK_END | flags_last;
+        }
+        compress_one(&mut cv, &words_of(&block), counter, (end - start) as u32, flags);
+    }
+    bytes_of(&cv)
+}
+
+fn block_portable(block: &[u8; BLOCK_BYTES], counter: u64, flags: u32) -> Cv {
+    let mut cv = IV;
+    compress_one(&mut cv, &words_of(block), counter, BLOCK_BYTES as u32, flags);
+    bytes_of(&cv)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) mod level {
+    use super::{AtomicU8, Ordering};
+
+    pub const PORTABLE: u8 = 1;
+    pub const SSE41: u8 = 2;
+    pub const AVX2: u8 = 3;
+    pub const AVX512: u8 = 4;
+
+    static DETECTED: AtomicU8 = AtomicU8::new(0);
+    #[cfg(test)]
+    pub static FORCED: AtomicU8 = AtomicU8::new(u8::MAX);
+
+    #[cold]
+    fn detect() -> u8 {
+        let sse41 = std::is_x86_feature_detected!("sse4.1") && std::is_x86_feature_detected!("ssse3");
+        let avx2 = sse41 && std::is_x86_feature_detected!("avx2");
+        let avx512 = avx2
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("avx512bw");
+        let level = if avx512 {
+            AVX512
+        } else if avx2 {
+            AVX2
+        } else if sse41 {
+            SSE41
+        } else {
+            PORTABLE
+        };
+        DETECTED.store(level, Ordering::Relaxed);
+        level
+    }
+
+    #[inline(always)]
+    pub fn get() -> u8 {
+        let mut level = DETECTED.load(Ordering::Relaxed);
+        if level == 0 {
+            level = detect();
+        }
+        #[cfg(test)]
+        {
+            level = level.min(FORCED.load(Ordering::Relaxed));
+        }
+        level
+    }
+}
+
+/// Chaining value of one chunk of at most CHUNK_BYTES, with flags_last added to its final block.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn chunk(input: &[u8], counter: u64, flags_last: u32) -> Cv {
+    assert!(input.len() <= CHUNK_BYTES);
+    let level = level::get();
+    if level < level::SSE41 {
+        return chunk_portable(input, counter, flags_last);
+    }
+    let leaf = row::Leaf {
+        ptr: input.as_ptr(),
+        len: input.len(),
+        counter,
+        start: CHUNK_START,
+        end: CHUNK_END | flags_last,
+    };
+    let mut out = [[0u8; OUT_BYTES]; 1];
+    unsafe { rows(&[leaf], out.as_mut_ptr(), level) };
+    out[0]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(super) fn chunk(input: &[u8], counter: u64, flags_last: u32) -> Cv {
+    chunk_portable(input, counter, flags_last)
+}
+
+/// Chaining value of one full block compressed from the IV, as for parent nodes.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn block(input: &[u8; BLOCK_BYTES], counter: u64, flags: u32) -> Cv {
+    let level = level::get();
+    if level < level::SSE41 {
+        return block_portable(input, counter, flags);
+    }
+    let leaf = row::Leaf {
+        ptr: input.as_ptr(),
+        len: BLOCK_BYTES,
+        counter,
+        start: 0,
+        end: flags,
+    };
+    let mut out = [[0u8; OUT_BYTES]; 1];
+    unsafe { rows(&[leaf], out.as_mut_ptr(), level) };
+    out[0]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(super) fn block(input: &[u8; BLOCK_BYTES], counter: u64, flags: u32) -> Cv {
+    block_portable(input, counter, flags)
+}
+
+/// Chaining values of every chunk of input, the last one possibly partial, none of them the root.
+pub(super) fn chunk_cvs(input: &[u8], cvs: &mut [Cv]) {
+    assert_eq!(cvs.len(), input.len().div_ceil(CHUNK_BYTES));
+    let full = input.len() / CHUNK_BYTES;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let level = level::get();
+        if level >= level::AVX512 {
+            let mut done = 0;
+            if full >= LANES_MAX {
+                done = full / LANES_MAX * LANES_MAX;
+                unsafe { x86::run_avx512(Job::Chunks(&input[..full * CHUNK_BYTES]), cvs.as_mut_ptr(), 0, done) };
+            }
+            while done < cvs.len() {
+                let take = (cvs.len() - done).min(row::WIDTH_MAX);
+                let leaves: [row::Leaf; row::WIDTH_MAX] = std::array::from_fn(|lane| {
+                    let index = done + lane.min(take - 1);
+                    let start = index * CHUNK_BYTES;
+                    row::Leaf {
+                        ptr: input[start..].as_ptr(),
+                        len: (input.len() - start).min(CHUNK_BYTES),
+                        counter: index as u64,
+                        start: CHUNK_START,
+                        end: CHUNK_END,
+                    }
+                });
+                unsafe { row::leaves_avx512(&leaves[..take], cvs.as_mut_ptr().add(done)) };
+                done += take;
+            }
+            return;
+        }
+    }
+    chunks(&input[..full * CHUNK_BYTES], &mut cvs[..full]);
+    if full < cvs.len() {
+        cvs[full] = chunk(&input[full * CHUNK_BYTES..], full as u64, 0);
+    }
+}
+
+/// Leaves through the row kernels: up to row::WIDTH_MAX at once with AVX-512, one at a time with SSE4.1.
+#[cfg(target_arch = "x86_64")]
+unsafe fn rows(leaves: &[row::Leaf], out: *mut Cv, level: u8) {
+    unsafe {
+        if level >= level::AVX512 {
+            row::leaves_avx512(leaves, out);
+        } else {
+            for (index, leaf) in leaves.iter().enumerate() {
+                row::leaves_sse41(std::slice::from_ref(leaf), out.add(index));
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -141,7 +332,16 @@ unsafe fn run<V: Lanes>(job: Job, cvs: *mut Cv, start: usize, count: usize) {
         }
         unsafe {
             let (counter_low, counter_high) = (V::load(&low), V::load(&high));
-            let mut h = [IV[0], IV[1], IV[2], IV[3], IV[4], IV[5], IV[6], IV[7]].map(|word| V::splat(word));
+            let mut h = [
+                V::splat(IV[0]),
+                V::splat(IV[1]),
+                V::splat(IV[2]),
+                V::splat(IV[3]),
+                V::splat(IV[4]),
+                V::splat(IV[5]),
+                V::splat(IV[6]),
+                V::splat(IV[7]),
+            ];
             for block in 0..blocks {
                 let mut rows: Rows = [origin; LANES_MAX];
                 for (lane, row) in rows.iter_mut().enumerate().take(V::N) {
@@ -172,21 +372,56 @@ pub(super) fn parents(cvs: &mut [Cv], pairs: usize) {
 
 #[cfg(target_arch = "x86_64")]
 fn dispatch(job: Job, cvs: *mut Cv, count: usize) {
+    let level = level::get();
     let mut done = 0;
     while done < count {
         let rest = count - done;
-        let (lanes, backend): (usize, Backend) = if rest > LANES_MAX / 2 && std::is_x86_feature_detected!("avx512f") {
-            (16, x86::run_avx512)
-        } else if rest > 4 && std::is_x86_feature_detected!("avx2") {
+        let (lanes, backend): (usize, Backend) = if rest >= LANES_MAX && level >= level::AVX512 {
+            (LANES_MAX, x86::run_avx512)
+        } else if level >= level::AVX512 {
+            (rest, run_rows)
+        } else if rest > 4 && level >= level::AVX2 {
             (8, x86::run_avx2)
-        } else if rest > 2 && std::is_x86_feature_detected!("sse4.1") {
+        } else if rest > 2 && level >= level::SSE41 {
             (4, x86::run_sse41)
+        } else if level >= level::SSE41 {
+            (rest, run_rows)
         } else {
             (1, run_portable)
         };
         let take = if rest >= lanes { rest / lanes * lanes } else { rest };
         unsafe { backend(job, cvs, done, take) };
         done += take;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn run_rows(job: Job, cvs: *mut Cv, start: usize, count: usize) {
+    let level = level::get();
+    let mut item = start;
+    while item < start + count {
+        let take = (start + count - item).min(row::WIDTH_MAX);
+        let leaves: [row::Leaf; row::WIDTH_MAX] = std::array::from_fn(|lane| {
+            let index = item + lane.min(take - 1);
+            match job {
+                Job::Chunks(input) => row::Leaf {
+                    ptr: input[index * CHUNK_BYTES..(index + 1) * CHUNK_BYTES].as_ptr(),
+                    len: CHUNK_BYTES,
+                    counter: index as u64,
+                    start: CHUNK_START,
+                    end: CHUNK_END,
+                },
+                Job::Parents => row::Leaf {
+                    ptr: unsafe { cvs.add(2 * index) } as *const u8,
+                    len: BLOCK_BYTES,
+                    counter: 0,
+                    start: 0,
+                    end: PARENT,
+                },
+            }
+        });
+        unsafe { rows(&leaves[..take], cvs.add(item), level) };
+        item += take;
     }
 }
 
@@ -304,6 +539,24 @@ mod x86 {
         }
     }
 
+    /// One 32-byte load from each of eight rows, starting at row first, offset bytes in.
+    #[inline(always)]
+    unsafe fn load8(rows: &Rows, first: usize, offset: usize) -> [__m256i; 8] {
+        let load = |lane: usize| unsafe { rows[first + lane].add(offset) as *const __m256i };
+        unsafe {
+            [
+                _mm256_loadu_si256(load(0)),
+                _mm256_loadu_si256(load(1)),
+                _mm256_loadu_si256(load(2)),
+                _mm256_loadu_si256(load(3)),
+                _mm256_loadu_si256(load(4)),
+                _mm256_loadu_si256(load(5)),
+                _mm256_loadu_si256(load(6)),
+                _mm256_loadu_si256(load(7)),
+            ]
+        }
+    }
+
     #[inline(always)]
     unsafe fn transpose8(r: [__m256i; 8]) -> [__m256i; 8] {
         unsafe {
@@ -389,7 +642,13 @@ mod x86 {
             unsafe {
                 let mut out = [Sse41(_mm_setzero_si128()); 16];
                 for group in 0..4 {
-                    let loaded = [0, 1, 2, 3].map(|lane| _mm_loadu_si128(rows[lane].add(group * 16) as *const __m128i));
+                    let load = |lane: usize| rows[lane].add(group * 16) as *const __m128i;
+                    let loaded = [
+                        _mm_loadu_si128(load(0)),
+                        _mm_loadu_si128(load(1)),
+                        _mm_loadu_si128(load(2)),
+                        _mm_loadu_si128(load(3)),
+                    ];
                     for (word, vector) in transpose4(loaded).into_iter().enumerate() {
                         out[group * 4 + word] = Sse41(vector);
                     }
@@ -468,7 +727,7 @@ mod x86 {
             unsafe {
                 let mut out = [Avx2(_mm256_setzero_si256()); 16];
                 for half in 0..2 {
-                    let loaded = [0, 1, 2, 3, 4, 5, 6, 7].map(|lane| _mm256_loadu_si256(rows[lane].add(half * 32) as *const __m256i));
+                    let loaded = load8(rows, 0, half * 32);
                     for (word, vector) in transpose8(loaded).into_iter().enumerate() {
                         out[half * 8 + word] = Avx2(vector);
                     }
@@ -479,7 +738,7 @@ mod x86 {
         #[inline(always)]
         unsafe fn store_cvs(h: &[Self; 8], out: *mut Cv, lanes: usize) {
             unsafe {
-                let transposed = transpose8(h.map(|vector| vector.0));
+                let transposed = transpose8([h[0].0, h[1].0, h[2].0, h[3].0, h[4].0, h[5].0, h[6].0, h[7].0]);
                 for (lane, vector) in transposed.iter().enumerate().take(lanes) {
                     _mm256_storeu_si256(out.add(lane) as *mut __m256i, *vector);
                 }
@@ -530,11 +789,8 @@ mod x86 {
             unsafe {
                 let mut out = [Avx512(_mm512_setzero_si512()); 16];
                 for half in 0..2 {
-                    let low =
-                        transpose8([0, 1, 2, 3, 4, 5, 6, 7].map(|lane| _mm256_loadu_si256(rows[lane].add(half * 32) as *const __m256i)));
-                    let high = transpose8(
-                        [8, 9, 10, 11, 12, 13, 14, 15].map(|lane| _mm256_loadu_si256(rows[lane].add(half * 32) as *const __m256i)),
-                    );
+                    let low = transpose8(load8(rows, 0, half * 32));
+                    let high = transpose8(load8(rows, 8, half * 32));
                     for word in 0..8 {
                         out[half * 8 + word] = Avx512(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(low[word]), high[word]));
                     }
@@ -545,12 +801,570 @@ mod x86 {
         #[inline(always)]
         unsafe fn store_cvs(h: &[Self; 8], out: *mut Cv, lanes: usize) {
             unsafe {
-                let low = transpose8(h.map(|vector| _mm512_castsi512_si256(vector.0)));
-                let high = transpose8(h.map(|vector| _mm512_extracti64x4_epi64::<1>(vector.0)));
+                let low = transpose8([
+                    _mm512_castsi512_si256(h[0].0),
+                    _mm512_castsi512_si256(h[1].0),
+                    _mm512_castsi512_si256(h[2].0),
+                    _mm512_castsi512_si256(h[3].0),
+                    _mm512_castsi512_si256(h[4].0),
+                    _mm512_castsi512_si256(h[5].0),
+                    _mm512_castsi512_si256(h[6].0),
+                    _mm512_castsi512_si256(h[7].0),
+                ]);
+                let high = transpose8([
+                    _mm512_extracti64x4_epi64::<1>(h[0].0),
+                    _mm512_extracti64x4_epi64::<1>(h[1].0),
+                    _mm512_extracti64x4_epi64::<1>(h[2].0),
+                    _mm512_extracti64x4_epi64::<1>(h[3].0),
+                    _mm512_extracti64x4_epi64::<1>(h[4].0),
+                    _mm512_extracti64x4_epi64::<1>(h[5].0),
+                    _mm512_extracti64x4_epi64::<1>(h[6].0),
+                    _mm512_extracti64x4_epi64::<1>(h[7].0),
+                ]);
                 for lane in 0..lanes {
                     let vector = if lane < 8 { low[lane] } else { high[lane - 8] };
                     _mm256_storeu_si256(out.add(lane) as *mut __m256i, vector);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) mod row {
+    //! Row-wise compression: the 16 state words sit in four vectors of four words, so one message's rounds
+    //! run as column and diagonal steps. A single message is latency bound, so wider vectors carry up to
+    //! four independent messages (one per 128-bit lane) through the same instructions.
+    use super::super::{BLOCK_BYTES, IV, SCHEDULE};
+    use super::Cv;
+    use std::arch::x86_64::*;
+
+    pub(super) const WIDTH_MAX: usize = 4;
+
+    /// The IV's two halves repeated in every 128-bit lane, little-endian like every chaining value here.
+    static IV_ROWS: [[u32; 4 * WIDTH_MAX]; 2] = {
+        let mut rows = [[0u32; 4 * WIDTH_MAX]; 2];
+        let mut word = 0;
+        while word < 4 * WIDTH_MAX {
+            rows[0][word] = IV[word % 4];
+            rows[1][word] = IV[4 + word % 4];
+            word += 1;
+        }
+        rows
+    };
+
+    /// One compression chain: len bytes (at most one chunk, 0 for one empty block) at ptr, compressed
+    /// from the IV with counter, start added to the first block's flags and end to the last block's.
+    #[derive(Clone, Copy)]
+    pub(super) struct Leaf {
+        pub ptr: *const u8,
+        pub len: usize,
+        pub counter: u64,
+        pub start: u32,
+        pub end: u32,
+    }
+
+    pub(super) trait Wide: Copy {
+        const W: usize;
+        type Message: Copy;
+        unsafe fn load(words: *const u32) -> Self;
+        unsafe fn store(self, words: *mut u32);
+        unsafe fn add(self, other: Self) -> Self;
+        unsafe fn xor(self, other: Self) -> Self;
+        unsafe fn rotate16(self) -> Self;
+        unsafe fn rotate12(self) -> Self;
+        unsafe fn rotate8(self) -> Self;
+        unsafe fn rotate7(self) -> Self;
+        unsafe fn diagonalize(rows: &mut [Self; 4]);
+        unsafe fn undiagonalize(rows: &mut [Self; 4]);
+        unsafe fn message(blocks: &[*const u8; WIDTH_MAX]) -> Self::Message;
+        unsafe fn round_words<const R: usize>(message: &Self::Message) -> [Self; 4];
+
+        /// Copies len < BLOCK_BYTES bytes into a zeroed pad.
+        #[inline(always)]
+        unsafe fn pad(source: *const u8, len: usize, pad: &mut [u8; BLOCK_BYTES]) {
+            unsafe { std::ptr::copy_nonoverlapping(source, pad.as_mut_ptr(), len) }
+        }
+    }
+
+    /// One masked load and one full-width store, so the block's later 64-byte load forwards from that store
+    /// instead of stalling on a run of narrow memcpy stores.
+    #[inline(always)]
+    unsafe fn pad_masked(source: *const u8, len: usize, pad: &mut [u8; BLOCK_BYTES]) {
+        unsafe {
+            let bytes = _mm512_maskz_loadu_epi8((1u64 << len) - 1, source as *const i8);
+            _mm512_storeu_si512(pad.as_mut_ptr() as *mut __m512i, bytes);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Sse41(__m128i);
+    #[derive(Clone, Copy)]
+    pub(super) struct Vl128(__m128i);
+    #[derive(Clone, Copy)]
+    pub(super) struct Vl256(__m256i);
+    #[derive(Clone, Copy)]
+    pub(super) struct Z512(__m512i);
+
+    #[inline(always)]
+    unsafe fn sse_rotate16(x: __m128i) -> __m128i {
+        unsafe { _mm_shuffle_epi8(x, _mm_set_epi8(13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2)) }
+    }
+
+    #[inline(always)]
+    unsafe fn sse_rotate8(x: __m128i) -> __m128i {
+        unsafe { _mm_shuffle_epi8(x, _mm_set_epi8(12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1)) }
+    }
+
+    /// Each lane's message permuted for round R into [column x, column y, diagonal x, diagonal y].
+    #[inline(always)]
+    unsafe fn permuted<const R: usize>(message: __m512i) -> __m512i {
+        const fn index<const R: usize>() -> [i32; 16] {
+            let s = &SCHEDULE[R];
+            let order = [0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15];
+            let mut out = [0i32; 16];
+            let mut word = 0;
+            while word < 16 {
+                out[word] = s[order[word]] as i32;
+                word += 1;
+            }
+            out
+        }
+        unsafe {
+            _mm512_permutexvar_epi32(
+                _mm512_loadu_si512(const { &index::<R>() } as *const [i32; 16] as *const __m512i),
+                message,
+            )
+        }
+    }
+
+    impl Wide for Sse41 {
+        const W: usize = 1;
+        type Message = [u32; 16];
+        #[inline(always)]
+        unsafe fn load(words: *const u32) -> Self {
+            unsafe { Sse41(_mm_loadu_si128(words as *const __m128i)) }
+        }
+        #[inline(always)]
+        unsafe fn store(self, words: *mut u32) {
+            unsafe { _mm_storeu_si128(words as *mut __m128i, self.0) }
+        }
+        #[inline(always)]
+        unsafe fn add(self, other: Self) -> Self {
+            unsafe { Sse41(_mm_add_epi32(self.0, other.0)) }
+        }
+        #[inline(always)]
+        unsafe fn xor(self, other: Self) -> Self {
+            unsafe { Sse41(_mm_xor_si128(self.0, other.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate16(self) -> Self {
+            unsafe { Sse41(sse_rotate16(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate12(self) -> Self {
+            unsafe { Sse41(_mm_or_si128(_mm_srli_epi32::<12>(self.0), _mm_slli_epi32::<20>(self.0))) }
+        }
+        #[inline(always)]
+        unsafe fn rotate8(self) -> Self {
+            unsafe { Sse41(sse_rotate8(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate7(self) -> Self {
+            unsafe { Sse41(_mm_or_si128(_mm_srli_epi32::<7>(self.0), _mm_slli_epi32::<25>(self.0))) }
+        }
+        #[inline(always)]
+        unsafe fn diagonalize(rows: &mut [Self; 4]) {
+            unsafe {
+                rows[1].0 = _mm_shuffle_epi32::<0x39>(rows[1].0);
+                rows[2].0 = _mm_shuffle_epi32::<0x4e>(rows[2].0);
+                rows[3].0 = _mm_shuffle_epi32::<0x93>(rows[3].0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn undiagonalize(rows: &mut [Self; 4]) {
+            unsafe {
+                rows[1].0 = _mm_shuffle_epi32::<0x93>(rows[1].0);
+                rows[2].0 = _mm_shuffle_epi32::<0x4e>(rows[2].0);
+                rows[3].0 = _mm_shuffle_epi32::<0x39>(rows[3].0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn message(blocks: &[*const u8; WIDTH_MAX]) -> [u32; 16] {
+            let mut words = [0u32; 16];
+            let block = unsafe { &*(blocks[0] as *const [u8; BLOCK_BYTES]) };
+            for (word, quad) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*quad);
+            }
+            words
+        }
+        #[inline(always)]
+        unsafe fn round_words<const R: usize>(m: &[u32; 16]) -> [Self; 4] {
+            let s = &SCHEDULE[R];
+            macro_rules! pick {
+                ($a:expr, $b:expr, $c:expr, $d:expr) => {
+                    unsafe {
+                        Sse41(_mm_setr_epi32(
+                            m[s[$a]] as i32,
+                            m[s[$b]] as i32,
+                            m[s[$c]] as i32,
+                            m[s[$d]] as i32,
+                        ))
+                    }
+                };
+            }
+            [pick!(0, 2, 4, 6), pick!(1, 3, 5, 7), pick!(8, 10, 12, 14), pick!(9, 11, 13, 15)]
+        }
+    }
+
+    impl Wide for Vl128 {
+        const W: usize = 1;
+        type Message = __m512i;
+        #[inline(always)]
+        unsafe fn pad(source: *const u8, len: usize, pad: &mut [u8; BLOCK_BYTES]) {
+            unsafe { pad_masked(source, len, pad) }
+        }
+        #[inline(always)]
+        unsafe fn load(words: *const u32) -> Self {
+            unsafe { Vl128(_mm_loadu_si128(words as *const __m128i)) }
+        }
+        #[inline(always)]
+        unsafe fn store(self, words: *mut u32) {
+            unsafe { _mm_storeu_si128(words as *mut __m128i, self.0) }
+        }
+        #[inline(always)]
+        unsafe fn add(self, other: Self) -> Self {
+            unsafe { Vl128(_mm_add_epi32(self.0, other.0)) }
+        }
+        #[inline(always)]
+        unsafe fn xor(self, other: Self) -> Self {
+            unsafe { Vl128(_mm_xor_si128(self.0, other.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate16(self) -> Self {
+            unsafe { Vl128(_mm_ror_epi32::<16>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate12(self) -> Self {
+            unsafe { Vl128(_mm_ror_epi32::<12>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate8(self) -> Self {
+            unsafe { Vl128(_mm_ror_epi32::<8>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate7(self) -> Self {
+            unsafe { Vl128(_mm_ror_epi32::<7>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn diagonalize(rows: &mut [Self; 4]) {
+            unsafe {
+                rows[1].0 = _mm_shuffle_epi32::<0x39>(rows[1].0);
+                rows[2].0 = _mm_shuffle_epi32::<0x4e>(rows[2].0);
+                rows[3].0 = _mm_shuffle_epi32::<0x93>(rows[3].0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn undiagonalize(rows: &mut [Self; 4]) {
+            unsafe {
+                rows[1].0 = _mm_shuffle_epi32::<0x93>(rows[1].0);
+                rows[2].0 = _mm_shuffle_epi32::<0x4e>(rows[2].0);
+                rows[3].0 = _mm_shuffle_epi32::<0x39>(rows[3].0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn message(blocks: &[*const u8; WIDTH_MAX]) -> __m512i {
+            unsafe { _mm512_loadu_si512(blocks[0] as *const __m512i) }
+        }
+        #[inline(always)]
+        unsafe fn round_words<const R: usize>(message: &__m512i) -> [Self; 4] {
+            unsafe {
+                let words = permuted::<R>(*message);
+                [
+                    Vl128(_mm512_castsi512_si128(words)),
+                    Vl128(_mm512_extracti32x4_epi32::<1>(words)),
+                    Vl128(_mm512_extracti32x4_epi32::<2>(words)),
+                    Vl128(_mm512_extracti32x4_epi32::<3>(words)),
+                ]
+            }
+        }
+    }
+
+    impl Wide for Vl256 {
+        const W: usize = 2;
+        type Message = [__m512i; 2];
+        #[inline(always)]
+        unsafe fn pad(source: *const u8, len: usize, pad: &mut [u8; BLOCK_BYTES]) {
+            unsafe { pad_masked(source, len, pad) }
+        }
+        #[inline(always)]
+        unsafe fn load(words: *const u32) -> Self {
+            unsafe { Vl256(_mm256_loadu_si256(words as *const __m256i)) }
+        }
+        #[inline(always)]
+        unsafe fn store(self, words: *mut u32) {
+            unsafe { _mm256_storeu_si256(words as *mut __m256i, self.0) }
+        }
+        #[inline(always)]
+        unsafe fn add(self, other: Self) -> Self {
+            unsafe { Vl256(_mm256_add_epi32(self.0, other.0)) }
+        }
+        #[inline(always)]
+        unsafe fn xor(self, other: Self) -> Self {
+            unsafe { Vl256(_mm256_xor_si256(self.0, other.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate16(self) -> Self {
+            unsafe { Vl256(_mm256_ror_epi32::<16>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate12(self) -> Self {
+            unsafe { Vl256(_mm256_ror_epi32::<12>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate8(self) -> Self {
+            unsafe { Vl256(_mm256_ror_epi32::<8>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate7(self) -> Self {
+            unsafe { Vl256(_mm256_ror_epi32::<7>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn diagonalize(rows: &mut [Self; 4]) {
+            unsafe {
+                rows[1].0 = _mm256_shuffle_epi32::<0x39>(rows[1].0);
+                rows[2].0 = _mm256_shuffle_epi32::<0x4e>(rows[2].0);
+                rows[3].0 = _mm256_shuffle_epi32::<0x93>(rows[3].0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn undiagonalize(rows: &mut [Self; 4]) {
+            unsafe {
+                rows[1].0 = _mm256_shuffle_epi32::<0x93>(rows[1].0);
+                rows[2].0 = _mm256_shuffle_epi32::<0x4e>(rows[2].0);
+                rows[3].0 = _mm256_shuffle_epi32::<0x39>(rows[3].0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn message(blocks: &[*const u8; WIDTH_MAX]) -> [__m512i; 2] {
+            unsafe {
+                [
+                    _mm512_loadu_si512(blocks[0] as *const __m512i),
+                    _mm512_loadu_si512(blocks[1] as *const __m512i),
+                ]
+            }
+        }
+        #[inline(always)]
+        unsafe fn round_words<const R: usize>(message: &[__m512i; 2]) -> [Self; 4] {
+            unsafe {
+                let a = permuted::<R>(message[0]);
+                let b = permuted::<R>(message[1]);
+                let columns = _mm512_shuffle_i32x4::<0b01_00_01_00>(a, b);
+                let diagonals = _mm512_shuffle_i32x4::<0b11_10_11_10>(a, b);
+                let columns = _mm512_shuffle_i32x4::<0b11_01_10_00>(columns, columns);
+                let diagonals = _mm512_shuffle_i32x4::<0b11_01_10_00>(diagonals, diagonals);
+                [
+                    Vl256(_mm512_castsi512_si256(columns)),
+                    Vl256(_mm512_extracti64x4_epi64::<1>(columns)),
+                    Vl256(_mm512_castsi512_si256(diagonals)),
+                    Vl256(_mm512_extracti64x4_epi64::<1>(diagonals)),
+                ]
+            }
+        }
+    }
+
+    impl Wide for Z512 {
+        const W: usize = 4;
+        type Message = [__m512i; 4];
+        #[inline(always)]
+        unsafe fn pad(source: *const u8, len: usize, pad: &mut [u8; BLOCK_BYTES]) {
+            unsafe { pad_masked(source, len, pad) }
+        }
+        #[inline(always)]
+        unsafe fn load(words: *const u32) -> Self {
+            unsafe { Z512(_mm512_loadu_si512(words as *const __m512i)) }
+        }
+        #[inline(always)]
+        unsafe fn store(self, words: *mut u32) {
+            unsafe { _mm512_storeu_si512(words as *mut __m512i, self.0) }
+        }
+        #[inline(always)]
+        unsafe fn add(self, other: Self) -> Self {
+            unsafe { Z512(_mm512_add_epi32(self.0, other.0)) }
+        }
+        #[inline(always)]
+        unsafe fn xor(self, other: Self) -> Self {
+            unsafe { Z512(_mm512_xor_si512(self.0, other.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate16(self) -> Self {
+            unsafe { Z512(_mm512_ror_epi32::<16>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate12(self) -> Self {
+            unsafe { Z512(_mm512_ror_epi32::<12>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate8(self) -> Self {
+            unsafe { Z512(_mm512_ror_epi32::<8>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn rotate7(self) -> Self {
+            unsafe { Z512(_mm512_ror_epi32::<7>(self.0)) }
+        }
+        #[inline(always)]
+        unsafe fn diagonalize(rows: &mut [Self; 4]) {
+            unsafe {
+                rows[1].0 = _mm512_shuffle_epi32::<0x39>(rows[1].0);
+                rows[2].0 = _mm512_shuffle_epi32::<0x4e>(rows[2].0);
+                rows[3].0 = _mm512_shuffle_epi32::<0x93>(rows[3].0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn undiagonalize(rows: &mut [Self; 4]) {
+            unsafe {
+                rows[1].0 = _mm512_shuffle_epi32::<0x93>(rows[1].0);
+                rows[2].0 = _mm512_shuffle_epi32::<0x4e>(rows[2].0);
+                rows[3].0 = _mm512_shuffle_epi32::<0x39>(rows[3].0);
+            }
+        }
+        #[inline(always)]
+        unsafe fn message(blocks: &[*const u8; WIDTH_MAX]) -> [__m512i; 4] {
+            unsafe {
+                [
+                    _mm512_loadu_si512(blocks[0] as *const __m512i),
+                    _mm512_loadu_si512(blocks[1] as *const __m512i),
+                    _mm512_loadu_si512(blocks[2] as *const __m512i),
+                    _mm512_loadu_si512(blocks[3] as *const __m512i),
+                ]
+            }
+        }
+        #[inline(always)]
+        unsafe fn round_words<const R: usize>(message: &[__m512i; 4]) -> [Self; 4] {
+            unsafe {
+                let (a, b, c, d) = (
+                    permuted::<R>(message[0]),
+                    permuted::<R>(message[1]),
+                    permuted::<R>(message[2]),
+                    permuted::<R>(message[3]),
+                );
+                let columns_ab = _mm512_shuffle_i32x4::<0b01_00_01_00>(a, b);
+                let diagonals_ab = _mm512_shuffle_i32x4::<0b11_10_11_10>(a, b);
+                let columns_cd = _mm512_shuffle_i32x4::<0b01_00_01_00>(c, d);
+                let diagonals_cd = _mm512_shuffle_i32x4::<0b11_10_11_10>(c, d);
+                [
+                    Z512(_mm512_shuffle_i32x4::<0b10_00_10_00>(columns_ab, columns_cd)),
+                    Z512(_mm512_shuffle_i32x4::<0b11_01_11_01>(columns_ab, columns_cd)),
+                    Z512(_mm512_shuffle_i32x4::<0b10_00_10_00>(diagonals_ab, diagonals_cd)),
+                    Z512(_mm512_shuffle_i32x4::<0b11_01_11_01>(diagonals_ab, diagonals_cd)),
+                ]
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn g<V: Wide>(rows: &mut [V; 4], x: V, y: V) {
+        unsafe {
+            let [mut a, mut b, mut c, mut d] = *rows;
+            a = a.add(x).add(b);
+            d = d.xor(a).rotate16();
+            c = c.add(d);
+            b = b.xor(c).rotate12();
+            a = a.add(y).add(b);
+            d = d.xor(a).rotate8();
+            c = c.add(d);
+            b = b.xor(c).rotate7();
+            *rows = [a, b, c, d];
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn round<V: Wide, const R: usize>(rows: &mut [V; 4], message: &V::Message) {
+        unsafe {
+            let [column_x, column_y, diagonal_x, diagonal_y] = V::round_words::<R>(message);
+            g(rows, column_x, column_y);
+            V::diagonalize(rows);
+            g(rows, diagonal_x, diagonal_y);
+            V::undiagonalize(rows);
+        }
+    }
+
+    /// Runs every leaf's chain side by side, one leaf per 128-bit lane, and writes leaf i's chaining value to out[i].
+    #[inline(always)]
+    pub(super) unsafe fn leaves<V: Wide>(leaves: &[Leaf], out: *mut Cv) {
+        assert!(!leaves.is_empty() && leaves.len() <= V::W);
+        let lane = |index: usize| &leaves[index.min(leaves.len() - 1)];
+        let blocks = |leaf: &Leaf| leaf.len.div_ceil(BLOCK_BYTES).max(1);
+        let steps = leaves.iter().map(blocks).max().unwrap_or(1);
+        let mut pads = [[0u8; BLOCK_BYTES]; WIDTH_MAX];
+        for (index, pad) in pads.iter_mut().enumerate().take(V::W) {
+            let leaf = lane(index);
+            let tail = leaf.len - (blocks(leaf) - 1) * BLOCK_BYTES;
+            if tail < BLOCK_BYTES {
+                unsafe { V::pad(leaf.ptr.add(leaf.len - tail), tail, pad) };
+            }
+        }
+        unsafe {
+            let mut cv = [V::load(IV_ROWS[0].as_ptr()), V::load(IV_ROWS[1].as_ptr())];
+            let iv_low = cv[0];
+            for step in 0..steps {
+                let mut message_blocks = [std::ptr::null(); WIDTH_MAX];
+                let mut tail = [0u32; 4 * WIDTH_MAX];
+                for index in 0..V::W {
+                    let leaf = lane(index);
+                    let count = blocks(leaf);
+                    let block = step.min(count - 1);
+                    let len = (leaf.len - block * BLOCK_BYTES).min(BLOCK_BYTES);
+                    message_blocks[index] = if len == BLOCK_BYTES {
+                        leaf.ptr.add(block * BLOCK_BYTES)
+                    } else {
+                        pads[index].as_ptr()
+                    };
+                    let mut flags = if block == 0 { leaf.start } else { 0 };
+                    if block == count - 1 {
+                        flags |= leaf.end;
+                    }
+                    tail[index * 4..index * 4 + 4].copy_from_slice(&[leaf.counter as u32, (leaf.counter >> 32) as u32, len as u32, flags]);
+                }
+                let message = V::message(&message_blocks);
+                let mut rows = [cv[0], cv[1], iv_low, V::load(tail.as_ptr())];
+                round::<V, 0>(&mut rows, &message);
+                round::<V, 1>(&mut rows, &message);
+                round::<V, 2>(&mut rows, &message);
+                round::<V, 3>(&mut rows, &message);
+                round::<V, 4>(&mut rows, &message);
+                round::<V, 5>(&mut rows, &message);
+                round::<V, 6>(&mut rows, &message);
+                cv = [rows[0].xor(rows[2]), rows[1].xor(rows[3])];
+                if leaves.iter().any(|leaf| blocks(leaf) == step + 1) {
+                    let mut words = [[0u32; 4 * WIDTH_MAX]; 2];
+                    cv[0].store(words[0].as_mut_ptr());
+                    cv[1].store(words[1].as_mut_ptr());
+                    for (index, leaf) in leaves.iter().enumerate() {
+                        if blocks(leaf) == step + 1 {
+                            let cv = out.add(index) as *mut u32;
+                            std::ptr::copy_nonoverlapping(words[0].as_ptr().add(index * 4), cv, 4);
+                            std::ptr::copy_nonoverlapping(words[1].as_ptr().add(index * 4), cv.add(4), 4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2,ssse3,sse4.1")]
+    pub(super) unsafe fn leaves_sse41(leaves: &[Leaf], out: *mut Cv) {
+        unsafe { self::leaves::<Sse41>(leaves, out) }
+    }
+
+    /// Up to WIDTH_MAX leaves in the narrowest vectors that hold them.
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw")]
+    pub(super) unsafe fn leaves_avx512(leaves: &[Leaf], out: *mut Cv) {
+        unsafe {
+            match leaves.len() {
+                1 => self::leaves::<Vl128>(leaves, out),
+                2 => self::leaves::<Vl256>(leaves, out),
+                _ => self::leaves::<Z512>(leaves, out),
             }
         }
     }
