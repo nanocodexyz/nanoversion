@@ -37,6 +37,43 @@ function escapeHtml(input: string): string {
   return input.replace(/[&<>"]/g, (ch) => (ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;"));
 }
 
+const HIGHLIGHT_BYTES_MAX = 128 * 1024;
+const HIGHLIGHT_LINES_MAX = 2000;
+const NEWLINE = 10;
+const PLAIN_PRE = '<pre style="margin:0;padding:.75rem 1rem;overflow:auto;font:13px/1.45 CommitMono,monospace">';
+const PLAIN_NOTE = '<div style="padding:.5rem 1rem;font-size:.8125rem;opacity:.7">';
+const PLAIN_DECODER = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+
+export function withinHighlightBounds(bytes: Uint8Array): boolean {
+  if (bytes.length > HIGHLIGHT_BYTES_MAX) return false;
+  let lines = 1;
+  for (let index = 0; index < bytes.length; index++) {
+    if (bytes[index] === NEWLINE && ++lines > HIGHLIGHT_LINES_MAX) return false;
+  }
+  return true;
+}
+
+export function plainFileHtml(bytes: Uint8Array, rawUrl: string): { html: string; lines: number } {
+  const head = bytes.subarray(0, Math.min(bytes.length, HIGHLIGHT_BYTES_MAX));
+  const text = PLAIN_DECODER.decode(head);
+  let end = text.length;
+  let shown = 1;
+  for (let at = text.indexOf("\n"); at >= 0; at = text.indexOf("\n", at + 1)) {
+    if (shown === HIGHLIGHT_LINES_MAX) {
+      end = at;
+      break;
+    }
+    shown++;
+  }
+  if (end === text.length && head.length < bytes.length && text.lastIndexOf("\n") > 0) {
+    end = text.lastIndexOf("\n");
+    shown = text.slice(0, end).split("\n").length;
+  }
+  const notice =
+    PLAIN_NOTE + "Too large to highlight inline: showing the first " + shown + (shown === 1 ? " line" : " lines") + ' as plain text. <a href="' + escapeHtml(rawUrl) + '" data-instant="off">Open raw</a></div>';
+  return { html: notice + PLAIN_PRE + escapeHtml(text.slice(0, end)) + "</pre>", lines: shown };
+}
+
 export function isBinaryBytes(bytes: Uint8Array): boolean {
   const limit = Math.min(bytes.length, 8000);
   for (let index = 0; index < limit; index++) if (bytes[index] === 0) return true;

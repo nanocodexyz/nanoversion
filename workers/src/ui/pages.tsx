@@ -5,7 +5,7 @@ import { Badge, Bar, type Crumb, Empty, Frame, Land, type LandItem, Main, More, 
 import { ASSET_VER, CLIENT_SCRIPT, DIFFS_CSS_HREF, FONT_HREF } from "./assets";
 import { CSS_SLOT, styled } from "./css";
 import { ApiError, type BlameResult, type DiffFile, type DiffResult, HEX, type Inner, type Located, type LogResult, REPO_NAME, Repo, type Summary, type UiEnv, blameData, diffData, entryData, historyData, hubSnapshot, logData, lookupRepoPresence, parallel, pathTarget } from "./api";
-import { highlightLinesHtml, isBinaryBytes, renderDiffHtml, renderFileHtml } from "./highlight";
+import { highlightLinesHtml, isBinaryBytes, plainFileHtml, renderDiffHtml, renderFileHtml, withinHighlightBounds } from "./highlight";
 import { type HubSnapshot, type RepoRecord } from "./hub";
 import { LANES_MAX } from "../lanes";
 import { LIVE_PATH, type LandEvent, type Snapshot } from "./live";
@@ -993,10 +993,13 @@ async function renderBlobContent(repo: Repo, id: string, path: string, file: Ext
   if (file.bytes > BLOB_RENDER_BYTES_MAX) return { kind: "large", rawUrl, bytes: file.bytes };
   const bytes = await repo.blob(file.hash);
   if (isBinaryBytes(bytes)) return { kind: "binary", rawUrl, bytes: file.bytes };
+  if (!withinHighlightBounds(bytes)) {
+    const plain = plainFileHtml(bytes, rawUrl);
+    return { kind: "code", html: plain.html, lines: plain.lines, rawUrl, bytes: file.bytes };
+  }
   const text = utf8.decode(bytes);
-  const lines = text.split("\n").length;
   const html = await renderFileHtml(path, text);
-  return { kind: "code", html, lines, rawUrl, bytes: file.bytes };
+  return { kind: "code", html, lines: text.split("\n").length, rawUrl, bytes: file.bytes };
 }
 
 async function renderDiffFiles(repo: Repo, files: DiffFile[], view: "unified" | "split"): Promise<RenderedDiffFile[]> {
@@ -1264,8 +1267,13 @@ export async function handlePage(request: Request, env: UiEnv, context: Executio
           if (readmeEntry) {
             const bytes = await repo.blob(readmeEntry.hash);
             if (!isBinaryBytes(bytes)) {
-              const text = utf8.decode(bytes);
-              readme = { name: readmeEntry.name, html: await renderFileHtml(readmeEntry.name, text), lines: text.split("\n").length };
+              if (withinHighlightBounds(bytes)) {
+                const text = utf8.decode(bytes);
+                readme = { name: readmeEntry.name, html: await renderFileHtml(readmeEntry.name, text), lines: text.split("\n").length };
+              } else {
+                const plain = plainFileHtml(bytes, "/api/r/" + repoName + "/raw/" + resolved.id + "/" + pathTarget(resolved.path ? resolved.path + "/" + readmeEntry.name : readmeEntry.name));
+                readme = { name: readmeEntry.name, html: plain.html, lines: plain.lines };
+              }
             }
           }
           const meta: PageMeta = {
