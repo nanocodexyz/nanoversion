@@ -178,6 +178,17 @@ impl LandSnapshot {
 }
 
 const LIVE_TREE_SHARDS: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const REWRITE_EDITS_PER_WORKER: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const REWRITE_WORKERS_MAX: usize = 32;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rewrite_workers(edits: usize) -> usize {
+    static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let available = *AVAILABLE.get_or_init(|| std::thread::available_parallelism().map_or(1, |count| count.get()));
+    (edits / REWRITE_EDITS_PER_WORKER).min(available).min(REWRITE_WORKERS_MAX)
+}
 
 struct Held<V> {
     value: V,
@@ -928,7 +939,8 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if edits.len() < 32
+            let workers = rewrite_workers(edits.len());
+            if workers < 2
                 || edits
                     .iter()
                     .any(|edit| edit.parts.len() < 2 || matches!(edit.change, Change::Delete { .. }))
@@ -958,22 +970,23 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 }
                 targets.push((index, entry.hash, sub_edits));
             }
-            let workers = targets.len().min(32);
+            let workers = workers.min(targets.len());
+            assert!(workers >= 2);
             let chunk_size = targets.len().div_ceil(workers);
-            let updated: Result<Vec<(usize, Hash, u64)>, Refusal> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for chunk in targets.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || -> Result<Vec<(usize, Hash, u64)>, Refusal> {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        for (index, child_hash, sub_edits) in chunk {
-                            let new_hash = self.rewrite_root_edits(child_hash, sub_edits, Flavor::Content)?;
-                            let new_tree = self.tree_shared(&new_hash)?;
-                            out.push((*index, new_hash, new_tree.bytes_total()));
-                        }
-                        Ok(out)
-                    }));
+            let rewrite = |chunk: &[(usize, Hash, Vec<Edit>)]| -> Result<Vec<(usize, Hash, u64)>, Refusal> {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (index, child_hash, sub_edits) in chunk {
+                    let new_hash = self.rewrite_root_edits(child_hash, sub_edits, Flavor::Content)?;
+                    let new_tree = self.tree_shared(&new_hash)?;
+                    out.push((*index, new_hash, new_tree.bytes_total()));
                 }
-                let mut all = Vec::with_capacity(targets.len());
+                Ok(out)
+            };
+            let updated: Result<Vec<(usize, Hash, u64)>, Refusal> = std::thread::scope(|scope| {
+                let mut chunks = targets.chunks(chunk_size);
+                let inline = chunks.next().expect("at least one subtree chunk");
+                let handles: Vec<_> = chunks.map(|chunk| scope.spawn(move || rewrite(chunk))).collect();
+                let mut all = rewrite(inline)?;
                 for handle in handles {
                     all.extend(handle.join().expect("subtree rewrite thread")?);
                 }
