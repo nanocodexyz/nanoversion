@@ -1434,7 +1434,10 @@ async function writeInWorkers(opts: Options, plan: WritePlan): Promise<Written> 
     ),
   );
   const elapsedMs = performance.now() - goSent;
-  await Promise.all(workers.map((worker) => worker.terminate()));
+  for (const worker of workers) {
+    worker.unref();
+    void worker.terminate();
+  }
   const merged: Written = {
     samples: [],
     coldSamples: [],
