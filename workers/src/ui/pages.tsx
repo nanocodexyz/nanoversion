@@ -22,6 +22,9 @@ const SSR_CACHE_SECONDS = SSR_FRESH_SECONDS + SSR_STALE_SECONDS;
 const SSR_CACHE_CONTROL = "public, max-age=" + SSR_FRESH_SECONDS + ", stale-while-revalidate=" + SSR_STALE_SECONDS;
 const SSR_STORE_CACHE_CONTROL = "public, max-age=" + SSR_CACHE_SECONDS;
 const SSR_REFRESHING_MAX = 256;
+const PAGE_MEMORY_BYTES_MAX = 4 * 1024 * 1024;
+const PAGE_MEMORY_ENTRY_MAX = 256 * 1024;
+const PAGE_MEMORY_OVERHEAD = 256;
 const DEFAULT_VARY = FRAGMENT_HEADER;
 const DEVICE_VARY = FRAGMENT_HEADER + ", sec-ch-ua-mobile, user-agent";
 const HUB_REPOS_SSR_MAX = 12;
@@ -48,6 +51,17 @@ const NAME_ORDER = new Intl.Collator();
 const HISTORY_PAGE = 60;
 const utf8 = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 const refreshing = new Set<string>();
+
+interface HeldPage {
+  bytes: Uint8Array;
+  status: number;
+  headers: [string, string][];
+  atMs: number;
+}
+
+const PAGE_HEADERS = ["content-type", "link", FRAGMENT_HEADER, TITLE_HEADER];
+const heldPages = new Map<string, HeldPage>();
+let heldPageBytes = 0;
 const RawContext = createContext<RawHtml | null>(null);
 
 function useRaw(): (html: string) => string {
@@ -267,7 +281,7 @@ function ssrCacheKey(url: URL, isFragment: boolean, device: string): Request {
   return new Request(key.toString(), { method: "GET" });
 }
 
-function buildStoredResponse(response: Response, body: ReadableStream<Uint8Array> | null, storeCacheControl: string, cachedAtMs: number): Response {
+function buildStoredResponse(response: Response, body: BodyInit | null, storeCacheControl: string, cachedAtMs: number): Response {
   const headers = new Headers(response.headers);
   headers.delete("vary");
   headers.delete("set-cookie");
@@ -288,6 +302,72 @@ function buildClientHitResponse(hit: Response, isHead: boolean, cacheControl: st
     return new Response(null, { status: hit.status, headers });
   }
   return new Response(hit.body, { status: hit.status, headers });
+}
+
+// Rendered pages that are not immutable also live in the isolate, so a warm isolate answers a repeat GET without
+// the Cache API round trip. They follow the same fresh and stale-while-revalidate windows as the edge copy.
+function recallPage(key: string): HeldPage | undefined {
+  const page = heldPages.get(key);
+  if (page === undefined) return undefined;
+  heldPages.delete(key);
+  heldPages.set(key, page);
+  return page;
+}
+
+function forgetPage(key: string): void {
+  const page = heldPages.get(key);
+  if (page === undefined) return;
+  heldPages.delete(key);
+  heldPageBytes -= page.bytes.length + key.length * 2 + PAGE_MEMORY_OVERHEAD;
+}
+
+function holdPage(key: string, bytes: Uint8Array, status: number, source: Headers, atMs: number): HeldPage {
+  const headers: [string, string][] = [];
+  for (const name of PAGE_HEADERS) {
+    const value = source.get(name);
+    if (value !== null) headers.push([name, value]);
+  }
+  const page: HeldPage = { bytes, status, headers, atMs };
+  forgetPage(key);
+  if (bytes.length > PAGE_MEMORY_ENTRY_MAX) return page;
+  heldPages.set(key, page);
+  heldPageBytes += bytes.length + key.length * 2 + PAGE_MEMORY_OVERHEAD;
+  while (heldPageBytes > PAGE_MEMORY_BYTES_MAX) {
+    const oldest = heldPages.keys().next().value as string;
+    forgetPage(oldest);
+  }
+  return page;
+}
+
+function heldPageResponse(page: HeldPage, isHead: boolean, cacheControl: string, vary: string, statusTag: string): Response {
+  const headers = new Headers(page.headers);
+  headers.set("cache-control", cacheControl);
+  headers.set("vary", vary);
+  headers.set(CACHE_STATUS_HEADER, statusTag);
+  return new Response(isHead ? null : page.bytes, { status: page.status, headers });
+}
+
+async function storeRendered(edge: Cache, cacheKey: Request, response: Response, body: ReadableStream<Uint8Array>, storeCacheControl: string, atMs: number): Promise<void> {
+  const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+  holdPage(cacheKey.url, bytes, response.status, response.headers, atMs);
+  await edge.put(cacheKey, buildStoredResponse(response, bytes, storeCacheControl, atMs));
+}
+
+function refreshPage(edge: Cache, cacheKey: Request, context: ExecutionContext, storeCacheControl: string, render: () => Promise<Response>): void {
+  if (refreshing.has(cacheKey.url) || refreshing.size >= SSR_REFRESHING_MAX) return;
+  refreshing.add(cacheKey.url);
+  context.waitUntil(
+    new Promise<void>((resolve) => setTimeout(resolve, 0))
+      .then(() => render())
+      .then((fresh) => {
+        if (fresh.status !== 200 || fresh.body === null) return fresh.body?.cancel();
+        return storeRendered(edge, cacheKey, fresh, fresh.body, storeCacheControl, Date.now());
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        refreshing.delete(cacheKey.url);
+      }),
+  );
 }
 
 async function serveCachedSsr(
@@ -313,31 +393,28 @@ async function serveCachedSsr(
   const cacheKey = ssrCacheKey(url, isFragment, vary === DEVICE_VARY ? (isMobileDevice(request) ? "m" : "d") : "");
   const clientCacheControl = immutable ? IMMUTABLE : SSR_CACHE_CONTROL;
   const storeCacheControl = immutable ? IMMUTABLE : SSR_STORE_CACHE_CONTROL;
+  if (!immutable) {
+    const held = recallPage(cacheKey.url);
+    if (held !== undefined) {
+      const ageMs = Date.now() - held.atMs;
+      if (ageMs <= SSR_FRESH_SECONDS * 1000) return heldPageResponse(held, isHead, clientCacheControl, vary, "isolate");
+      if (ageMs <= SSR_CACHE_SECONDS * 1000) {
+        refreshPage(edge, cacheKey, context, storeCacheControl, render);
+        return heldPageResponse(held, isHead, clientCacheControl, vary, "stale");
+      }
+      forgetPage(cacheKey.url);
+    }
+  }
   const hit = await edge.match(cacheKey);
   if (hit) {
     if (immutable) return buildClientHitResponse(hit, isHead, clientCacheControl, vary, "edge");
     const cachedAtMs = Number(hit.headers.get(CACHED_AT_HEADER) ?? "0");
     const ageMs = Date.now() - cachedAtMs;
-    if (cachedAtMs > 0 && ageMs <= SSR_FRESH_SECONDS * 1000) {
-      return buildClientHitResponse(hit, isHead, clientCacheControl, vary, "edge");
-    }
     if (cachedAtMs > 0 && ageMs <= SSR_CACHE_SECONDS * 1000) {
-      if (!refreshing.has(cacheKey.url) && refreshing.size < SSR_REFRESHING_MAX) {
-        refreshing.add(cacheKey.url);
-        context.waitUntil(
-          new Promise<void>((resolve) => setTimeout(resolve, 0))
-            .then(() => render())
-            .then((fresh) => {
-              if (fresh.status !== 200 || fresh.body === null) return fresh.body?.cancel();
-              return edge.put(cacheKey, buildStoredResponse(fresh, fresh.body, storeCacheControl, Date.now()));
-            })
-            .catch(() => undefined)
-            .finally(() => {
-              refreshing.delete(cacheKey.url);
-            }),
-        );
-      }
-      return buildClientHitResponse(hit, isHead, clientCacheControl, vary, "stale");
+      const page = holdPage(cacheKey.url, new Uint8Array(await hit.arrayBuffer()), hit.status, hit.headers, cachedAtMs);
+      if (ageMs <= SSR_FRESH_SECONDS * 1000) return heldPageResponse(page, isHead, clientCacheControl, vary, "edge");
+      refreshPage(edge, cacheKey, context, storeCacheControl, render);
+      return heldPageResponse(page, isHead, clientCacheControl, vary, "stale");
     }
     void hit.body?.cancel();
   }
@@ -355,12 +432,17 @@ async function serveCachedSsr(
   }
   const storedAtMs = immutable ? 0 : Date.now();
   if (isHead) {
-    context.waitUntil(edge.put(cacheKey, buildStoredResponse(response, response.body, storeCacheControl, storedAtMs)).catch(() => undefined));
+    context.waitUntil(storeMiss(edge, cacheKey, response, response.body, storeCacheControl, storedAtMs, immutable).catch(() => undefined));
     return new Response(null, { status: response.status, headers });
   }
   const [clientBody, cacheBody] = response.body.tee();
-  context.waitUntil(edge.put(cacheKey, buildStoredResponse(response, cacheBody, storeCacheControl, storedAtMs)).catch(() => undefined));
+  context.waitUntil(storeMiss(edge, cacheKey, response, cacheBody, storeCacheControl, storedAtMs, immutable).catch(() => undefined));
   return new Response(clientBody, { status: response.status, headers });
+}
+
+function storeMiss(edge: Cache, cacheKey: Request, response: Response, body: ReadableStream<Uint8Array>, storeCacheControl: string, atMs: number, immutable: boolean): Promise<void> {
+  if (immutable) return edge.put(cacheKey, buildStoredResponse(response, body, storeCacheControl, atMs));
+  return storeRendered(edge, cacheKey, response, body, storeCacheControl, atMs);
 }
 
 function Chrome(props: { meta: PageMeta; children: ReactNode }) {
