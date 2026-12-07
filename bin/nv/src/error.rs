@@ -24,8 +24,17 @@ impl From<nanoversion_core::StoreError> for NvError {
 }
 
 pub fn io(what: impl fmt::Display) -> impl FnOnce(std::io::Error) -> NvError {
-    let what = what.to_string();
-    move |error| NvError::Io { what, error }
+    move |error| NvError::Io {
+        what: what.to_string(),
+        error,
+    }
+}
+
+pub fn io_at<'a>(verb: &'a str, path: &'a std::path::Path) -> impl FnOnce(std::io::Error) -> NvError + 'a {
+    move |error| NvError::Io {
+        what: format!("{verb} {}", path.display()),
+        error,
+    }
 }
 
 pub fn state(what: impl fmt::Display) -> NvError {

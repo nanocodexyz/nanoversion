@@ -1,4 +1,4 @@
-use crate::error::{NvError, io, state};
+use crate::error::{NvError, io, io_at, state};
 use crate::state::{Index, ObjectCache, STATE_DIRECTORY, State, Tracked, decode_index, encode_index, encode_index_entries};
 use nanoversion_core::dictionary::{Dictionary, DictionaryId};
 use nanoversion_core::frame::{decode as decode_frame_body, parse as parse_frame};
@@ -51,7 +51,7 @@ type PackFetchSlot = Vec<Result<(Hash, Option<Vec<u8>>), NvError>>;
 type BlobFetchSlot = Result<Vec<(Hash, Vec<u8>)>, NvError>;
 type TreeWalkSlot = Result<(Vec<(String, Hash)>, Vec<FileEntry>), NvError>;
 type TrackedChunkSlot = Result<Vec<(usize, Vec<Tracked>)>, NvError>;
-type DecodedChunk = (usize, Range<usize>, Vec<Option<Vec<u8>>>);
+type DecodedChunk = (usize, Range<usize>, Vec<u8>, Vec<Option<Range<usize>>>);
 
 struct FrameDecoder {
     dictionaries: RwLock<BTreeMap<DictionaryId, Arc<Dictionary>>>,
@@ -227,7 +227,7 @@ fn root_prefix_string(root: &std::path::Path) -> Option<String> {
 
 fn make_parent(full: &std::path::Path) -> Result<(), NvError> {
     let parent = full.parent().ok_or_else(|| state(format!("{} has no parent", full.display())))?;
-    std::fs::create_dir_all(parent).map_err(io(format!("create {}", parent.display())))
+    std::fs::create_dir_all(parent).map_err(io_at("create", parent))
 }
 
 fn write_file_fresh(full: &std::path::Path, path: &Path, kind: Kind, bytes: &[u8]) -> Result<u128, NvError> {
@@ -240,11 +240,11 @@ fn write_file_fresh(full: &std::path::Path, path: &Path, kind: Kind, bytes: &[u8
             match std::os::unix::fs::symlink(target, full) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     make_parent(full)?;
-                    std::os::unix::fs::symlink(target, full).map_err(io(format!("symlink {}", full.display())))?;
+                    std::os::unix::fs::symlink(target, full).map_err(io_at("symlink", full))?;
                 }
-                other => other.map_err(io(format!("symlink {}", full.display())))?,
+                other => other.map_err(io_at("symlink", full))?,
             }
-            let metadata = std::fs::symlink_metadata(full).map_err(io(format!("stat {}", full.display())))?;
+            let metadata = std::fs::symlink_metadata(full).map_err(io_at("stat", full))?;
             Ok(mtime_ns(&metadata))
         }
         Kind::File | Kind::Executable => {
@@ -258,12 +258,12 @@ fn write_file_fresh(full: &std::path::Path, path: &Path, kind: Kind, bytes: &[u8
             let mut file = match options.open(full) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     make_parent(full)?;
-                    options.open(full).map_err(io(format!("create {}", full.display())))?
+                    options.open(full).map_err(io_at("create", full))?
                 }
-                other => other.map_err(io(format!("create {}", full.display())))?,
+                other => other.map_err(io_at("create", full))?,
             };
-            file.write_all(bytes).map_err(io(format!("write {}", full.display())))?;
-            let metadata = file.metadata().map_err(io(format!("stat {}", full.display())))?;
+            file.write_all(bytes).map_err(io_at("write", full))?;
+            let metadata = file.metadata().map_err(io_at("stat", full))?;
             Ok(mtime_ns(&metadata))
         }
     }
@@ -993,12 +993,13 @@ impl Work {
                                 }
                             }
                         };
-                        let mut decoded: Vec<Option<Vec<u8>>> = Vec::with_capacity(group.len());
+                        let mut data: Vec<u8> = Vec::new();
+                        let mut spans: Vec<Option<Range<usize>>> = Vec::with_capacity(group.len());
                         let mut chunk_bytes = 0u64;
                         let mut frame_cursor = 0usize;
                         for file in group {
                             if shared_ref.contains_key(&file.blob) {
-                                decoded.push(None);
+                                spans.push(None);
                                 continue;
                             }
                             let Some(frame) = &frames[frame_cursor] else {
@@ -1012,7 +1013,7 @@ impl Work {
                             frame_cursor += 1;
                             chunk_bytes += frame.len() as u64;
                             let bytes = match decoder.decode(objects, Namespace::Blob, &file.blob, frame, &mut local_dict) {
-                                Ok(raw) => raw.into_owned(),
+                                Ok(raw) => raw,
                                 Err(error) => {
                                     failed.store(true, Ordering::Relaxed);
                                     *slot = Some(NvError::Refused(Refusal::Store(error)));
@@ -1029,11 +1030,13 @@ impl Work {
                                 )));
                                 return;
                             }
-                            decoded.push(Some(bytes));
+                            let start = data.len();
+                            data.extend_from_slice(&bytes);
+                            spans.push(Some(start..data.len()));
                         }
                         fetched_objects.fetch_add(wants.len() as u64, Ordering::Relaxed);
                         fetched_bytes.fetch_add(chunk_bytes, Ordering::Relaxed);
-                        if tx.send((idx, range, decoded)).is_err() {
+                        if tx.send((idx, range, data, spans)).is_err() {
                             break;
                         }
                     }
@@ -1055,14 +1058,14 @@ impl Work {
                             let guard = rx.lock().expect("chunk receiver lock");
                             guard.recv()
                         };
-                        let Ok((chunk_idx, range, decoded)) = received else {
+                        let Ok((chunk_idx, range, data, spans)) = received else {
                             break;
                         };
                         let group = &files[range];
                         let mut chunk_tracked = Vec::with_capacity(group.len());
-                        for (file, raw_opt) in group.iter().zip(decoded) {
-                            let bytes: &[u8] = match &raw_opt {
-                                Some(raw) => raw.as_slice(),
+                        for (file, span) in group.iter().zip(spans) {
+                            let bytes: &[u8] = match span {
+                                Some(span) => &data[span],
                                 None => match shared_ref.get(&file.blob) {
                                     Some(shared) => {
                                         if shared.len() as u64 != file.bytes {
@@ -1239,25 +1242,25 @@ impl Work {
         }
         let full = self.root.join(path.as_str());
         let parent = full.parent().expect("file has a parent directory");
-        std::fs::create_dir_all(parent).map_err(io(format!("create {}", parent.display())))?;
+        std::fs::create_dir_all(parent).map_err(io_at("create", parent))?;
         if let Ok(existing) = std::fs::symlink_metadata(&full) {
             if existing.is_dir() {
-                std::fs::remove_dir(&full).map_err(io(format!("replace directory {}", full.display())))?;
+                std::fs::remove_dir(&full).map_err(io_at("replace directory", &full))?;
             } else {
-                std::fs::remove_file(&full).map_err(io(format!("replace {}", full.display())))?;
+                std::fs::remove_file(&full).map_err(io_at("replace", &full))?;
             }
         }
         if kind == Kind::Symlink {
             let target = std::str::from_utf8(bytes).map_err(|_| state(format!("symlink {} target is not utf-8", path.as_str())))?;
-            std::os::unix::fs::symlink(target, &full).map_err(io(format!("symlink {}", full.display())))?;
+            std::os::unix::fs::symlink(target, &full).map_err(io_at("symlink", &full))?;
         } else {
             let temporary = parent.join(format!(".nv-tmp-{}", Hash::of(path.as_str().as_bytes()).to_hex()));
-            std::fs::write(&temporary, bytes).map_err(io(format!("write {}", temporary.display())))?;
+            std::fs::write(&temporary, bytes).map_err(io_at("write", &temporary))?;
             let mode = if kind == Kind::Executable { 0o755 } else { 0o644 };
             std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode)).map_err(io("set permissions"))?;
-            std::fs::rename(&temporary, &full).map_err(io(format!("rename to {}", full.display())))?;
+            std::fs::rename(&temporary, &full).map_err(io_at("rename to", &full))?;
         }
-        let metadata = std::fs::symlink_metadata(&full).map_err(io(format!("stat {}", full.display())))?;
+        let metadata = std::fs::symlink_metadata(&full).map_err(io_at("stat", &full))?;
         Ok(mtime_ns(&metadata))
     }
 
@@ -1266,7 +1269,7 @@ impl Work {
         match std::fs::remove_file(&full) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io(format!("remove {}", full.display()))(error)),
+            Err(error) => return Err(io_at("remove", &full)(error)),
         }
         let mut parent = full.parent().map(PathBuf::from);
         while let Some(directory) = parent {
@@ -1306,7 +1309,7 @@ impl Work {
 
     fn working_files(&self, directory: &std::path::Path, prefix: &str, out: &mut Vec<(Path, PathBuf, Metadata)>) -> Result<(), NvError> {
         let mut names: Vec<(String, PathBuf)> = Vec::new();
-        for entry in std::fs::read_dir(directory).map_err(io(format!("read {}", directory.display())))? {
+        for entry in std::fs::read_dir(directory).map_err(io_at("read", directory))? {
             let entry = entry.map_err(io("read directory entry"))?;
             let name = entry
                 .file_name()
@@ -1320,7 +1323,7 @@ impl Work {
                 continue;
             }
             let relative = join(prefix, &name);
-            let metadata = std::fs::symlink_metadata(&full).map_err(io(format!("stat {}", full.display())))?;
+            let metadata = std::fs::symlink_metadata(&full).map_err(io_at("stat", &full))?;
             if metadata.is_dir() {
                 if self.state.wants_directory(&relative) {
                     self.working_files(&full, &relative, out)?;
@@ -1334,11 +1337,11 @@ impl Work {
 
     pub fn read_content(full: &std::path::Path, kind: Kind) -> Result<Vec<u8>, NvError> {
         if kind == Kind::Symlink {
-            let target = std::fs::read_link(full).map_err(io(format!("read link {}", full.display())))?;
+            let target = std::fs::read_link(full).map_err(io_at("read link", full))?;
             let text = target.to_str().ok_or_else(|| state("symlink target is not utf-8"))?;
             return Ok(text.as_bytes().to_vec());
         }
-        std::fs::read(full).map_err(io(format!("read {}", full.display())))
+        std::fs::read(full).map_err(io_at("read", full))
     }
 
     pub fn scan(&mut self) -> Result<Vec<LocalChange>, NvError> {

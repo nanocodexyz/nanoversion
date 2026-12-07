@@ -1,4 +1,4 @@
-use crate::error::{NvError, io, state};
+use crate::error::{NvError, io, io_at, state};
 use nanoversion_core::{Hash, Kind, Namespace, Path};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -234,14 +234,14 @@ impl ObjectCache {
                 if bytes_used + bytes_new <= self.bytes_max {
                     break;
                 }
-                std::fs::remove_file(&path).map_err(io(format!("evict {}", path.display())))?;
+                std::fs::remove_file(&path).map_err(io_at("evict", &path))?;
                 bytes_used = bytes_used.saturating_sub(file_bytes);
             }
         }
         self.bytes_used = Some(bytes_used + bytes_new);
         let path = self.path(namespace, key);
         let directory = path.parent().expect("cache path has a namespace directory");
-        std::fs::create_dir_all(directory).map_err(io(format!("create {}", directory.display())))?;
+        std::fs::create_dir_all(directory).map_err(io_at("create", directory))?;
         let temporary = self.root.join(format!("tmp-{}", key.to_hex()));
         std::fs::write(&temporary, bytes).map_err(io("write cache object"))?;
         std::fs::rename(&temporary, &path).map_err(io("rename cache object"))
