@@ -48,7 +48,7 @@ interface Item {
   deleted?: boolean;
 }
 
-type Value = string | undefined | { text?: string; href?: string; tone?: string; hidden?: boolean; ms?: number; values?: number[]; items?: Item[] };
+type Value = string | number | undefined | { text?: string; href?: string; tone?: string; hidden?: boolean; ms?: number; values?: number[]; items?: Item[] };
 
 interface Page {
   html: string;
@@ -100,7 +100,7 @@ function sparkPath(values: number[]): string {
   if (values.length < 2) return "";
   const top = Math.max(...values);
   const step = SPARK_WIDTH / (values.length - 1);
-  return "M" + values.map((v, i) => (i * step).toFixed(1) + "," + (top === 0 ? SPARK_HEIGHT : SPARK_HEIGHT - (v / top) * (SPARK_HEIGHT - 2)).toFixed(1)).join("L");
+  return "M" + values.map((v, i) => (i * step).toFixed(1) + "," + (SPARK_HEIGHT - (v / (top || 1)) * (SPARK_HEIGHT - 2)).toFixed(1)).join("L");
 }
 
 function fill(root: Element, values: Record<string, Value>): void {
@@ -110,14 +110,14 @@ function fill(root: Element, values: Record<string, Value>): void {
     const el = root.matches(selector) ? root : $(root, selector);
     if (v === undefined || !el) continue;
     if (typeof v !== "object") {
-      el.textContent = v;
+      el.textContent = v as string;
       continue;
     }
     if (v.values) {
       const [area, line] = $$(el, "path");
       const d = sparkPath(v.values);
-      area?.setAttribute("d", d && d + "L" + SPARK_WIDTH + "," + SPARK_HEIGHT + "L0," + SPARK_HEIGHT + "Z");
-      line?.setAttribute("d", d);
+      area.setAttribute("d", d && d + "L" + SPARK_WIDTH + "," + SPARK_HEIGHT + "L0," + SPARK_HEIGHT + "Z");
+      line.setAttribute("d", d);
     }
     if (v.ms !== undefined) {
       el.setAttribute("data-ms", "" + v.ms);
@@ -179,15 +179,8 @@ let socket: WebSocket | null = null;
 let socketState = "connecting";
 let retryMs = RETRY_MIN_MS;
 let onMessage: ((msg: LiveMessage) => void) | null = null;
-let teardown: (() => void) | null = null;
-
-const addTeardown = (run: () => void) => {
-  const prev = teardown;
-  teardown = () => {
-    run();
-    prev?.();
-  };
-};
+const teardowns: (() => void)[] = [];
+const addTeardown = (run: () => void) => teardowns.push(run);
 
 function showState(state: string): void {
   socketState = state;
@@ -250,19 +243,17 @@ function renderLand(tpl: HTMLTemplateElement, land: LandEvent, showRepo: boolean
   });
 }
 
-function feed(list: HTMLElement, render: (land: LandEvent) => HTMLElement, more?: (n: number) => HTMLElement) {
+function feed(list: HTMLElement, render: (land: LandEvent) => HTMLElement, more: (n: number) => HTMLElement) {
   let queued: LandEvent[] = [];
   let dropped = 0;
   let pending = 0;
   const draw = () => {
     pending = 0;
     if (doc.hidden) return;
-    const items = queued;
-    const extra = dropped + Math.max(0, items.length - FEED_ROWS_MAX);
+    const rows = queued.map(render).reverse();
+    if (dropped > 0) rows.push(more(dropped));
     queued = [];
     dropped = 0;
-    const rows = items.slice(-FEED_ROWS_MAX).map(render).reverse();
-    if (extra > 0 && more) rows.push(more(extra));
     rows.forEach(flash);
     list.prepend(...rows);
     while (list.children.length > FEED_ROWS_MAX) list.lastElementChild!.remove();
@@ -290,8 +281,7 @@ function laneHeat(page: Element): ((lanes: LiveMessage["lanes"]) => void) | null
   const strip = $(page, "[data-heat]");
   if (!strip) return null;
   const cells = [...strip.children] as HTMLElement[];
-  const seed: number[] = JSON.parse(strip.getAttribute("data-heat") ?? "[]");
-  const heat = cells.map((_, i) => seed[i] ?? 0);
+  const heat: number[] = JSON.parse(strip.dataset.heat!);
   let at = now();
   let pending = 0;
   const paint = () => {
@@ -316,30 +306,22 @@ function laneHeat(page: Element): ((lanes: LiveMessage["lanes"]) => void) | null
 }
 
 function mount(root: Element): void {
-  teardown?.();
-  teardown = null;
+  teardowns.splice(0).forEach((run) => run());
   onMessage = null;
   const page = $(root, "[data-page]");
-  const attr = (name: string) => page?.getAttribute(name);
-  ensureSocket(attr("data-live-path") ?? "");
-  const mode = attr("data-mode") ?? "static";
+  const { mode, livePath, series: seedJson } = page?.dataset ?? {};
+  ensureSocket(livePath ?? "");
   if (!page || mode === "static") return;
 
-  const list = $(page, '[data-stream="lands"]');
-  const landTpl = $<HTMLTemplateElement>(page, 'template[data-tpl="land"]');
-  const moreTpl = $<HTMLTemplateElement>(page, 'template[data-tpl="more"]');
+  const list = $(page, '[data-stream="lands"]')!;
+  const landTpl = $<HTMLTemplateElement>(page, 'template[data-tpl="land"]')!;
+  const moreTpl = $<HTMLTemplateElement>(page, 'template[data-tpl="more"]')!;
   const seen = new Set<string>();
   let newest = 0;
-  if (list) {
-    $$(list, '[data-slot="message"]').forEach((a) => seen.add(a.getAttribute("href")!.split("/").pop()!));
-    $$(list, "time[data-ms]").forEach((t) => (newest = Math.max(newest, +t.getAttribute("data-ms")!)));
-  }
-  const push =
-    list && landTpl
-      ? feed(list, (land) => renderLand(landTpl, land, mode === "hub"), moreTpl ? (n) => stamp(moreTpl, { count: "+" + n, label: "more land" + (n === 1 ? "" : "s") }) : undefined)
-      : null;
+  $$(list, '[data-slot="message"]').forEach((a) => seen.add(a.getAttribute("href")!.split("/").pop()!));
+  $$(list, "time[data-ms]").forEach((t) => (newest = Math.max(newest, +t.dataset.ms!)));
+  const push = feed(list, (land) => renderLand(landTpl, land, mode === "hub"), (n) => stamp(moreTpl, { count: "+" + n, label: "more land" + (n === 1 ? "" : "s") }));
   const pushLands = (items: LandEvent[], more: number, after = 0) => {
-    if (!push) return;
     const fresh = items.filter((l) => {
       if (l.time < after || seen.has(l.id)) return false;
       seen.add(l.id);
@@ -347,18 +329,18 @@ function mount(root: Element): void {
       return true;
     });
     if (fresh.length || more) {
-      $(list!, "[data-empty]")?.remove();
+      $(list, "[data-empty]")?.remove();
       push(fresh, more);
     }
   };
-  const seed = JSON.parse(attr("data-series") ?? "{}");
+  const seed = JSON.parse(seedJson!);
   let paint: (msg?: LiveMessage) => void;
   let take: (item: LiveItem, t: number) => void;
 
   if (mode === "repo") {
-    const landsR = series(seed.lands ?? []);
-    const rebasedR = series(seed.rebased ?? []);
-    const conflictsR = series(seed.conflicts ?? []);
+    const landsR = series(seed.lands);
+    const rebasedR = series(seed.rebased);
+    const conflictsR = series(seed.conflicts);
     const heat = laneHeat(page);
     paint = (msg) => {
       const t = now();
@@ -367,9 +349,9 @@ function mount(root: Element): void {
       fill(page, {
         rate: rate(perSecond(values, 5)),
         spark: { values },
-        agents: msg?.agents === undefined ? undefined : "" + msg.agents,
+        agents: msg?.agents,
         rebased: (Math.round((perSecond(rebasedR.values(t), 60) / lpm) * 100) || 0) + "%",
-        conflicts: "" + Math.round(perSecond(conflictsR.values(t), 60) * 60),
+        conflicts: Math.round(perSecond(conflictsR.values(t), 60) * 60),
       });
       heat?.(msg?.lanes);
     };
@@ -383,13 +365,12 @@ function mount(root: Element): void {
       }
     };
   } else {
-    const globalR = series(Array.isArray(seed) ? seed : []);
-    const reposList = $(page, '[data-stream="repos"]');
-    const repoTpl = $<HTMLTemplateElement>(page, 'template[data-tpl="repo"]');
+    const globalR = series(seed);
+    const reposList = $(page, '[data-stream="repos"]')!;
+    const repoTpl = $<HTMLTemplateElement>(page, 'template[data-tpl="repo"]')!;
     let repoCount = 0;
     let landsTotal = 0;
     const upsert = (r: RepoRecord, create: boolean) => {
-      if (!reposList) return;
       const rates = r.rates ?? [];
       const vals = {
         name: r.name,
@@ -401,10 +382,10 @@ function mount(root: Element): void {
       };
       let card = $(reposList, '[data-key="' + CSS.escape(r.name) + '"]');
       if (card) fill(card, vals);
-      else if (create && repoTpl) {
+      else if (create) {
         card = stamp(repoTpl, vals);
         card.setAttribute("data-key", r.name);
-        $(card, "a")?.setAttribute("href", "/" + r.name);
+        $(card, "a")!.setAttribute("href", "/" + r.name);
         $(reposList, "[data-empty]")?.remove();
         reposList.prepend(card);
         reposList.children[HUB_CARDS_MAX]?.remove();
@@ -416,7 +397,7 @@ function mount(root: Element): void {
       repoCount = msg?.repoCount ?? repoCount;
       landsTotal = msg?.landsTotal ?? landsTotal;
       const values = globalR.values(now());
-      fill(page, { repos: "" + repoCount, lands: fmt(landsTotal), rate: rate(perSecond(values, 5)), spark: { values } });
+      fill(page, { repos: repoCount, lands: fmt(landsTotal), rate: rate(perSecond(values, 5)), spark: { values } });
     };
     take = (item, t) => globalR.add(countOf(item), t);
   }
@@ -462,7 +443,7 @@ function entry(href: string) {
 
 function eligible(event: Event): URL | null {
   const a = (event.target as Element).closest?.("a");
-  if (!a || !swappable || a.target || a.hasAttribute("download") || a.getAttribute("data-instant") === "off") return null;
+  if (!a || !swappable || a.target || a.hasAttribute("download") || a.dataset.instant === "off") return null;
   const url = new URL(a.href);
   if (url.origin !== location.origin || (url.pathname === location.pathname && url.search === location.search && url.hash) || SKIP.test(url.pathname)) return null;
   return url;
@@ -470,24 +451,23 @@ function eligible(event: Event): URL | null {
 
 async function go(href: string, push: boolean): Promise<void> {
   const current = ++generation;
-  const root = app!;
-  root.setAttribute("aria-busy", "true");
+  app!.setAttribute("aria-busy", "true");
   const page = await entry(href).page;
   if (current !== generation) return;
-  root.removeAttribute("aria-busy");
+  app!.removeAttribute("aria-busy");
   if (!page) return location.assign(href);
   if (push) {
     history.replaceState({ ...history.state, scrollY }, "");
     history.pushState({ scrollY: 0 }, "", href);
   }
   const swap = () => {
-    (root as Element & { setHTMLUnsafe(html: string): void }).setHTMLUnsafe(page.html);
+    (app as Element & { setHTMLUnsafe(html: string): void }).setHTMLUnsafe(page.html);
     doc.title = page.title;
     const hash = new URL(href).hash;
     const target = hash && doc.getElementById(decodeURIComponent(hash.slice(1)));
     if (target) target.scrollIntoView();
     else scrollTo(0, +history.state?.scrollY || 0);
-    mount(root);
+    mount(app!);
     prefetchNav();
   };
   if (!matchMedia("(prefers-reduced-motion: reduce)").matches && doc.startViewTransition) doc.startViewTransition(swap);
@@ -506,13 +486,13 @@ function prefetchNav(): void {
   });
 }
 
-doc.onpointerdown = doc.ontouchstart = (event: Event) => {
+doc.onpointerdown = (event: Event) => {
   const url = eligible(event);
   if (url) entry(url.href);
 };
 setInterval(() => {
   const t = now();
-  for (const el of $$(doc, "time[data-ms]")) el.textContent = ago(+el.getAttribute("data-ms")!, t);
+  for (const el of $$(doc, "time[data-ms]")) el.textContent = ago(+el.dataset.ms!, t);
 }, TICK_MS);
 doc.onpointerover = (event) => {
   const url = eligible(event);
@@ -526,9 +506,9 @@ doc.onclick = (event) => {
   const url = eligible(event);
   if (!url) return;
   event.preventDefault();
-  void go(url.href, true);
+  go(url.href, true);
 };
-onpopstate = () => swappable && void go(location.href, false);
+onpopstate = () => swappable && go(location.href, false);
 history.scrollRestoration = "manual";
-if (app) mount(app);
+mount(app!);
 prefetchNav();
