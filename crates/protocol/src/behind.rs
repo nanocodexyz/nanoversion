@@ -13,7 +13,7 @@ const BUFFER_FLUSH_THRESHOLD: usize = 256;
 const INLINE_PUTS_MAX: usize = 64;
 
 type ObjectMap = HashMap<(Namespace, Hash), Arc<[u8]>, KeyHashed>;
-type StagedItem = (Namespace, Hash, Arc<[u8]>);
+type StagedItem = (Namespace, Hash, Arc<[u8]>, Option<Hash>);
 
 pub struct Writers {
     queue: Queue,
@@ -66,7 +66,7 @@ impl Batch {
         self.inflight.fetch_add(objects.len() as u64, Ordering::AcqRel);
         let mut map = self.objects.write().expect("write-behind objects lock");
         map.reserve(objects.len());
-        for (namespace, key, bytes) in objects {
+        for (namespace, key, bytes, _) in objects {
             map.insert((*namespace, *key), Arc::clone(bytes));
         }
     }
@@ -289,8 +289,8 @@ fn run_chunk<S: ObjectStore>(store: &S, chunk: WorkChunk) {
     let mut result = Ok(());
     if last_index > 0 {
         let guard = enter_put_batch();
-        for (namespace, key, bytes) in &chunk.items[..last_index] {
-            if let Err(error) = store.put(*namespace, key, bytes) {
+        for item in &chunk.items[..last_index] {
+            if let Err(error) = write_item(store, item) {
                 result = Err(error);
                 break;
             }
@@ -298,13 +298,19 @@ fn run_chunk<S: ObjectStore>(store: &S, chunk: WorkChunk) {
         drop(guard);
     }
     if result.is_ok() {
-        let (namespace, key, bytes) = &chunk.items[last_index];
-        result = store.put(*namespace, key, bytes);
+        result = write_item(store, &chunk.items[last_index]);
     }
     if result.is_ok() && has_put_staged() {
         result = store.put_many(&[]);
     }
     chunk.batch.finish_many(count, result);
+}
+
+fn write_item<S: ObjectStore>(store: &S, (namespace, key, bytes, base): &StagedItem) -> Result<(), StoreError> {
+    match base {
+        Some(base) => store.put_delta(*namespace, key, bytes, base),
+        None => store.put(*namespace, key, bytes),
+    }
 }
 
 fn run_put<S: ObjectStore>(store: &S, put: Put) {
@@ -359,6 +365,17 @@ impl<S> WriteBehind<S> {
         queue.push_chunks(&self.batch, pending);
     }
 
+    fn buffer(&self, item: StagedItem) {
+        let should_flush = {
+            let mut buffered = self.buffered.lock().expect("write-behind buffer lock");
+            buffered.push(item);
+            buffered.len() >= BUFFER_FLUSH_THRESHOLD
+        };
+        if should_flush {
+            self.flush_buffer();
+        }
+    }
+
     pub fn drain(&self) -> Result<(), StoreError> {
         self.flush_buffer();
         match &self.queue {
@@ -398,21 +415,13 @@ impl<S: ObjectStore + RefStore> ObjectStore for WriteBehind<S> {
         match &self.queue {
             None => self.repo.store.put(namespace, key, bytes),
             Some(Queue::Threads(_)) => {
-                let shared: Arc<[u8]> = Arc::from(bytes);
-                let should_flush = {
-                    let mut buffered = self.buffered.lock().expect("write-behind buffer lock");
-                    buffered.push((namespace, *key, shared));
-                    buffered.len() >= BUFFER_FLUSH_THRESHOLD
-                };
-                if should_flush {
-                    self.flush_buffer();
-                }
+                self.buffer((namespace, *key, Arc::from(bytes), None));
                 Ok(())
             }
             Some(Queue::Held(held)) => {
-                let item = [(namespace, *key, Arc::from(bytes))];
+                let item = [(namespace, *key, Arc::from(bytes), None)];
                 self.batch.stage_many(&item);
-                let (namespace, key, bytes) = item.into_iter().next().expect("one item");
+                let (namespace, key, bytes, _) = item.into_iter().next().expect("one item");
                 held.lock().expect("held puts lock").push_back(Put {
                     namespace,
                     key,
@@ -445,7 +454,11 @@ impl<S: ObjectStore + RefStore> ObjectStore for WriteBehind<S> {
             Some(Queue::Threads(_)) => {
                 let should_flush = {
                     let mut buffered = self.buffered.lock().expect("write-behind buffer lock");
-                    buffered.extend(objects.iter().map(|(namespace, key, bytes)| (*namespace, *key, Arc::from(*bytes))));
+                    buffered.extend(
+                        objects
+                            .iter()
+                            .map(|(namespace, key, bytes)| (*namespace, *key, Arc::from(*bytes), None)),
+                    );
                     buffered.len() >= BUFFER_FLUSH_THRESHOLD
                 };
                 if should_flush {
@@ -456,11 +469,11 @@ impl<S: ObjectStore + RefStore> ObjectStore for WriteBehind<S> {
             Some(Queue::Held(held)) => {
                 let staged: Vec<StagedItem> = objects
                     .iter()
-                    .map(|(namespace, key, bytes)| (*namespace, *key, Arc::from(*bytes)))
+                    .map(|(namespace, key, bytes)| (*namespace, *key, Arc::from(*bytes), None))
                     .collect();
                 self.batch.stage_many(&staged);
                 let mut guard = held.lock().expect("held puts lock");
-                for (namespace, key, bytes) in staged {
+                for (namespace, key, bytes, _) in staged {
                     guard.push_back(Put {
                         namespace,
                         key,
@@ -488,7 +501,7 @@ impl<S: ObjectStore + RefStore> ObjectStore for WriteBehind<S> {
         }
         {
             let buffered = self.buffered.lock().expect("write-behind buffer lock");
-            for (ns, k, bytes) in buffered.iter().rev() {
+            for (ns, k, bytes, _) in buffered.iter().rev() {
                 if *ns == namespace && k == key {
                     return Ok(Some(bytes.to_vec()));
                 }
@@ -501,10 +514,14 @@ impl<S: ObjectStore + RefStore> ObjectStore for WriteBehind<S> {
     }
 
     fn put_delta(&self, namespace: Namespace, key: &Hash, bytes: &[u8], base: &Hash) -> Result<(), StoreError> {
-        if self.queue.is_some() {
-            return self.put(namespace, key, bytes);
+        match &self.queue {
+            Some(Queue::Threads(_)) if !matches!(namespace, Namespace::Derived(DERIVED_ROOT_TREE)) => {
+                self.buffer((namespace, *key, Arc::from(bytes), Some(*base)));
+                Ok(())
+            }
+            Some(_) => self.put(namespace, key, bytes),
+            None => self.repo.store.put_delta(namespace, key, bytes, base),
         }
-        self.repo.store.put_delta(namespace, key, bytes, base)
     }
 
     fn get_frame(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
@@ -536,8 +553,8 @@ impl<S: ObjectStore + RefStore> RefStore for WriteBehind<S> {
         self.batch.drain()?;
         let swapped = {
             let _batch = enter_put_batch();
-            for (namespace, key, bytes) in &inline {
-                self.repo.store.put(*namespace, key, bytes)?;
+            for item in &inline {
+                write_item(&self.repo.store, item)?;
             }
             self.repo.store.compare_and_swap(name, expected, new)?
         };
