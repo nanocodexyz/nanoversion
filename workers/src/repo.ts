@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { encodeAuthorize } from "./auth";
-import { type Answer, type WsAnswer, concat, encodeWsWriteFrames, encodeWsWriteResponse, toHex } from "./codec";
+import { type Answer, type WsAnswer, WS_FRAME_HEADER_BYTES, concat, encodeWsWriteFrames, encodeWsWriteResponse, toHex } from "./codec";
 import { Combiner, type Queued, type RepoStorage, type Seed, type Sink } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
 import { type PackEntry, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES, encodePack, indexPack } from "./pack";
@@ -44,6 +44,7 @@ export const WS_LANE_HEADER = "x-nv-ws-lane";
 export const WS_HINT_HEADER = "x-nv-ws-hint";
 export const WS_INFLIGHT_MAX = 8192;
 export const WS_INFLIGHT_BYTES_MAX = 16 * 1024 * 1024;
+export const WS_SEND_BYTES_MAX = 1024 * 1024 - 64 * 1024;
 export const SEED_KEY_SUFFIX = "/seed-bundle";
 export const SEED_INLINE_BYTES_MAX = 8 * 1024 * 1024;
 export const SEED_CACHE_BYTES_MAX = 32 * 1024 * 1024;
@@ -151,6 +152,7 @@ interface WsWriteMeta {
   lane: number;
   hint?: number;
   auth: string;
+  busy?: boolean;
 }
 
 interface LogBatch {
@@ -346,6 +348,7 @@ export class RepoObject extends DurableObject<Env> {
   private wsMetas = new WeakMap<WebSocket, WsWriteMeta>();
   private wsSinks = new WeakMap<WebSocket, Sink>();
   private wsOut = new Map<WebSocket, WsAnswer[]>();
+  private wsBusy = new Map<WebSocket, number>();
   private wsFlushing = false;
   private wsInflight = 0;
   private wsInflightBytes = 0;
@@ -355,6 +358,13 @@ export class RepoObject extends DurableObject<Env> {
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
+    for (const socket of state.getWebSockets(WS_WRITE_TAG)) {
+      const meta = socket.deserializeAttachment() as WsWriteMeta | null;
+      if (meta?.busy !== true) continue;
+      try {
+        socket.close(1012, "restarted with writes in flight");
+      } catch {}
+    }
     void state.blockConcurrencyWhile(async () => {
       const sql = state.storage.sql;
       const tables = new Set(sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").toArray().map((row) => row.name));
@@ -1285,11 +1295,25 @@ export class RepoObject extends DurableObject<Env> {
       settle: (entry: Queued, answer: Answer): void => {
         this.wsInflight--;
         this.wsInflightBytes -= entry.body.length;
+        this.wsMark(socket, -1);
         this.wsAnswer(socket, entry.slot, answer.status, answer.body);
       },
     };
     this.wsSinks.set(socket, sink);
     return sink;
+  }
+
+  private wsMark(socket: WebSocket, delta: number): void {
+    const before = this.wsBusy.get(socket) ?? 0;
+    const after = before + delta;
+    if (after <= 0) this.wsBusy.delete(socket);
+    else this.wsBusy.set(socket, after);
+    if ((before === 0) === (after === 0)) return;
+    const meta = this.wsMeta(socket);
+    if (meta === null) return;
+    try {
+      socket.serializeAttachment({ ...meta, busy: after > 0 });
+    } catch {}
   }
 
   private wsAnswer(socket: WebSocket, tag: number, status: number, body: Uint8Array): void {
@@ -1306,11 +1330,26 @@ export class RepoObject extends DurableObject<Env> {
     const out = this.wsOut;
     this.wsOut = new Map();
     for (const [socket, answers] of out) {
-      try {
-        socket.send(answers.length === 1 ? encodeWsWriteResponse(answers[0].tag, answers[0].status, answers[0].body) : encodeWsWriteFrames(answers));
-      } catch (error) {
-        this.counts.wsSendFailures++;
-        console.error("ws send of " + answers.length + " answers failed: " + String(error));
+      let start = 0;
+      while (start < answers.length) {
+        let end = start + 1;
+        let bytes = 8 + WS_FRAME_HEADER_BYTES + answers[start].body.length;
+        while (end < answers.length && bytes + WS_FRAME_HEADER_BYTES + answers[end].body.length <= WS_SEND_BYTES_MAX) {
+          bytes += WS_FRAME_HEADER_BYTES + answers[end].body.length;
+          end++;
+        }
+        const chunk = answers.slice(start, end);
+        start = end;
+        try {
+          socket.send(chunk.length === 1 ? encodeWsWriteResponse(chunk[0].tag, chunk[0].status, chunk[0].body) : encodeWsWriteFrames(chunk));
+        } catch (error) {
+          this.counts.wsSendFailures++;
+          console.error("ws send of " + chunk.length + " answers failed: " + String(error));
+          try {
+            socket.close(1011, "answer send failed");
+          } catch {}
+          break;
+        }
       }
     }
   }
@@ -1354,11 +1393,13 @@ export class RepoObject extends DurableObject<Env> {
     void this.adoptDictionary(combiner, scope).catch(() => {});
     this.wsInflight++;
     this.wsInflightBytes += body.length;
+    this.wsMark(socket, 1);
     combiner.enqueue("POST", "/v1/write", body, this.wsSink(socket), tag);
   }
 
   webSocketClose(socket: WebSocket, code: number): void {
     this.wsOut.delete(socket);
+    this.wsBusy.delete(socket);
     try {
       socket.close(code === 1005 || code === 1006 ? 1000 : code, "closed");
     } catch {}
@@ -1366,6 +1407,7 @@ export class RepoObject extends DurableObject<Env> {
 
   webSocketError(socket: WebSocket): void {
     this.wsOut.delete(socket);
+    this.wsBusy.delete(socket);
     try {
       socket.close(1011, "error");
     } catch {}
