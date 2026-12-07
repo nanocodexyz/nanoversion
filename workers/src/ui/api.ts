@@ -596,6 +596,7 @@ function r2RepoPrefixes(env: UiEnv): Promise<string[]> {
 }
 
 async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
+  const prefixesPending = r2RepoPrefixes(env);
   const hubData = await (env.HUB
     ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
         .fetch("https://hub/hub/live")
@@ -617,7 +618,7 @@ async function fetchHubSnapshot(env: UiEnv): Promise<HubCacheEntry> {
     now = hubData.now ?? now;
   }
   if (complete) {
-    for (const prefix of await r2RepoPrefixes(env)) {
+    for (const prefix of await prefixesPending) {
       const name = prefix.replace(/\/$/, "");
       if (REPO_NAME.test(name) && !listed.has(name)) {
         listed.set(name, { name, heads: {}, lands: 0, updated: 0, last: null, rates: [] });
@@ -671,6 +672,7 @@ async function repos(env: UiEnv, url: URL): Promise<Response> {
   const limit = Math.min(HUB_LIST_PAGE_MAX, Math.max(1, Math.trunc(Number(url.searchParams.get("limit"))) || HUB_LIST_PAGE_MAX));
   const after = url.searchParams.get("after");
   const query = "limit=" + limit + (after === null ? "" : "&after=" + encodeURIComponent(after));
+  const prefixesPending = after === null ? r2RepoPrefixes(env) : null;
   const hubPage = await (env.HUB
     ? env.HUB.get(env.HUB.idFromName(HUB_NAME))
         .fetch("https://hub/hub/list?" + query)
@@ -679,8 +681,8 @@ async function repos(env: UiEnv, url: URL): Promise<Response> {
     : Promise.resolve(null));
   const listed = new Map<string, RepoRecord>();
   for (const repo of hubPage?.repos ?? []) listed.set(repo.name, repo);
-  if (after === null && hubPage?.next === undefined) {
-    for (const prefix of await r2RepoPrefixes(env)) {
+  if (prefixesPending !== null && hubPage?.next === undefined) {
+    for (const prefix of await prefixesPending) {
       const name = prefix.replace(/\/$/, "");
       if (REPO_NAME.test(name) && !listed.has(name)) listed.set(name, { name, heads: {}, lands: 0, updated: 0, last: null, rates: [] });
     }
