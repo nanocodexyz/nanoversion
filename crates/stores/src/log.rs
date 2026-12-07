@@ -405,7 +405,8 @@ impl LogStore {
             }
         }
         let mut fresh: Vec<(Namespace, Hash, &[u8])> = Vec::with_capacity(objects.len());
-        let mut placed: HashMap<(Namespace, Hash), usize> = HashMap::new();
+        let mut placed: HashMap<(Namespace, Hash), usize, KeyHashed> =
+            HashMap::with_capacity_and_hasher(objects.len(), KeyHashed::default());
         for (existing, &(namespace, key, bytes)) in found.iter().zip(objects) {
             let matches = match existing {
                 Some(existing) => existing[..] == bytes[..],
