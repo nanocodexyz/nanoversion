@@ -120,7 +120,7 @@ impl<S: ObjectStore + RefStore> Repo<S> {
         }
         let mut pending: Vec<(Hash, Changeset)> = Vec::new();
         let mut current = *changeset;
-        let mut base = loop {
+        let base = loop {
             if pending.len() as u64 >= DERIVE_CHANGESETS_MAX {
                 return Err(Refusal::Full {
                     bound: "DERIVE_CHANGESETS_MAX",
@@ -138,6 +138,36 @@ impl<S: ObjectStore + RefStore> Repo<S> {
                 },
             }
         };
+        self.derive_pending(changeset, kind, base, &pending)
+    }
+
+    pub fn root_tree_near(
+        &self,
+        changeset: &Hash,
+        near: impl Fn(&Hash) -> Option<Hash>,
+        steps_max: usize,
+    ) -> Result<Option<Hash>, Refusal> {
+        let mut pending: Vec<(Hash, Changeset)> = Vec::new();
+        let mut current = *changeset;
+        let base = loop {
+            if let Some(root) = near(&current) {
+                break root;
+            }
+            if pending.len() >= steps_max {
+                return Ok(None);
+            }
+            let loaded = self.changeset(&current)?;
+            let parent = loaded.first_parent();
+            pending.push((current, loaded));
+            match parent {
+                None => break self.empty_tree()?,
+                Some(parent) => current = parent,
+            }
+        };
+        self.derive_pending(changeset, DERIVED_ROOT_TREE, base, &pending).map(Some)
+    }
+
+    fn derive_pending(&self, changeset: &Hash, kind: u8, mut base: Hash, pending: &[(Hash, Changeset)]) -> Result<Hash, Refusal> {
         let skipped = (self.config.canary == Canary::LazyTreeSkipsChange && pending.len() > 1).then_some(*changeset);
         for (id, loaded) in pending.iter().rev() {
             let flavor = if kind == DERIVED_ROOT_TREE {
@@ -154,15 +184,22 @@ impl<S: ObjectStore + RefStore> Repo<S> {
     }
 
     pub fn lookup(&self, changeset: &Hash, path: &Path) -> Result<Option<Entry>, Refusal> {
-        let root = self.root_tree(changeset)?;
-        match self.slot(&root, path, &mut Trees::default())? {
+        self.lookup_in(&self.root_tree(changeset)?, path)
+    }
+
+    fn lookup_in(&self, root: &Hash, path: &Path) -> Result<Option<Entry>, Refusal> {
+        match self.slot(root, path, &mut Trees::default())? {
             Slot::Present(entry) => Ok(Some(entry)),
             Slot::Absent | Slot::UnderFile { .. } => Ok(None),
         }
     }
 
     pub fn read_file(&self, changeset: &Hash, path: &Path) -> Result<Option<Vec<u8>>, Refusal> {
-        match self.lookup(changeset, path)? {
+        self.read_file_in(&self.root_tree(changeset)?, path)
+    }
+
+    pub fn read_file_in(&self, root: &Hash, path: &Path) -> Result<Option<Vec<u8>>, Refusal> {
+        match self.lookup_in(root, path)? {
             Some(Entry {
                 kind: EntryKind::File(_),
                 hash,

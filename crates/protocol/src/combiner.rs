@@ -19,6 +19,7 @@ const TREE_PERSIST_WAIT_RATIO: u32 = 4;
 const TREE_CHECKPOINT_ROOTS_MAX: usize = 4;
 const READ_TREE_SHARDS: usize = 64;
 const READ_TREE_GENERATION_BYTES_MAX: u64 = 256 << 20;
+const READ_ROOT_CHANGESETS_MAX: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CombinerConfig {
@@ -263,6 +264,7 @@ struct ReadRoot {
 
 struct ReadTrees {
     generations: RwLock<ReadGenerations>,
+    derive: Mutex<()>,
     roots: Vec<ReadRoots>,
     bytes_max: u64,
 }
@@ -272,6 +274,7 @@ impl ReadTrees {
         assert!(bytes_max > 0);
         ReadTrees {
             generations: RwLock::new((Arc::new(ReadGeneration::new(1)), Arc::new(ReadGeneration::new(0)))),
+            derive: Mutex::new(()),
             roots: (0..READ_TREE_SHARDS).map(|_| RwLock::new(HashMap::default())).collect(),
             bytes_max,
         }
@@ -338,6 +341,16 @@ impl<S> ReadView<'_, S> {
         }
     }
 
+    fn memory_root(&self, changeset: &Hash) -> Option<Hash> {
+        if let Some(found) = self.read_trees.root(changeset, self.current.number) {
+            self.anchor.fetch_min(found.anchor, Ordering::Relaxed);
+            return Some(found.root);
+        }
+        let root = self.live_trees.get_root(changeset)?;
+        self.volatile.store(true, Ordering::Relaxed);
+        Some(root)
+    }
+
     fn put_root(&self, changeset: &Hash, bytes: &[u8]) -> bool {
         let Ok(array) = <[u8; 32]>::try_from(bytes) else {
             return false;
@@ -372,14 +385,14 @@ impl<S: ObjectStore> ObjectStore for ReadView<'_, S> {
 
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         if namespace == Namespace::Derived(DERIVED_ROOT_TREE) {
-            if let Some(found) = self.read_trees.root(key, self.current.number) {
-                self.anchor.fetch_min(found.anchor, Ordering::Relaxed);
-                return Ok(Some(found.root.0.to_vec()));
-            }
-            if let Some(root) = self.live_trees.get_root(key) {
-                self.volatile.store(true, Ordering::Relaxed);
+            if let Some(root) = self.memory_root(key) {
                 return Ok(Some(root.0.to_vec()));
             }
+            let found = self.inner.get(namespace, key)?;
+            if let Some(bytes) = &found {
+                self.put_root(key, bytes);
+            }
+            return Ok(found);
         }
         if namespace == Namespace::Tree
             && let Some(bytes) = self.tree(key)
@@ -480,7 +493,7 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
         self.view().land_prepare(ref_name, changeset)
     }
 
-    pub fn read_file_cached(&self, changeset: &Hash, path: &nanoversion_core::Path) -> Result<Option<Vec<u8>>, Refusal> {
+    fn read_view(&self) -> Repo<ReadView<'_, S>> {
         let (current, previous) = self.read_trees.snapshot();
         let anchor = AtomicU64::new(current.number);
         Repo::sharing_cache(
@@ -496,7 +509,21 @@ impl<S: ObjectStore + RefStore + 'static> Combiner<S> {
             self.repo.config.clone(),
             Arc::clone(&self.repo.tree_cache),
         )
-        .read_file(changeset, path)
+    }
+
+    pub fn read_file_cached(&self, changeset: &Hash, path: &nanoversion_core::Path) -> Result<Option<Vec<u8>>, Refusal> {
+        let view = self.read_view();
+        if let Some(root) = view.root_tree_near(changeset, |key| view.store.memory_root(key), READ_ROOT_CHANGESETS_MAX)? {
+            return view.read_file_in(&root, path);
+        }
+        drop(view);
+        let _derive = self.read_trees.derive.lock().expect("read derive lock");
+        let view = self.read_view();
+        let root = match view.root_tree_near(changeset, |key| view.store.memory_root(key), READ_ROOT_CHANGESETS_MAX)? {
+            Some(root) => root,
+            None => view.root_tree(changeset)?,
+        };
+        view.read_file_in(&root, path)
     }
 
     pub fn live_trees_count(&self) -> (u64, u64) {
