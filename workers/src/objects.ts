@@ -14,28 +14,43 @@ function compact(bytes: Uint8Array): Uint8Array {
   return bytes.slice();
 }
 
+interface Slot {
+  id: string;
+  bytes: Uint8Array;
+  newer: Slot | null;
+  older: Slot | null;
+}
+
 class Pool {
-  private entries = new Map<string, Uint8Array>();
+  private entries = new Map<string, Slot>();
+  private newest: Slot | null = null;
+  private oldest: Slot | null = null;
   private bytes = 0;
   constructor(readonly bytesMax: number) {
     if (!(bytesMax > 0)) throw new Error("cache pool bytes max must be positive");
   }
   get(id: string): Uint8Array | undefined {
-    const found = this.entries.get(id);
-    if (found === undefined) return undefined;
-    this.entries.delete(id);
-    this.entries.set(id, found);
-    return found;
+    const slot = this.entries.get(id);
+    if (slot === undefined) return undefined;
+    if (this.newest !== slot) {
+      this.unlink(slot);
+      this.link(slot);
+    }
+    return slot.bytes;
   }
   set(id: string, bytes: Uint8Array): void {
     const cost = entryCost(id, bytes);
     if (cost > this.bytesMax || this.entries.has(id)) return;
-    this.entries.set(id, compact(bytes));
+    const slot: Slot = { id, bytes: compact(bytes), newer: null, older: null };
+    this.link(slot);
+    this.entries.set(id, slot);
     this.bytes += cost;
-    for (const [oldest, evicted] of this.entries) {
-      if (this.bytes <= this.bytesMax) break;
-      this.entries.delete(oldest);
-      this.bytes -= entryCost(oldest, evicted);
+    while (this.bytes > this.bytesMax) {
+      const evicted = this.oldest;
+      if (evicted === null) throw new Error("cache pool holds bytes but no entries");
+      this.unlink(evicted);
+      this.entries.delete(evicted.id);
+      this.bytes -= entryCost(evicted.id, evicted.bytes);
     }
   }
   has(id: string): boolean {
@@ -46,6 +61,21 @@ class Pool {
   }
   get bytesHeld(): number {
     return this.bytes;
+  }
+  private link(slot: Slot): void {
+    slot.older = this.newest;
+    slot.newer = null;
+    if (this.newest !== null) this.newest.newer = slot;
+    else this.oldest = slot;
+    this.newest = slot;
+  }
+  private unlink(slot: Slot): void {
+    if (slot.newer !== null) slot.newer.older = slot.older;
+    else this.newest = slot.older;
+    if (slot.older !== null) slot.older.newer = slot.newer;
+    else this.oldest = slot.newer;
+    slot.newer = null;
+    slot.older = null;
   }
 }
 
