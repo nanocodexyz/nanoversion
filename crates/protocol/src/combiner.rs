@@ -18,7 +18,7 @@ const TREE_CHECKPOINT_WAIT_MS_MAX: u64 = 1000;
 const TREE_PERSIST_WAIT_RATIO: u32 = 4;
 const TREE_CHECKPOINT_ROOTS_MAX: usize = 4;
 const READ_TREE_SHARDS: usize = 64;
-const READ_TREE_GENERATION_BYTES_MAX: u64 = 64 << 20;
+const READ_TREE_GENERATION_BYTES_MAX: u64 = 256 << 20;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CombinerConfig {
