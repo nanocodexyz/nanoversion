@@ -21,6 +21,9 @@ const DRIVER_WORKERS_MAX = 64;
 const DO_MEMORY_GB = 128 / 1024;
 const WS_HANDSHAKE_TIMEOUT_MS = 30_000;
 const WS_CLOSE_LINGER_MS = 1000;
+const WS_COALESCE_WRITES_MAX = 64;
+const WS_COALESCE_BYTES_MAX = 512 * 1024;
+const WS_WRITE_HEADER_BYTES = 8;
 const PROGRESS_INTERVAL_MS = 5000;
 const FAILED_STATUS = 0;
 const R2_CLASS_A_ACTIONS = new Set([
@@ -63,6 +66,7 @@ interface Options {
   batchSize: number;
   sessions: number;
   wsConns: number;
+  wsCoalesce: boolean;
   workers: number;
   writeTimeoutMs: number;
 }
@@ -124,6 +128,7 @@ function options(): Options {
     batchSize,
     sessions,
     wsConns,
+    wsCoalesce: args.includes("--ws-coalesce"),
     workers,
     writeTimeoutMs,
   };
@@ -509,11 +514,15 @@ class WsWriteClient {
   private offset = 0;
   private fragments: Buffer[] = [];
   private closed = false;
+  private queued: { tag: number; body: Uint8Array }[] = [];
+  private flushScheduled = false;
+  framesSent = 0;
 
   private constructor(
     socket: net.Socket | tls.TLSSocket,
     trailing: Buffer,
     private readonly writeTimeoutMs: number,
+    private readonly coalesce: boolean,
   ) {
     this.socket = socket;
     if (trailing.length > 0) this.buf = trailing;
@@ -580,7 +589,7 @@ class WsWriteClient {
         socket.off("error", fail);
         socket.off("close", onClose);
         const trailing = handshakeBuf.subarray(end + 4);
-        resolve(new WsWriteClient(socket, trailing.length > 0 ? Buffer.from(trailing) : Buffer.alloc(0), opts.writeTimeoutMs));
+        resolve(new WsWriteClient(socket, trailing.length > 0 ? Buffer.from(trailing) : Buffer.alloc(0), opts.writeTimeoutMs, opts.wsCoalesce));
       };
       const onClose = (): void => fail(new Error("websocket closed during handshake"));
       socket.on("data", onData);
@@ -607,6 +616,7 @@ class WsWriteClient {
     if (this.nextTag >>> 0 === WS_FRAMES_TAG) this.nextTag = 1;
     const tag = this.nextTag >>> 0;
     this.nextTag = (this.nextTag + 1) >>> 0;
+    if (this.coalesce) return this.queueWrite(tag, body);
     const payload = Buffer.allocUnsafe(4 + body.length);
     payload.writeUInt32LE(tag, 0);
     payload.set(body, 4);
@@ -619,6 +629,57 @@ class WsWriteClient {
       this.pending.set(tag, { resolve, reject, timer });
       this.sendFrame(0x2, payload);
     });
+  }
+
+  private queueWrite(tag: number, body: Uint8Array): Promise<{ status: number; body: Uint8Array }> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(tag)) return;
+        reject(new Error("websocket write timed out after " + this.writeTimeoutMs + " ms"));
+      }, this.writeTimeoutMs);
+      this.pending.set(tag, { resolve, reject, timer });
+      this.queued.push({ tag, body });
+      if (this.flushScheduled) return;
+      this.flushScheduled = true;
+      setImmediate(() => this.flushQueued());
+    });
+  }
+
+  private flushQueued(): void {
+    this.flushScheduled = false;
+    const queued = this.queued;
+    this.queued = [];
+    if (this.closed) return;
+    let start = 0;
+    while (start < queued.length) {
+      let end = start + 1;
+      let bytes = 8 + WS_WRITE_HEADER_BYTES + queued[start].body.length;
+      while (end < queued.length && end - start < WS_COALESCE_WRITES_MAX && bytes + WS_WRITE_HEADER_BYTES + queued[end].body.length <= WS_COALESCE_BYTES_MAX) {
+        bytes += WS_WRITE_HEADER_BYTES + queued[end].body.length;
+        end++;
+      }
+      let payload: Buffer;
+      if (end - start === 1) {
+        payload = Buffer.allocUnsafe(4 + queued[start].body.length);
+        payload.writeUInt32LE(queued[start].tag, 0);
+        payload.set(queued[start].body, 4);
+      } else {
+        payload = Buffer.allocUnsafe(bytes);
+        payload.writeUInt32LE(WS_FRAMES_TAG, 0);
+        payload.writeUInt32LE(end - start, 4);
+        let offset = 8;
+        for (let index = start; index < end; index++) {
+          payload.writeUInt32LE(queued[index].tag, offset);
+          payload.writeUInt32LE(queued[index].body.length, offset + 4);
+          payload.set(queued[index].body, offset + WS_WRITE_HEADER_BYTES);
+          offset += WS_WRITE_HEADER_BYTES + queued[index].body.length;
+        }
+      }
+      start = end;
+      cost.bytesOut += payload.length;
+      this.framesSent++;
+      this.sendFrame(0x2, payload);
+    }
   }
 
   private sendFrame(opcode: number, payload: Buffer): void {
@@ -1392,6 +1453,7 @@ async function writeAgents(opts: Options, pool: HttpPool, plan: WritePlan, agent
     for (const slots of wsByLane.values()) for (const slot of slots) wsUpgrades += slot.upgrades;
     if (opts.transport === "batch") httpWriteRequests = batcher!.httpRequests;
     if (opts.transport === "ws") httpWriteRequests = wsUpgrades;
+    if (opts.transport === "ws" && opts.wsCoalesce) wsMessages = wsAll.reduce((sum, client) => sum + client.framesSent, 0);
     return {
       samples,
       coldSamples,
@@ -1567,6 +1629,8 @@ async function main(): Promise<void> {
       transport: opts.transport,
       batchSize: opts.transport === "batch" ? opts.batchSize : undefined,
       wsConnections: opts.transport === "ws" ? wsUpgrades : undefined,
+      wsCoalesce: opts.transport === "ws" && opts.wsCoalesce ? true : undefined,
+      wsMessages: opts.transport === "ws" && opts.wsCoalesce ? wsMessages : undefined,
       ref: opts.ref,
       agents: opts.agents,
       refs: opts.refs,
