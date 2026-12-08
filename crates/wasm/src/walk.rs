@@ -1,8 +1,9 @@
+use crate::stack::Stacks;
 use nanoversion_core::codec::{DecodeError, Reader};
 use nanoversion_core::derived::DERIVED_ROOT_TREE;
 use nanoversion_core::model::PATH_BYTES_MAX;
 use nanoversion_core::repo::EntryKind;
-use nanoversion_core::{Hash, ObjectStore, RefStore, Repo};
+use nanoversion_core::{Canary, Hash, ObjectStore, RefStore, Repo};
 use nanoversion_http::Request;
 use nanoversion_protocol::REF_NAME_BYTES_MAX;
 use nanoversion_protocol::wire::Limits;
@@ -12,18 +13,23 @@ pub const WALK_TREES_MAX: usize = 16 * 1024;
 pub const WALK_CHANGESETS_MAX: usize = 4 * 1024;
 pub const WALK_CHAIN_ROUND_MIN: u32 = 3;
 
-pub fn walk<S: ObjectStore + RefStore>(repo: &Repo<S>, calls: &[Request], limits: &Limits, round: u32) -> usize {
+pub fn walk<S: ObjectStore + RefStore>(repo: &Repo<S>, calls: &[Request], limits: &Limits, round: u32, stacks: &Stacks) -> usize {
     let chain_max = if round >= WALK_CHAIN_ROUND_MIN { WALK_CHANGESETS_MAX } else { 1 };
+    let skips_overlap = repo.config.canary == Canary::EdgeStackSkipsOverlap;
     let mut directories: BTreeMap<Hash, BTreeSet<&str>> = BTreeMap::new();
     for call in calls {
         if call.method != "POST" || call.path() != "/v1/write" {
             continue;
         }
-        let Ok(Some((parent, name, written))) = write_directories(&call.body, limits) else {
+        let Ok(Some((parent, name, written, paths))) = write_directories(&call.body, limits) else {
             continue;
         };
         let head = repo.store.get_ref(name).ok().flatten();
-        for changeset in parent.into_iter().chain(head) {
+        let stacked = match (parent, head) {
+            (Some(parent), Some(head)) => stacks.unchanged_since(name, &head, &parent, paths.iter().copied(), skips_overlap),
+            _ => false,
+        };
+        for changeset in parent.filter(|_| !stacked).into_iter().chain(head) {
             directories.entry(changeset).or_default().extend(written.iter().copied());
         }
     }
@@ -94,7 +100,7 @@ fn nearest_root<S: ObjectStore + RefStore>(repo: &Repo<S>, changeset: &Hash, hop
     (hops, None)
 }
 
-type Written<'a> = (Option<Hash>, &'a str, BTreeSet<&'a str>);
+type Written<'a> = (Option<Hash>, &'a str, BTreeSet<&'a str>, Vec<&'a str>);
 
 fn write_directories<'a>(body: &'a [u8], limits: &Limits) -> Result<Option<Written<'a>>, DecodeError> {
     let mut reader = Reader::new(body);
@@ -107,9 +113,11 @@ fn write_directories<'a>(body: &'a [u8], limits: &Limits) -> Result<Option<Writt
     reader.u64()?;
     let entries = reader.count(limits.changes_max)?;
     let mut written = BTreeSet::new();
+    let mut paths = Vec::with_capacity(entries);
     for _ in 0..entries {
         let path = reader.str(PATH_BYTES_MAX as u64)?;
         written.insert(path.rsplit_once('/').map_or("", |(directory, _)| directory));
+        paths.push(path);
         if reader.u8()? != 0 {
             reader.bytes(limits.blob_bytes_max)?;
         }
@@ -118,5 +126,5 @@ fn write_directories<'a>(body: &'a [u8], limits: &Limits) -> Result<Option<Writt
         0 => None,
         _ => Some(reader.str(REF_NAME_BYTES_MAX as u64)?),
     };
-    Ok(land.map(|name| (parent, name, written)))
+    Ok(land.map(|name| (parent, name, written, paths)))
 }

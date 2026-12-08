@@ -191,11 +191,12 @@ impl<H: Host> Edge<H> {
             match decode_calls(&request.body, &config.limits) {
                 Ok(calls) => {
                     prefetch(overlay, calls.iter().flat_map(|call| hints(call, config)), config);
-                    walk(&service.repo, &calls, &config.limits, call.round);
+                    let held = stacks.lock().expect("edge stacks lock");
+                    walk(&service.repo, &calls, &config.limits, call.round, &held);
                     if overlay.needs_count() > 0 {
                         return Outcome::Need(overlay.needs());
                     }
-                    let answered = round(&service, calls, &stacks.lock().expect("edge stacks lock"), &mut moved);
+                    let answered = round(&service, calls, &held, &mut moved);
                     Response::new(200, encode_responses(&answered)).with_header("content-type", BINARY_TYPE)
                 }
                 Err(error) => refusal_response(&Refusal::Invalid {

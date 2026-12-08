@@ -233,7 +233,13 @@ fn unchanged_prepare<H: Host>(
         _ => return None,
     };
     let skips_overlap = repo.config.canary == Canary::EdgeStackSkipsOverlap;
-    if !stacks.unchanged_since(name, &head, &base, &loaded.changes, skips_overlap) {
+    if !stacks.unchanged_since(
+        name,
+        &head,
+        &base,
+        loaded.changes.iter().map(|change| change.path().as_str()),
+        skips_overlap,
+    ) {
         return None;
     }
     Some(Prepared {

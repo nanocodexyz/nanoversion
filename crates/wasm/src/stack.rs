@@ -120,11 +120,11 @@ impl Stack {
         assert_eq!(self.entries.len(), self.positions.len());
     }
 
-    fn touched_after(&self, position: u64, proposed: &[Change]) -> bool {
+    fn touched_after<'a>(&self, position: u64, proposed: impl IntoIterator<Item = &'a str>) -> bool {
         let after = |keys: &HashMap<u64, u64, KeyHashed>, key: u64| keys.get(&key).is_some_and(|at| *at > position);
-        proposed.iter().any(|change| {
+        proposed.into_iter().any(|path| {
             let mut state = PATH_KEY_OFFSET;
-            for byte in change.path().as_str().bytes() {
+            for byte in path.bytes() {
                 if byte == b'/' && after(&self.files, state) {
                     return true;
                 }
@@ -145,7 +145,14 @@ impl Stacks {
         self.refs.contains_key(name)
     }
 
-    pub fn unchanged_since(&self, name: &str, head: &Hash, base: &Hash, proposed: &[Change], skips_overlap: bool) -> bool {
+    pub fn unchanged_since<'a>(
+        &self,
+        name: &str,
+        head: &Hash,
+        base: &Hash,
+        proposed: impl IntoIterator<Item = &'a str>,
+        skips_overlap: bool,
+    ) -> bool {
         let Some(stack) = self.refs.get(name) else {
             return false;
         };
