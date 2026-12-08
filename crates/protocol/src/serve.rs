@@ -272,15 +272,11 @@ impl<S: ObjectStore + RefStore + 'static> RepoService<S> {
     pub fn with_peers(mut self, peers: Peers) -> Self {
         assert!((peers.index as usize) < peers.remotes.len());
         assert!(peers.remotes[peers.index as usize].is_none());
-        if let Some(combiner) = &mut self.combiner {
-            combiner.share_trees();
-        }
         self.peers = Some(peers);
         self
     }
 
-    pub fn with_combiner(mut self, mut config: CombinerConfig) -> Self {
-        config.capture_trees &= self.peers.is_none();
+    pub fn with_combiner(mut self, config: CombinerConfig) -> Self {
         self.combiner = Some(Combiner::new(Arc::clone(&self.repo), config));
         self
     }
