@@ -15,6 +15,7 @@ const CODE_DUPLICATE_TABLE: &str = "42P07";
 
 const STMT_PUT: &str = "nv_put";
 const STMT_PUT_MANY: &str = "nv_put_many";
+const STMT_PUT_MANY_FRESH: &str = "nv_put_many_fresh";
 const STMT_GET: &str = "nv_get";
 const STMT_GET_MANY: &str = "nv_get_many";
 const STMT_REF: &str = "nv_ref";
@@ -25,6 +26,7 @@ const STMT_REF_LIST: &str = "nv_ref_list";
 const PUT_SQL: &str = "INSERT INTO nv_object (namespace, key, bytes) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING";
 const PUT_MANY_SQL: &str =
     "INSERT INTO nv_object (namespace, key, bytes) SELECT * FROM UNNEST($1::text[], $2::bytea[], $3::bytea[]) ON CONFLICT DO NOTHING";
+const PUT_MANY_FRESH_SQL: &str = "INSERT INTO nv_object (namespace, key, bytes) SELECT * FROM UNNEST($1::text[], $2::bytea[], $3::bytea[])";
 const GET_SQL: &str = "SELECT bytes FROM nv_object WHERE namespace = $1 AND key = $2";
 const GET_MANY_SQL: &str = "SELECT o.namespace, o.key, o.bytes FROM nv_object o JOIN UNNEST($1::text[], $2::bytea[]) AS t(n, k) ON o.namespace = t.n AND o.key = t.k";
 const REF_SQL: &str = "SELECT hash FROM nv_ref WHERE name = $1";
@@ -213,6 +215,24 @@ impl Lease<'_> {
         let connection = self.connection.as_mut().expect("lease holds a connection until drop");
         connection.pipeline(steps).map_err(store_error)
     }
+
+    fn query_fresh(&mut self, params: &[Param]) -> Result<Option<Outcome>, StoreError> {
+        let connection = self.connection.as_mut().expect("lease holds a connection until drop");
+        match connection.query_prepared(STMT_PUT_MANY_FRESH, PUT_MANY_FRESH_SQL, params, 0) {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(PostgresError::Server { code, .. }) if code == CODE_UNIQUE_VIOLATION => Ok(None),
+            Err(error) => Err(store_error(error)),
+        }
+    }
+
+    fn pipeline_fresh(&mut self, steps: &[Step]) -> Result<Option<Vec<Outcome>>, StoreError> {
+        let connection = self.connection.as_mut().expect("lease holds a connection until drop");
+        match connection.pipeline(steps) {
+            Ok(outcomes) => Ok(Some(outcomes)),
+            Err(PostgresError::Server { code, .. }) if code == CODE_UNIQUE_VIOLATION => Ok(None),
+            Err(error) => Err(store_error(error)),
+        }
+    }
 }
 
 impl PostgresStore {
@@ -356,13 +376,13 @@ impl PostgresStore {
         let ns_arr: Vec<&str> = unique.iter().map(|&index| prefixes[index].as_str()).collect();
         let key_arr: Vec<&[u8]> = unique.iter().map(|&index| &objects[index].1.0[..]).collect();
         let val_arr: Vec<&[u8]> = unique.iter().map(|&index| objects[index].2).collect();
-        let outcome = match lease.query_prepared(
-            STMT_PUT_MANY,
-            PUT_MANY_SQL,
-            &[Param::TextArray(&ns_arr), Param::BytesArray(&key_arr), Param::BytesArray(&val_arr)],
-            0,
-        ) {
-            Ok(outcome) => outcome,
+        let params = [Param::TextArray(&ns_arr), Param::BytesArray(&key_arr), Param::BytesArray(&val_arr)];
+        let outcome = match lease.query_fresh(&params) {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => match lease.query_prepared(STMT_PUT_MANY, PUT_MANY_SQL, &params, 0) {
+                Ok(outcome) => outcome,
+                Err(error) => return failed(error),
+            },
             Err(error) => return failed(error),
         };
         if outcome.affected == unique.len() as u64 && !duplicate_conflict {
@@ -519,23 +539,28 @@ impl PostgresStore {
             None => (STMT_REF_CREATE, CREATE_SQL),
             Some(_) => (STMT_REF_UPDATE, UPDATE_SQL),
         };
-        let steps = [
-            Step {
-                name: STMT_PUT_MANY,
-                sql: PUT_MANY_SQL,
-                params: &put_params,
-                rows_max: 0,
-            },
-            Step {
-                name: swap_name,
-                sql: swap_sql,
-                params: &swap_params,
-                rows_max: 0,
-            },
-        ];
+        let steps = |name: &'static str, sql: &'static str| {
+            [
+                Step {
+                    name,
+                    sql,
+                    params: &put_params,
+                    rows_max: 0,
+                },
+                Step {
+                    name: swap_name,
+                    sql: swap_sql,
+                    params: &swap_params,
+                    rows_max: 0,
+                },
+            ]
+        };
         let mut lease = self.acquire()?;
-        let outcomes = lease.pipeline(&steps)?;
-        assert!(outcomes.len() == steps.len());
+        let outcomes = match lease.pipeline_fresh(&steps(STMT_PUT_MANY_FRESH, PUT_MANY_FRESH_SQL))? {
+            Some(outcomes) => outcomes,
+            None => lease.pipeline(&steps(STMT_PUT_MANY, PUT_MANY_SQL))?,
+        };
+        assert!(outcomes.len() == 2);
         assert!(outcomes[0].affected <= order.len() as u64);
         assert!(outcomes[1].affected <= 1, "a ref name is a primary key");
         Ok(outcomes[1].affected == 1)
