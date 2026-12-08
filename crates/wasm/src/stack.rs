@@ -2,9 +2,8 @@ use nanoversion_core::{Change, Hash};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 
-pub const STACK_CHANGESETS_MAX: usize = 4096;
+pub const STACK_CHANGESETS_MAX: usize = 16384;
 pub const STACK_REFS_MAX: usize = 256;
-pub const STACK_WALK_CHANGESETS_MAX: usize = 1024;
 pub const STACK_KEYS_MAX: usize = 65536;
 const PATH_KEY_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const PATH_KEY_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -162,10 +161,6 @@ impl Stacks {
         let Some(&position) = stack.positions.get(base) else {
             return false;
         };
-        let start = usize::try_from(position - stack.first).expect("stack position fits usize") + 1;
-        if stack.entries.len() - start > STACK_WALK_CHANGESETS_MAX {
-            return false;
-        }
         skips_overlap || !stack.touched_after(position, proposed)
     }
 
