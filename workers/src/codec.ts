@@ -400,6 +400,34 @@ export function encodeWsWriteFrames(answers: WsAnswer[]): Uint8Array {
   return out;
 }
 
+export const WS_WRITE_HEADER_BYTES = 8;
+export const WS_WRITE_FRAME_BYTES_MAX = 1024 * 1024;
+
+export interface WsWrite {
+  tag: number;
+  body: Uint8Array;
+}
+
+export function decodeWsWriteFrames(message: ArrayBuffer, maxCount = WRITES_BATCH_MAX): WsWrite[] | null {
+  if (message.byteLength < 8) return null;
+  const view = new DataView(message);
+  if (view.getUint32(0, true) !== WS_FRAMES_TAG) return null;
+  const count = view.getUint32(4, true);
+  if (count === 0 || count > maxCount) return null;
+  const writes: WsWrite[] = [];
+  let offset = 8;
+  for (let index = 0; index < count; index++) {
+    if (offset + WS_WRITE_HEADER_BYTES > message.byteLength) return null;
+    const tag = view.getUint32(offset, true);
+    const length = view.getUint32(offset + 4, true);
+    offset += WS_WRITE_HEADER_BYTES;
+    if (tag === WS_FRAMES_TAG || offset + length > message.byteLength) return null;
+    writes.push({ tag, body: new Uint8Array(message, offset, length) });
+    offset += length;
+  }
+  return offset === message.byteLength ? writes : null;
+}
+
 export function encodeWsWriteResponse(tag: number, status: number, body: Uint8Array): Uint8Array {
   const out = new Uint8Array(6 + body.length);
   const view = new DataView(out.buffer);

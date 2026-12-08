@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { encodeAuthorize } from "./auth";
-import { type Answer, type WsAnswer, WS_FRAME_HEADER_BYTES, concat, encodeWsWriteFrames, encodeWsWriteResponse, toHex } from "./codec";
+import { type Answer, type WsAnswer, WRITES_BATCH_MAX, WS_FRAMES_TAG, WS_FRAME_HEADER_BYTES, WS_WRITE_FRAME_BYTES_MAX, concat, decodeWsWriteFrames, encodeWsWriteFrames, encodeWsWriteResponse, toHex } from "./codec";
 import { Combiner, type Queued, type RepoStorage, type Seed, type Sink } from "./combiner";
 import { ObjectCache, type Pending } from "./objects";
 import { type PackEntry, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES, encodePack, indexPack } from "./pack";
@@ -357,7 +357,7 @@ export class RepoObject extends DurableObject<Env> {
   private wsInflightBytes = 0;
   private seedCheckedMs = -SEED_RECHECK_MS;
   readonly rpcs = { write: 0, writeBatch: 0, wsWrite: 0, land: 0, call: 0, objects: 0, sample: 0, relay: 0, lanes: 0, dictionary: 0, dictionaryOrTrain: 0, adopt: 0, learn: 0 };
-  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0, seedPublishes: 0, seedLoads: 0, seedReads: 0, seedHits: 0, wsSendFailures: 0, changesetNeighbors: 0 };
+  readonly counts = { rpc: 0, mirrorPuts: 0, warmRows: 0, warmLoaded: 0, lookasides: 0, indexHits: 0, packReads: 0, packReadMs: 0, sqliteRows: 0, walRows: 0, walHits: 0, walBytesMax: 0, flushes: 0, flushMs: 0, flushFailures: 0, directPacks: 0, indexLoads: 0, oldPackScans: 0, siblingReads: 0, seedPublishes: 0, seedLoads: 0, seedReads: 0, seedHits: 0, wsSendFailures: 0, wsBadFrames: 0, changesetNeighbors: 0 };
 
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
@@ -1412,45 +1412,62 @@ export class RepoObject extends DurableObject<Env> {
 
   webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
     if (!(message instanceof ArrayBuffer) || message.byteLength < 4) return;
-    const tag = new DataView(message).getUint32(0, true);
-    const meta = this.wsMeta(socket);
-    if (meta === null) {
-      if (this.ctx.getTags(socket).includes(WS_WRITE_TAG)) this.wsAnswer(socket, tag, 500, encoder.encode("missing socket scope"));
+    const first = new DataView(message).getUint32(0, true);
+    const writes = first === WS_FRAMES_TAG ? decodeWsWriteFrames(message, WRITES_BATCH_MAX) : [{ tag: first, body: new Uint8Array(message, 4) }];
+    if (writes === null) {
+      this.counts.wsBadFrames++;
+      try {
+        socket.close(1007, "invalid write frame");
+      } catch {}
       return;
     }
-    const body = new Uint8Array(message, 4);
+    const meta = this.wsMeta(socket);
+    if (meta === null) {
+      if (this.ctx.getTags(socket).includes(WS_WRITE_TAG)) for (const write of writes) this.wsAnswer(socket, write.tag, 500, encoder.encode("missing socket scope"));
+      return;
+    }
+    if (first === WS_FRAMES_TAG && message.byteLength > WS_WRITE_FRAME_BYTES_MAX) {
+      for (const write of writes) this.wsAnswer(socket, write.tag, 413, encoder.encode("write frame larger than " + WS_WRITE_FRAME_BYTES_MAX + " bytes"));
+      return;
+    }
     const scope = scopeOf(meta.repo, meta.lanes, meta.lane, meta.hint);
     const combiner = this.open(scope);
+    let accepted = 0;
+    for (const write of writes) if (this.wsWrite(socket, meta, scope, combiner, write.tag, write.body)) accepted++;
+    if (accepted > 0) void this.adoptDictionary(combiner, scope).catch(() => {});
+  }
+
+  private wsWrite(socket: WebSocket, meta: WsWriteMeta, scope: Scope, combiner: Combiner, tag: number, body: Uint8Array): boolean {
     let landsOn: string | null = null;
     try {
       landsOn = writeLandRef(body);
     } catch {
       this.wsAnswer(socket, tag, 400, encoder.encode("invalid write request"));
-      return;
+      return false;
     }
     if (landsOn === null || laneOf(landsOn, scope.lanes) !== scope.lane) {
       this.wsAnswer(socket, tag, 400, encoder.encode("write ref does not belong to this lane"));
-      return;
+      return false;
     }
     if (this.env.NV_AUTH_KEYS !== undefined && this.env.NV_AUTH_KEYS !== "") {
       const input = encodeAuthorize(this.env.NV_AUTH_KEYS, scope.repo, Date.now() / 1000, meta.auth, "POST", "/v1/write", body);
       const refused = engines().authorize(input);
       if (refused !== null) {
         this.wsAnswer(socket, tag, refused.status, refused.body);
-        return;
+        return false;
       }
     }
     if (this.wsInflight >= WS_INFLIGHT_MAX || this.wsInflightBytes + body.length > WS_INFLIGHT_BYTES_MAX) {
       this.wsAnswer(socket, tag, 503, encoder.encode("too many writes in flight"));
-      return;
+      return false;
     }
     this.rpcs.wsWrite++;
     if (isSeedWrite(body)) this.seedWanted = true;
-    void this.adoptDictionary(combiner, scope).catch(() => {});
     this.wsInflight++;
     this.wsInflightBytes += body.length;
     this.wsMark(socket, 1);
     combiner.enqueue("POST", "/v1/write", body, this.wsSink(socket), tag);
+    return true;
   }
 
   webSocketClose(socket: WebSocket, code: number): void {
