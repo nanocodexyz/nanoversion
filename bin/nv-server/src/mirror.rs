@@ -28,6 +28,9 @@ impl ObjectStore for Layer {
     fn put(&self, namespace: Namespace, key: &Hash, bytes: &[u8]) -> Result<(), StoreError> {
         self.objects().put(namespace, key, bytes)
     }
+    fn put_many(&self, objects: &[(Namespace, Hash, &[u8])]) -> Result<(), StoreError> {
+        self.objects().put_many(objects)
+    }
     fn get(&self, namespace: Namespace, key: &Hash) -> Result<Option<Vec<u8>>, StoreError> {
         self.objects().get(namespace, key)
     }

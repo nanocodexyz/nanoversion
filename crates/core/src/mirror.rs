@@ -2,11 +2,12 @@ use crate::derived::DERIVED_ROOT_TREE;
 use crate::hash::Hash;
 use crate::model::{Change, Changeset};
 use crate::repo::{Canary, Refusal, Repo};
-use crate::store::{Namespace, ObjectStore, RefStore};
+use crate::store::{Namespace, ObjectStore, RefStore, enter_put_batch};
 use crate::tree::{Slot, Trees};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MIRROR_REF_PREFIX_SKIPPED: &str = "nv/";
+pub const MIRROR_DERIVE_BATCH_CHANGESETS_MAX: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct MirrorConfig {
@@ -52,9 +53,15 @@ where
         refs: refs.len() as u64,
         ..MirrorReport::default()
     };
-    for (id, changeset) in topological(missing, source.config.canary) {
-        copy_changeset(source, destination, &id, &changeset, config, &mut report)?;
+    {
+        let _batch = enter_put_batch();
+        let mut pending: Vec<Hash> = Vec::with_capacity(MIRROR_DERIVE_BATCH_CHANGESETS_MAX);
+        for (id, changeset) in topological(missing, source.config.canary) {
+            copy_changeset(source, destination, &id, &changeset, config, &mut pending, &mut report)?;
+        }
+        derive_pending(destination, &mut pending)?;
     }
+    destination.store.put_many(&[])?;
     for (name, head) in &refs {
         report.refs_moved += u64::from(move_ref(destination, name, *head, config)?);
     }
@@ -133,12 +140,45 @@ fn topological(mut missing: BTreeMap<Hash, Changeset>, canary: Canary) -> Vec<(H
     order
 }
 
+fn derive_pending<D>(destination: &Repo<D>, pending: &mut Vec<Hash>) -> Result<(), Refusal>
+where
+    D: ObjectStore + RefStore,
+{
+    for id in pending.iter().rev() {
+        destination.root_tree(id)?;
+        destination.history_tree(id)?;
+        destination.ancestry(id)?;
+    }
+    pending.clear();
+    Ok(())
+}
+
+fn base_root<S, D>(source: &Repo<S>, destination: &Repo<D>, parent: &Hash, pending: &mut Vec<Hash>) -> Result<Option<(Hash, bool)>, Refusal>
+where
+    S: ObjectStore + RefStore,
+    D: ObjectStore + RefStore,
+{
+    let deferred = pending.contains(parent);
+    if !deferred && let Some(root) = destination.derived_hash(DERIVED_ROOT_TREE, parent)? {
+        return Ok(Some((root, true)));
+    }
+    if let Some(root) = source.derived_hash(DERIVED_ROOT_TREE, parent)? {
+        return Ok(Some((root, false)));
+    }
+    if !deferred {
+        return Ok(None);
+    }
+    derive_pending(destination, pending)?;
+    Ok(destination.derived_hash(DERIVED_ROOT_TREE, parent)?.map(|root| (root, true)))
+}
+
 fn copy_changeset<S, D>(
     source: &Repo<S>,
     destination: &Repo<D>,
     id: &Hash,
     changeset: &Changeset,
     config: &MirrorConfig,
+    pending: &mut Vec<Hash>,
     report: &mut MirrorReport,
 ) -> Result<(), Refusal>
 where
@@ -146,10 +186,7 @@ where
     D: ObjectStore + RefStore,
 {
     let base_root = match changeset.first_parent() {
-        Some(parent) => match destination.derived_hash(DERIVED_ROOT_TREE, &parent)? {
-            Some(root) => Some((root, true)),
-            None => source.derived_hash(DERIVED_ROOT_TREE, &parent)?.map(|root| (root, false)),
-        },
+        Some(parent) => base_root(source, destination, &parent, pending)?,
         None => None,
     };
     let mut destination_trees = Trees::default();
@@ -178,9 +215,10 @@ where
     assert_eq!(Hash::of(&bytes), *id);
     destination.store.put(Namespace::Changeset, id, &bytes)?;
     if config.derive {
-        destination.root_tree(id)?;
-        destination.history_tree(id)?;
-        destination.ancestry(id)?;
+        pending.push(*id);
+        if pending.len() >= MIRROR_DERIVE_BATCH_CHANGESETS_MAX {
+            derive_pending(destination, pending)?;
+        }
     }
     report.changesets += 1;
     Ok(())
