@@ -2,7 +2,7 @@ import { type Answer, BINARY_TYPE, WRITES_BATCH_MAX, decodeWants, decodeWriteBat
 import { TRAIN_BYTES_PATH } from "./combiner";
 import { type CacheView, ObjectCache, FETCH_PARALLEL_MAX, counters, parallel } from "./objects";
 import { DictionaryRef } from "./refs";
-import { type Env, dropEngine, engines, route, toResponse } from "./serve";
+import { type Env, dropEngine, engines, route, scratchEngines, toResponse } from "./serve";
 import { type Call, type Lookaside, flush, newContext, objectKey, run, unavailable } from "./steps";
 
 import { authorize, encodeAuthorize } from "./auth";
@@ -247,14 +247,13 @@ async function trainFor(env: Env, repo: string, lanes: number, origin: string, i
   context.index = lookaside(env, repo, spent, lanes, null);
   const started = Date.now();
   try {
-    const answer = await run(engines, env.OBJECTS, context, { method: "POST", target: TRAIN_BYTES_PATH, body: encodeWants(ids) });
+    const answer = await run(scratchEngines(), env.OBJECTS, context, { method: "POST", target: TRAIN_BYTES_PATH, body: encodeWants(ids) });
     if (answer.status !== 200 || answer.body.length === 0) return;
     await laneStub(env, repo, 0).adopt(scopeOf(repo, lanes, 0), answer.body);
     totals.trained++;
     totals.trainMs += Date.now() - started;
   } catch (error) {
     console.error("training a dictionary for " + repo + " failed: " + String(error));
-    dropEngine();
   }
 }
 

@@ -7,7 +7,7 @@ import { type PackEntry, RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES, encodePack, 
 import { type EncodedIndex, INDEX_CACHED_PACKS_MAX, INDEX_ENTRY_BYTES, PackIndex, encodeIndex, findIn } from "./packindex";
 import { type Scope, laneName, laneOf, scopeOf } from "./lanes";
 import { DICTIONARY_REF } from "./refs";
-import { type Env, engines, route } from "./serve";
+import { type Env, engines, route, scratchEngines } from "./serve";
 import { type Bucket } from "./steps";
 import { type LandTiming } from "./timing";
 import { type LiveItem } from "./ui/live";
@@ -984,7 +984,7 @@ export class RepoObject extends DurableObject<Env> {
       if (this.combiner.isIdle()) {
         const ids = this.trainOffer;
         this.trainOffer = null;
-        await this.combiner.trainOffline(ids).catch((error) => console.error("offline dictionary train failed: " + String(error)));
+        await this.combiner.trainOffline(ids, scratchEngines()).catch((error) => console.error("offline dictionary train failed: " + String(error)));
         await this.combiner.settled();
         if (this.log.size > 0) await this.startFlush(true);
       } else if (!this.alarmSet) {

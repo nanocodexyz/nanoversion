@@ -28,6 +28,11 @@ export function dropEngine(): void {
   engine = null;
 }
 
+export function scratchEngines(): () => Engine {
+  const scratch = new Engine(nanoversionWasm);
+  return () => scratch;
+}
+
 export function route(pathname: string): { repo: string; path: string } | null {
   if (pathname.startsWith("/v1/")) return { repo: DEFAULT_REPO, path: pathname };
   const slash = pathname.indexOf("/", 1);

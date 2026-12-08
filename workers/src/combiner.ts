@@ -255,11 +255,11 @@ export class Combiner {
     if (!this.draining) void this.drain();
   }
 
-  async trainOffline(ids: string[]): Promise<void> {
+  async trainOffline(ids: string[], engines: Engines = this.engines): Promise<void> {
     if (this.dictionary() !== null || ids.length === 0 || !this.isIdle()) return;
     const context = newContext(this.repo, this.cache, new RefOverlay(this.published));
     context.index = this.storage.readIndexed;
-    const answer = await run(this.engines, this.bucket, context, { method: "POST", target: TRAIN_BYTES_PATH, body: encodeWants(ids) });
+    const answer = await run(engines, this.bucket, context, { method: "POST", target: TRAIN_BYTES_PATH, body: encodeWants(ids) });
     if (answer.status === 200 && answer.body.length > 0) this.offerTrained(answer.body);
   }
 
