@@ -638,7 +638,13 @@ impl<S: ObjectStore + RefStore> Repo<S> {
             let tree =
                 crate::repo::Tree::decode(&bytes, self.config.tree_entries_max).ok_or(Refusal::Corrupt { what: "tree", key: hash })?;
             let base_tree = match base {
-                Some(base) => Some(self.tree_shared(&base)?),
+                Some(base) => Some(match live.get_shared(&base) {
+                    Some(bytes) => Arc::new(
+                        crate::repo::Tree::decode(&bytes, self.config.tree_entries_max)
+                            .ok_or(Refusal::Corrupt { what: "tree", key: base })?,
+                    ),
+                    None => self.tree_shared(&base)?,
+                }),
                 None => None,
             };
             for entry in &tree.entries {
