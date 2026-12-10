@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import {
   BridgeConflictError,
   type BridgeProgressEvent,
   GitHubBridge,
+  discoverBranches,
+  isInternalBridgeRef,
+  matchBranchPattern,
   openPullRequest,
   readWatermark,
   runFromGitHubActions,
+  syncBranches,
 } from "../src/bridge.ts";
 import { ConflictError, NanoversionClient } from "../src/client.ts";
 import {
@@ -802,6 +806,604 @@ describe("GitHubBridge sync modes", () => {
         url: "https://github.com/acme/demo/pull/7",
         created: true,
       });
+    } finally {
+      await new Promise<void>((r) => stub.close(() => r()));
+    }
+  });
+});
+
+describe("Multi-branch pattern sync (syncBranches)", () => {
+  test("matchBranchPattern and isInternalBridgeRef handle globs, special chars, and internal refs", () => {
+    expect(matchBranchPattern("main", "main")).toBe(true);
+    expect(matchBranchPattern("main-2", "main")).toBe(false);
+    expect(matchBranchPattern("agent/alpha", "agent/*")).toBe(true);
+    expect(matchBranchPattern("agent/team/alpha", "agent/*")).toBe(false);
+    expect(matchBranchPattern("agent/team/alpha", "agent/**")).toBe(true);
+    expect(matchBranchPattern("agent/alpha", "agent/**")).toBe(true);
+    expect(matchBranchPattern("release/v1.0", "release/v?.?")).toBe(true);
+    expect(matchBranchPattern("release/v10.0", "release/v?.?")).toBe(false);
+    expect(matchBranchPattern("release/v1.0+rc1", "release/v1.0+rc1")).toBe(true);
+    expect(matchBranchPattern("a/b/fix", "**/fix")).toBe(true);
+    expect(matchBranchPattern("fix", "**/fix")).toBe(true);
+    expect(matchBranchPattern("main", "")).toBe(false);
+
+    expect(isInternalBridgeRef("bridge")).toBe(true);
+    expect(isInternalBridgeRef("bridge/git/main")).toBe(true);
+    expect(isInternalBridgeRef("nv")).toBe(true);
+    expect(isInternalBridgeRef("nv/main")).toBe(true);
+    expect(isInternalBridgeRef("nv/conflict-agent/a")).toBe(true);
+    expect(isInternalBridgeRef("HEAD")).toBe(true);
+    expect(isInternalBridgeRef("main")).toBe(false);
+    expect(isInternalBridgeRef("agent/alpha")).toBe(false);
+    expect(isInternalBridgeRef("sync-pr/main", ["sync-pr/"])).toBe(true);
+  });
+
+  test("discovers matching branches across Git (local + remote-tracking) and Nanoversion while ignoring internal refs", async () => {
+    const { server, gitSetup } = await setupEnv();
+
+    // Local Git branches (including ignored & internal refs)
+    await commitGitEdits(gitSetup.local, {
+      branch: "main",
+      message: "main init\n",
+      edits: { "main.txt": { kind: "file", bytes: textBytes("main\n") } },
+      pushRemote: "origin",
+    });
+    await commitGitEdits(gitSetup.local, {
+      branch: "agent/alpha",
+      message: "alpha init\n",
+      edits: { "alpha.txt": { kind: "file", bytes: textBytes("alpha\n") } },
+      pushRemote: "origin",
+    });
+    await commitGitEdits(gitSetup.local, {
+      branch: "agent/team/nested",
+      message: "nested init\n",
+      edits: { "nested.txt": { kind: "file", bytes: textBytes("nested\n") } },
+      pushRemote: "origin",
+    });
+    await commitGitEdits(gitSetup.local, {
+      branch: "feature/unrelated",
+      message: "unrelated\n",
+      edits: { "u.txt": { kind: "file", bytes: textBytes("u\n") } },
+    });
+    await commitGitEdits(gitSetup.local, {
+      branch: "nv/main",
+      message: "internal nv branch\n",
+      edits: { "i.txt": { kind: "file", bytes: textBytes("i\n") } },
+    });
+    await commitGitEdits(gitSetup.local, {
+      branch: "bridge/git/main",
+      message: "internal bridge branch\n",
+      edits: { "b.txt": { kind: "file", bytes: textBytes("b\n") } },
+    });
+
+    // Remote-only branch (like actions/checkout with fetch-depth: 0)
+    await commitGitEdits(gitSetup.remote, {
+      branch: "agent/remote-only",
+      message: "remote only\n",
+      edits: { "remote.txt": { kind: "file", bytes: textBytes("remote\n") } },
+    });
+    await gitSetup.local.fetch("origin");
+    expect(await gitSetup.local.revParseCommit("refs/heads/agent/remote-only")).toBeNull();
+    expect(await gitSetup.local.revParseCommit("refs/remotes/origin/agent/remote-only")).not.toBeNull();
+
+    // Nanoversion-only branch + ignored + internal NV refs
+    await server.client.write({
+      parent: null,
+      author: "Agent <agent@example.com>",
+      message: "nv only\n",
+      timeMs: 1_700_001_000_000,
+      edits: [{ path: "nv-only.txt", content: { kind: "file", bytes: textBytes("nv only\n") } }],
+      land: "agent/nv-only",
+    });
+    await server.client.write({
+      parent: null,
+      author: "Agent <agent@example.com>",
+      message: "ignored nv\n",
+      timeMs: 1_700_001_000_000,
+      edits: [{ path: "x.txt", content: { kind: "file", bytes: textBytes("x\n") } }],
+      land: "other/ignored",
+    });
+    const wmBlob = await server.client.putBlob(textBytes("{}"));
+    await server.client.compareAndSwap("bridge/git/main", null, wmBlob);
+    await server.client.compareAndSwap("nv/internal", null, wmBlob);
+
+    const discoveredBidi = await discoverBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/*"],
+      direction: "bidirectional",
+    });
+    expect(discoveredBidi).toEqual(["agent/alpha", "agent/nv-only", "agent/remote-only", "main"]);
+
+    const discoveredGitOnly = await discoverBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/**"],
+      direction: "git-to-nv",
+    });
+    expect(discoveredGitOnly).toEqual(["agent/alpha", "agent/remote-only", "agent/team/nested", "main"]);
+
+    const discoveredNvOnly = await discoverBranches({
+      client: server.client,
+      git: gitSetup.local,
+      patterns: ["**"],
+      direction: "nv-to-git",
+    });
+    expect(discoveredNvOnly).toEqual(["agent/nv-only", "other/ignored"]);
+
+    // Dry run must NOT hydrate remote-only local branch or mutate NV
+    const dry = await syncBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/*"],
+      direction: "bidirectional",
+      dryRun: true,
+    });
+    expect(dry.status).toBe("dry-run");
+    expect(dry.summary.total).toBe(4);
+    expect(dry.summary.dryRun).toBe(4);
+    expect(await gitSetup.local.revParseCommit("refs/heads/agent/remote-only")).toBeNull();
+    expect(await server.client.getRef("main")).toBeNull();
+
+    // Real bidirectional sync across all 4 discovered branches
+    const res = await syncBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/*"],
+      direction: "bidirectional",
+      push: true,
+    });
+    expect(res.status).toBe("synced");
+    expect(res.summary).toEqual({
+      total: 4,
+      synced: 4,
+      upToDate: 0,
+      prBranches: 0,
+      conflicts: 0,
+      dryRun: 0,
+    });
+    expect(res.branches.map((b) => [b.branch, b.status])).toEqual([
+      ["agent/alpha", "git-to-nv"],
+      ["agent/nv-only", "nv-to-git"],
+      ["agent/remote-only", "git-to-nv"],
+      ["main", "git-to-nv"],
+    ]);
+
+    // Verify snapshots match byte-for-byte on all 4 branches (including bare remote for nv-only)
+    for (const entry of res.branches) {
+      const localSha = (await gitSetup.local.revParseCommit(`refs/heads/${entry.branch}`))!;
+      const remoteSha = (await gitSetup.remote.revParseCommit(`refs/heads/${entry.branch}`))!;
+      const nvId = (await server.client.getRef(entry.branch))!;
+      const nvSnap = await readNvSnapshot(server.client, nvId);
+      assertSnapshotsEqual(await readGitSnapshot(gitSetup.local, localSha), nvSnap, `local ${entry.branch}`);
+      assertSnapshotsEqual(await readGitSnapshot(gitSetup.remote, remoteSha), nvSnap, `remote ${entry.branch}`);
+    }
+
+    // Repeat is idempotent up-to-date
+    const repeat = await syncBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/*"],
+      direction: "bidirectional",
+      push: true,
+    });
+    expect(repeat.status).toBe("up-to-date");
+    expect(repeat.summary.upToDate).toBe(4);
+    expect(repeat.summary.synced).toBe(0);
+  });
+
+  test("isolates per-branch conflicts so healthy branches finish syncing (with and without conflictBranchPrefix)", async () => {
+    const { server, gitSetup } = await setupEnv();
+    const baseShared = "line1\nline2\nline3\nline4\nline5\n";
+
+    // Seed 3 branches and sync them initially
+    await commitGitEdits(gitSetup.local, {
+      branch: "main",
+      message: "init main\n",
+      edits: { "main.txt": { kind: "file", bytes: textBytes("v1\n") } },
+      pushRemote: "origin",
+    });
+    await commitGitEdits(gitSetup.local, {
+      branch: "agent/clean",
+      message: "init clean\n",
+      edits: { "shared.txt": { kind: "file", bytes: textBytes(baseShared) } },
+      pushRemote: "origin",
+    });
+    await commitGitEdits(gitSetup.local, {
+      branch: "agent/conflict",
+      message: "init conflict\n",
+      edits: { "shared.txt": { kind: "file", bytes: textBytes(baseShared) } },
+      pushRemote: "origin",
+    });
+
+    const init = await syncBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/*"],
+      push: true,
+    });
+    expect(init.status).toBe("synced");
+
+    const cleanNv0 = (await server.client.getRef("agent/clean"))!;
+    const conflictNv0 = (await server.client.getRef("agent/conflict"))!;
+
+    // 1. main advances on Git only
+    await commitGitEdits(gitSetup.local, {
+      branch: "main",
+      message: "main v2\n",
+      edits: { "main.txt": { kind: "file", bytes: textBytes("v2\n") } },
+      pushRemote: "origin",
+    });
+
+    // 2. agent/clean diverges on disjoint lines -> should reconcile cleanly!
+    await commitGitEdits(gitSetup.local, {
+      branch: "agent/clean",
+      message: "git edits line1\n",
+      edits: { "shared.txt": { kind: "file", bytes: textBytes("line1-git\nline2\nline3\nline4\nline5\n") } },
+      pushRemote: "origin",
+    });
+    await server.client.write({
+      parent: cleanNv0,
+      author: "Agent <agent@example.com>",
+      message: "nv edits line5\n",
+      timeMs: 1_700_002_000_000,
+      edits: [{ path: "shared.txt", content: { kind: "file", bytes: textBytes("line1\nline2\nline3\nline4\nline5-nv\n") } }],
+      land: "agent/clean",
+    });
+
+    // 3. agent/conflict diverges on SAME line -> true conflict!
+    await commitGitEdits(gitSetup.local, {
+      branch: "agent/conflict",
+      message: "git edits line2\n",
+      edits: { "shared.txt": { kind: "file", bytes: textBytes("line1\nline2-git\nline3\nline4\nline5\n") } },
+      pushRemote: "origin",
+    });
+    const conflictNvWrite = await server.client.write({
+      parent: conflictNv0,
+      author: "Agent <agent@example.com>",
+      message: "nv edits line2\n",
+      timeMs: 1_700_002_100_000,
+      edits: [{ path: "shared.txt", content: { kind: "file", bytes: textBytes("line1\nline2-nv\nline3\nline4\nline5\n") } }],
+      land: "agent/conflict",
+    });
+    const conflictNvTip = conflictNvWrite.landed!.changeset;
+
+    // Without conflictBranchPrefix: conflict is isolated, other branches still sync!
+    const isolated = await syncBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/*"],
+      strategy: "nanoversion-rebase",
+      push: true,
+    });
+    expect(isolated.status).toBe("partial-conflict");
+    expect(isolated.summary).toEqual({
+      total: 3,
+      synced: 2,
+      upToDate: 0,
+      prBranches: 0,
+      conflicts: 1,
+      dryRun: 0,
+    });
+
+    const byBranch = new Map(isolated.branches.map((b) => [b.branch, b]));
+    expect(byBranch.get("agent/clean")!.status).toBe("reconciled");
+    expect(byBranch.get("main")!.status).toBe("git-to-nv");
+    expect(byBranch.get("agent/conflict")!.status).toBe("conflict");
+    expect(byBranch.get("agent/conflict")!.conflictPaths).toEqual(["shared.txt"]);
+    expect(byBranch.get("agent/conflict")!.error).toContain("shared.txt");
+
+    // Atomic guarantee on conflicted branch + full reconciliation on clean branch
+    expect(await server.client.getRef("agent/conflict")).toBe(conflictNvTip);
+    const cleanText = new TextDecoder().decode(
+      (await server.client.readFile((await server.client.getRef("agent/clean"))!, "shared.txt"))!,
+    );
+    expect(cleanText).toContain("line1-git");
+    expect(cleanText).toContain("line5-nv");
+
+    // With conflictBranchPrefix: exports NV tip for conflicted branch to nv/conflict-agent/conflict
+    const withFallback = await syncBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/*"],
+      strategy: "nanoversion-rebase",
+      conflictBranchPrefix: "nv/conflict-",
+      push: true,
+    });
+    expect(withFallback.status).toBe("partial-conflict");
+    expect(withFallback.summary).toEqual({
+      total: 3,
+      synced: 0,
+      upToDate: 2,
+      prBranches: 0,
+      conflicts: 1,
+      dryRun: 0,
+    });
+    const fallbackEntry = withFallback.branches.find((b) => b.branch === "agent/conflict")!;
+    expect(fallbackEntry.conflictBranch).toBe("nv/conflict-agent/conflict");
+    expect(fallbackEntry.pushed).toBe(true);
+    const remoteConflictSha = await gitSetup.remote.revParseCommit("refs/heads/nv/conflict-agent/conflict");
+    expect(remoteConflictSha).toBe(fallbackEntry.conflictBranchSha!);
+    assertSnapshotsEqual(
+      await readGitSnapshot(gitSetup.remote, remoteConflictSha!),
+      await readNvSnapshot(server.client, conflictNvTip),
+      "multi-branch conflict fallback",
+    );
+  });
+
+  test("exports per-branch PR branches for bidirectional and nv-to-git strategies", async () => {
+    const { server, gitSetup } = await setupEnv();
+
+    for (const branch of ["main", "agent/one", "agent/two"]) {
+      await commitGitEdits(gitSetup.local, {
+        branch,
+        message: `init ${branch}\n`,
+        edits: { "base.txt": { kind: "file", bytes: textBytes(`${branch}\n`) } },
+        pushRemote: "origin",
+      });
+    }
+    await syncBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/*"],
+      push: true,
+    });
+
+    const mainNv0 = (await server.client.getRef("main"))!;
+    const oneNv0 = (await server.client.getRef("agent/one"))!;
+
+    // Diverge main and agent/one; leave agent/two unchanged
+    const mainGitDiverged = await commitGitEdits(gitSetup.local, {
+      branch: "main",
+      message: "git main edit\n",
+      edits: { "git.txt": { kind: "file", bytes: textBytes("g\n") } },
+      pushRemote: "origin",
+    });
+    const mainNvDiverged = await server.client.write({
+      parent: mainNv0,
+      author: "Agent <agent@example.com>",
+      message: "nv main edit\n",
+      timeMs: 1_700_003_000_000,
+      edits: [{ path: "nv-main.txt", content: { kind: "file", bytes: textBytes("nm\n") } }],
+      land: "main",
+    });
+
+    const oneGitDiverged = await commitGitEdits(gitSetup.local, {
+      branch: "agent/one",
+      message: "git one edit\n",
+      edits: { "git-one.txt": { kind: "file", bytes: textBytes("go\n") } },
+      pushRemote: "origin",
+    });
+    const oneNvDiverged = await server.client.write({
+      parent: oneNv0,
+      author: "Agent <agent@example.com>",
+      message: "nv one edit\n",
+      timeMs: 1_700_003_100_000,
+      edits: [{ path: "nv-one.txt", content: { kind: "file", bytes: textBytes("no\n") } }],
+      land: "agent/one",
+    });
+
+    const prBidi = await syncBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["main", "agent/*"],
+      direction: "bidirectional",
+      strategy: "pr-branch",
+      push: true,
+    });
+    expect(prBidi.status).toBe("pr-branch");
+    expect(prBidi.summary).toEqual({
+      total: 3,
+      synced: 0,
+      upToDate: 1,
+      prBranches: 2,
+      conflicts: 0,
+      dryRun: 0,
+    });
+
+    // Base branches remain untouched
+    expect(await gitSetup.local.revParseCommit("refs/heads/main")).toBe(mainGitDiverged);
+    expect(await gitSetup.local.revParseCommit("refs/heads/agent/one")).toBe(oneGitDiverged);
+
+    // PR branches match NV tips on remote
+    const nvMainPrSha = await gitSetup.remote.revParseCommit("refs/heads/nv/main");
+    const nvOnePrSha = await gitSetup.remote.revParseCommit("refs/heads/nv/agent/one");
+    assertSnapshotsEqual(
+      await readGitSnapshot(gitSetup.remote, nvMainPrSha!),
+      await readNvSnapshot(server.client, mainNvDiverged.landed!.changeset),
+      "pr-branch nv/main",
+    );
+    assertSnapshotsEqual(
+      await readGitSnapshot(gitSetup.remote, nvOnePrSha!),
+      await readNvSnapshot(server.client, oneNvDiverged.landed!.changeset),
+      "pr-branch nv/agent/one",
+    );
+
+    // Also verify nv-to-git with strategy=pr-branch exports NV-ahead branch even when Git didn't move
+    const twoNv0 = (await server.client.getRef("agent/two"))!;
+    const twoNv1 = await server.client.write({
+      parent: twoNv0,
+      author: "Agent <agent@example.com>",
+      message: "nv two edit\n",
+      timeMs: 1_700_003_200_000,
+      edits: [{ path: "nv-two.txt", content: { kind: "file", bytes: textBytes("nt\n") } }],
+      land: "agent/two",
+    });
+
+    const prNvToGit = await syncBranches({
+      client: server.client,
+      git: gitSetup.local,
+      remote: "origin",
+      patterns: ["agent/two"],
+      direction: "nv-to-git",
+      strategy: "pr-branch",
+      push: true,
+    });
+    expect(prNvToGit.status).toBe("pr-branch");
+    expect(prNvToGit.branches[0]!.prBranch).toBe("nv/agent/two");
+    const nvTwoPrSha = await gitSetup.remote.revParseCommit("refs/heads/nv/agent/two");
+    assertSnapshotsEqual(
+      await readGitSnapshot(gitSetup.remote, nvTwoPrSha!),
+      await readNvSnapshot(server.client, twoNv1.landed!.changeset),
+      "nv-to-git pr-branch nv/agent/two",
+    );
+  });
+
+  test("CLI sync-branches runs end-to-end with --patterns, --strategy pr-branch, --open-pr, and --fail-on-conflict", async () => {
+    const { server, gitSetup } = await setupEnv();
+    const cliPath = resolve(import.meta.dir, "../src/cli.ts");
+
+    for (const branch of ["main", "agent/cli"]) {
+      await commitGitEdits(gitSetup.local, {
+        branch,
+        message: `init ${branch}\n`,
+        edits: { "f.txt": { kind: "file", bytes: textBytes("base\n") } },
+        pushRemote: "origin",
+      });
+    }
+
+    // Initial sync via CLI
+    const r0 = spawnSync(
+      "bun",
+      [
+        cliPath,
+        "sync-branches",
+        "--nv-url",
+        server.url,
+        "--git-dir",
+        gitSetup.localDir,
+        "--patterns",
+        "main,agent/*",
+        "--push",
+        "--json",
+      ],
+      { encoding: "utf-8" },
+    );
+    expect(r0.status).toBe(0);
+    const p0 = JSON.parse(r0.stdout);
+    expect(p0.status).toBe("synced");
+    expect(p0.summary.total).toBe(2);
+    expect(p0.summary.synced).toBe(2);
+
+    // Diverge agent/cli on both sides (same-line conflict) and test --strategy pr-branch + --open-pr
+    const cliNv0 = (await server.client.getRef("agent/cli"))!;
+    await commitGitEdits(gitSetup.local, {
+      branch: "agent/cli",
+      message: "git edit\n",
+      edits: { "f.txt": { kind: "file", bytes: textBytes("git-line\n") } },
+      pushRemote: "origin",
+    });
+    await server.client.write({
+      parent: cliNv0,
+      author: "Agent <agent@example.com>",
+      message: "nv edit\n",
+      timeMs: 1_700_004_000_000,
+      edits: [{ path: "f.txt", content: { kind: "file", bytes: textBytes("nv-line\n") } }],
+      land: "agent/cli",
+    });
+
+    const openedPrs: Array<{ head: string; base: string }> = [];
+    const stub = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        if (req.method === "GET") {
+          res.end("[]");
+        } else if (req.method === "POST") {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { head: string; base: string };
+          openedPrs.push({ head: body.head, base: body.base });
+          res.statusCode = 201;
+          res.end(JSON.stringify({ number: 11, html_url: "https://github.com/acme/demo/pull/11" }));
+        }
+      });
+    });
+    await new Promise<void>((r) => stub.listen(0, "127.0.0.1", () => r()));
+    const addr = stub.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    const runCliAsync = (args: string[], env: Record<string, string | undefined>) =>
+      new Promise<{ status: number | null; stdout: string; stderr: string }>((resolveRun, rejectRun) => {
+        const child = spawn("bun", args, { env, stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf-8");
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf-8");
+        });
+        child.on("error", rejectRun);
+        child.on("close", (code) => resolveRun({ status: code, stdout, stderr }));
+      });
+
+    try {
+      const rPr = await runCliAsync(
+        [
+          cliPath,
+          "sync-branches",
+          "--nv-url",
+          server.url,
+          "--git-dir",
+          gitSetup.localDir,
+          "--patterns",
+          "main,agent/*",
+          "--strategy",
+          "pr-branch",
+          "--push",
+          "--open-pr",
+          "--json",
+        ],
+        {
+          ...process.env,
+          GITHUB_REPOSITORY: "acme/demo",
+          GITHUB_TOKEN: "test-token",
+          GITHUB_API_URL: `http://127.0.0.1:${port}`,
+        },
+      );
+      expect(rPr.status).toBe(0);
+      const pPr = JSON.parse(rPr.stdout);
+      expect(pPr.status).toBe("pr-branch");
+      expect(pPr.summary.prBranches).toBe(1);
+      expect(pPr.summary.upToDate).toBe(1);
+      expect(openedPrs).toEqual([{ head: "nv/agent/cli", base: "agent/cli" }]);
+      const cliEntry = pPr.branches.find((b: { branch: string }) => b.branch === "agent/cli");
+      expect(cliEntry.pullRequest.number).toBe(11);
+
+      // With nanoversion-rebase and --fail-on-conflict, prints JSON summary and exits with code 2
+      const rConflict = spawnSync(
+        "bun",
+        [
+          cliPath,
+          "sync-branches",
+          "--nv-url",
+          server.url,
+          "--git-dir",
+          gitSetup.localDir,
+          "--patterns",
+          "main,agent/*",
+          "--strategy",
+          "nanoversion-rebase",
+          "--fail-on-conflict",
+          "--json",
+        ],
+        { encoding: "utf-8" },
+      );
+      expect(rConflict.status).toBe(2);
+      const pConflict = JSON.parse(rConflict.stdout);
+      expect(pConflict.status).toBe("partial-conflict");
+      expect(pConflict.summary.conflicts).toBe(1);
+      expect(pConflict.summary.upToDate).toBe(1);
     } finally {
       await new Promise<void>((r) => stub.close(() => r()));
     }

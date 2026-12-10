@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{Read, Write};
 
 pub const LOG_LIMIT_DEFAULT: u64 = 50;
+pub const GREP_MATCHES_MAX_DEFAULT: u64 = 10_000;
+const GREP_BLOB_BATCH_MAX: usize = 64;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -642,12 +644,22 @@ fn entry_kind_label(kind: EntryKind) -> &'static str {
     }
 }
 
+fn fetch_objects_batched(server: &RemoteRepo, wants: &[(Namespace, Hash)]) -> Result<Vec<Option<Vec<u8>>>, NvError> {
+    let chunk_size = server.limits().objects_wants_max.max(1) as usize;
+    let mut out = Vec::with_capacity(wants.len());
+    for chunk in wants.chunks(chunk_size) {
+        out.extend(server.objects(chunk)?);
+    }
+    assert_eq!(out.len(), wants.len());
+    Ok(out)
+}
+
 fn walk_tree_recursive(server: &RemoteRepo, root_hash: Hash, base_prefix: &str, entries_max: u64) -> Result<Vec<LsItem>, NvError> {
     let mut items = Vec::new();
     let mut level: Vec<(String, Hash)> = vec![(base_prefix.to_string(), root_hash)];
     while !level.is_empty() {
         let wants: Vec<(Namespace, Hash)> = level.iter().map(|(_, hash)| (Namespace::Tree, *hash)).collect();
-        let fetched = server.objects(&wants)?;
+        let fetched = fetch_objects_batched(server, &wants)?;
         let mut next = Vec::new();
         for ((prefix, hash), maybe_bytes) in level.into_iter().zip(fetched) {
             let bytes = maybe_bytes.ok_or(Refusal::Missing { what: "tree", key: hash })?;
@@ -1090,3 +1102,320 @@ pub fn info(args: &ParsedArgs) -> Result<(), NvError> {
     }
     Ok(())
 }
+
+struct GrepMatch {
+    path: String,
+    line: u64,
+    text: String,
+}
+
+pub fn grep(pattern: &str, rev_arg: Option<&str>, path_arg: Option<&str>, args: &ParsedArgs) -> Result<(), NvError> {
+    if pattern.is_empty() {
+        return Err(NvError::Usage("grep pattern must not be empty".to_string()));
+    }
+    let ctx = ServerContext::open(args)?;
+    let rev = match rev_arg {
+        Some(rev_str) => resolve(&ctx.server, rev_str, ctx.work.as_ref())?,
+        None => ctx.default_rev()?,
+    };
+    let ignore_case = args.has("ignore-case");
+    let limit: u64 = match args.get("limit") {
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| NvError::Usage(format!("--limit must be an integer, got {value}")))?,
+        None => GREP_MATCHES_MAX_DEFAULT,
+    };
+    let cleaned = path_arg
+        .unwrap_or("")
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>();
+    let normalized_path = cleaned.join("/");
+    let entries_max = ctx.server.limits().tree_entries_max;
+    let mut current_hash = ctx.server.root_tree(&rev)?;
+    let mut single_file: Option<LsItem> = None;
+    for (index, part) in cleaned.iter().enumerate() {
+        let bytes = ctx.server.tree_bytes(&current_hash)?;
+        let tree = decode_tree(&bytes, entries_max)?;
+        let entry = tree
+            .find(part)
+            .ok_or_else(|| state(format!("{normalized_path} not found in {rev}")))?;
+        match entry.kind {
+            EntryKind::Directory => current_hash = entry.hash,
+            EntryKind::File(kind) => {
+                if index + 1 < cleaned.len() {
+                    return Err(state(format!("{part} is not a directory in {rev}")));
+                }
+                single_file = Some(LsItem {
+                    path: normalized_path.clone(),
+                    name: entry.name.as_str().to_string(),
+                    kind: kind_name(kind),
+                    hash: entry.hash,
+                    bytes: entry.bytes,
+                    is_dir: false,
+                });
+            }
+        }
+    }
+    let files: Vec<LsItem> = if let Some(file_item) = single_file {
+        vec![file_item]
+    } else {
+        walk_tree_recursive(&ctx.server, current_hash, &normalized_path, entries_max)?
+    }
+    .into_iter()
+    .filter(|item| item.kind != "link")
+    .collect();
+    let needle_lower = ignore_case.then(|| pattern.to_lowercase());
+    let batch_size = (ctx.server.limits().objects_wants_max as usize).clamp(1, GREP_BLOB_BATCH_MAX);
+    let mut found: Vec<GrepMatch> = Vec::new();
+    let mut truncated = false;
+    'chunks: for chunk in files.chunks(batch_size) {
+        if found.len() as u64 >= limit {
+            truncated = true;
+            break;
+        }
+        let mut unique: BTreeSet<Hash> = BTreeSet::new();
+        for item in chunk {
+            unique.insert(item.hash);
+        }
+        let wants: Vec<(Namespace, Hash)> = unique.iter().map(|hash| (Namespace::Blob, *hash)).collect();
+        let fetched = fetch_objects_batched(&ctx.server, &wants)?;
+        let mut blobs: BTreeMap<Hash, Vec<u8>> = BTreeMap::new();
+        for ((_, hash), maybe_bytes) in wants.into_iter().zip(fetched) {
+            if let Some(bytes) = maybe_bytes {
+                blobs.insert(hash, bytes);
+            }
+        }
+        for item in chunk {
+            let Some(bytes) = blobs.get(&item.hash) else {
+                continue;
+            };
+            if !nanoversion_core::lines::is_text(bytes) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            for (index, line) in text.lines().enumerate() {
+                let matched = match &needle_lower {
+                    Some(needle) => line.to_lowercase().contains(needle.as_str()),
+                    None => line.contains(pattern),
+                };
+                if !matched {
+                    continue;
+                }
+                if found.len() as u64 >= limit {
+                    truncated = true;
+                    break 'chunks;
+                }
+                found.push(GrepMatch {
+                    path: item.path.clone(),
+                    line: index as u64 + 1,
+                    text: line.to_string(),
+                });
+            }
+        }
+    }
+    if args.json() {
+        let items = found
+            .iter()
+            .map(|entry| {
+                JsonValue::Object(vec![
+                    ("path", JsonValue::Str(entry.path.clone())),
+                    ("line", JsonValue::U64(entry.line)),
+                    ("text", JsonValue::Str(entry.text.clone())),
+                ])
+            })
+            .collect();
+        let out = JsonValue::Object(vec![
+            ("rev", JsonValue::Str(rev.to_hex())),
+            ("pattern", JsonValue::Str(pattern.to_string())),
+            ("path", JsonValue::Str(normalized_path)),
+            ("ignore_case", JsonValue::Bool(ignore_case)),
+            ("truncated", JsonValue::Bool(truncated)),
+            ("matches", JsonValue::Array(items)),
+        ]);
+        println!("{}", out.encode());
+        return Ok(());
+    }
+    for entry in found {
+        println!("{}:{}:{}", entry.path, entry.line, entry.text);
+    }
+    Ok(())
+}
+
+pub fn completions(shell: &str) -> Result<(), NvError> {
+    let script = match shell {
+        "bash" => BASH_COMPLETIONS,
+        "zsh" => ZSH_COMPLETIONS,
+        "fish" => FISH_COMPLETIONS,
+        other => {
+            return Err(NvError::Usage(format!("unsupported shell '{other}'; expected bash, zsh, or fish")));
+        }
+    };
+    print!("{script}");
+    Ok(())
+}
+
+const BASH_COMPLETIONS: &str = r#"_nv_completions() {
+  local cur prev cmd
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  cmd="${COMP_WORDS[1]}"
+  local commands="clone init status diff commit land sync switch reset resolve log blame cat ls grep show refs cas branch merge-base is-ancestor rebase merge info write completions help"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "${commands} --version -V --help -h" -- "${cur}") )
+    return 0
+  fi
+  case "${cmd}" in
+    completions)
+      COMPREPLY=( $(compgen -W "bash zsh fish --help -h" -- "${cur}") )
+      ;;
+    help)
+      COMPREPLY=( $(compgen -W "${commands}" -- "${cur}") )
+      ;;
+    resolve)
+      COMPREPLY=( $(compgen -W "--ours --theirs --json --help -h" -- "${cur}") )
+      ;;
+    grep)
+      COMPREPLY=( $(compgen -W "-i --ignore-case --limit --server --json --help -h" -- "${cur}") )
+      ;;
+    ls)
+      COMPREPLY=( $(compgen -W "-r --recursive --server --json --help -h" -- "${cur}") )
+      ;;
+    clone)
+      COMPREPLY=( $(compgen -W "--sparse --ref --objects --cache-bytes-max --json --help -h" -- "${cur}") )
+      ;;
+    init)
+      COMPREPLY=( $(compgen -W "--ref -m --message --no-push --json --help -h" -- "${cur}") )
+      ;;
+    diff|show)
+      COMPREPLY=( $(compgen -W "--stat --server --json --help -h" -- "${cur}") )
+      ;;
+    commit)
+      COMPREPLY=( $(compgen -W "-m --message --json --help -h" -- "${cur}") )
+      ;;
+    land)
+      COMPREPLY=( $(compgen -W "--ref -m --message --json --help -h" -- "${cur}") )
+      ;;
+    switch)
+      COMPREPLY=( $(compgen -W "-c --create --from --json --help -h" -- "${cur}") )
+      ;;
+    reset)
+      COMPREPLY=( $(compgen -W "--hard --json --help -h" -- "${cur}") )
+      ;;
+    log)
+      COMPREPLY=( $(compgen -W "--rev --limit --server --json --help -h" -- "${cur}") )
+      ;;
+    blame)
+      COMPREPLY=( $(compgen -W "--rev --server --json --help -h" -- "${cur}") )
+      ;;
+    write)
+      COMPREPLY=( $(compgen -W "--server --ref --parent --no-land --put --exec --link --delete -m --message --json --help -h" -- "${cur}") )
+      ;;
+    *)
+      COMPREPLY=( $(compgen -W "--server --json --help -h" -- "${cur}") )
+      ;;
+  esac
+}
+complete -F _nv_completions nv
+"#;
+
+const ZSH_COMPLETIONS: &str = r#"#compdef nv
+
+_nv() {
+  local -a commands
+  commands=(
+    'clone:Clone a repository into a local working copy'
+    'init:Initialize a working copy'
+    'status:Show local working copy modifications'
+    'diff:Show changes between working copy or revisions'
+    'commit:Record working copy edits as a pending changeset'
+    'land:Land changes onto a ref'
+    'sync:Advance working copy to upstream head'
+    'switch:Switch working copy to another ref'
+    'reset:Drop pending commits or move working copy base'
+    'resolve:Resolve working copy conflicts against upstream head'
+    'log:Show changeset history'
+    'blame:Show line-by-line changeset attribution'
+    'cat:Print file contents at a revision'
+    'ls:List tree entries at a revision'
+    'grep:Search text files without a local checkout'
+    'show:Show changeset metadata and diff'
+    'refs:List refs on the server'
+    'cas:Compare-and-swap a ref atomically'
+    'branch:List or create refs'
+    'merge-base:Find merge base of two revisions'
+    'is-ancestor:Check ancestry between two revisions'
+    'rebase:Rebase a changeset onto another revision'
+    'merge:Merge changes on the server'
+    'info:Show working copy and server info'
+    'write:Write edits directly on the server'
+    'completions:Print shell completion scripts'
+    'help:Show help for a command'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' commands
+    return
+  fi
+  case "${words[2]}" in
+    completions)
+      _values 'shell' bash zsh fish
+      ;;
+    resolve)
+      _arguments '--ours[Keep local content]' '--theirs[Accept upstream content]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]' '*:path:_files'
+      ;;
+    grep)
+      _arguments '(-i --ignore-case)'{-i,--ignore-case}'[Case-insensitive match]' '--limit[Maximum matches]:limit:' '--server[Server URL]:url:' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    ls)
+      _arguments '(-r --recursive)'{-r,--recursive}'[List recursively]' '--server[Server URL]:url:' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    *)
+      _arguments '--server[Server URL]:url:' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+  esac
+}
+
+compdef _nv nv
+"#;
+
+const FISH_COMPLETIONS: &str = r#"complete -c nv -f -n "__fish_use_subcommand" -a clone -d "Clone a repository"
+complete -c nv -f -n "__fish_use_subcommand" -a init -d "Initialize a working copy"
+complete -c nv -f -n "__fish_use_subcommand" -a status -d "Show working copy status"
+complete -c nv -f -n "__fish_use_subcommand" -a diff -d "Show unified diff"
+complete -c nv -f -n "__fish_use_subcommand" -a commit -d "Record a pending changeset"
+complete -c nv -f -n "__fish_use_subcommand" -a land -d "Land changes onto a ref"
+complete -c nv -f -n "__fish_use_subcommand" -a sync -d "Advance working copy to upstream head"
+complete -c nv -f -n "__fish_use_subcommand" -a switch -d "Switch working copy ref"
+complete -c nv -f -n "__fish_use_subcommand" -a reset -d "Reset working copy base"
+complete -c nv -f -n "__fish_use_subcommand" -a resolve -d "Resolve working copy conflicts"
+complete -c nv -f -n "__fish_use_subcommand" -a log -d "Show changeset history"
+complete -c nv -f -n "__fish_use_subcommand" -a blame -d "Show file blame"
+complete -c nv -f -n "__fish_use_subcommand" -a cat -d "Print file contents"
+complete -c nv -f -n "__fish_use_subcommand" -a ls -d "List tree entries"
+complete -c nv -f -n "__fish_use_subcommand" -a grep -d "Search text files without a checkout"
+complete -c nv -f -n "__fish_use_subcommand" -a show -d "Inspect a changeset"
+complete -c nv -f -n "__fish_use_subcommand" -a refs -d "List refs"
+complete -c nv -f -n "__fish_use_subcommand" -a cas -d "Compare-and-swap a ref"
+complete -c nv -f -n "__fish_use_subcommand" -a branch -d "List or create refs"
+complete -c nv -f -n "__fish_use_subcommand" -a merge-base -d "Find merge base"
+complete -c nv -f -n "__fish_use_subcommand" -a is-ancestor -d "Check ancestry"
+complete -c nv -f -n "__fish_use_subcommand" -a rebase -d "Rebase a changeset"
+complete -c nv -f -n "__fish_use_subcommand" -a merge -d "Merge changesets"
+complete -c nv -f -n "__fish_use_subcommand" -a info -d "Show working copy and server info"
+complete -c nv -f -n "__fish_use_subcommand" -a write -d "Write edits directly on the server"
+complete -c nv -f -n "__fish_use_subcommand" -a completions -d "Print shell completions"
+complete -c nv -f -n "__fish_use_subcommand" -a help -d "Show help"
+complete -c nv -f -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
+complete -c nv -n "__fish_seen_subcommand_from resolve" -l ours -d "Keep local content"
+complete -c nv -n "__fish_seen_subcommand_from resolve" -l theirs -d "Accept upstream content"
+complete -c nv -n "__fish_seen_subcommand_from resolve" -l json -d "Output JSON"
+complete -c nv -n "__fish_seen_subcommand_from grep" -s i -l ignore-case -d "Case-insensitive search"
+complete -c nv -n "__fish_seen_subcommand_from grep" -l limit -d "Maximum matches"
+complete -c nv -n "__fish_seen_subcommand_from grep" -l server -d "Server URL"
+complete -c nv -n "__fish_seen_subcommand_from grep" -l json -d "Output JSON"
+complete -c nv -l help -s h -d "Show help"
+complete -c nv -l version -s V -d "Print version"
+"#;

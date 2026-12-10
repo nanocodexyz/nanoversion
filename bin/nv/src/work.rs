@@ -1241,7 +1241,7 @@ impl Work {
         Ok(())
     }
 
-    fn write_file(&self, path: &Path, kind: Kind, bytes: &[u8]) -> Result<u128, NvError> {
+    pub fn write_file(&self, path: &Path, kind: Kind, bytes: &[u8]) -> Result<u128, NvError> {
         if path.as_str().contains('\n') {
             return Err(state(format!("path {:?} has a newline", path.as_str())));
         }

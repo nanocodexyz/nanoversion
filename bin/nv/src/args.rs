@@ -9,7 +9,19 @@ pub struct ParsedArgs {
     pub switches: BTreeSet<String>,
 }
 
-const SWITCH_FLAGS: &[&str] = &["json", "stat", "no-land", "no-push", "recursive", "create", "hard"];
+const SWITCH_FLAGS: &[&str] = &[
+    "json",
+    "stat",
+    "no-land",
+    "no-push",
+    "recursive",
+    "create",
+    "hard",
+    "help",
+    "ignore-case",
+    "ours",
+    "theirs",
+];
 const MULTI_FLAGS: &[&str] = &["put", "exec", "link", "delete"];
 const VALUE_FLAGS: &[&str] = &[
     "sparse",
@@ -32,6 +44,8 @@ fn normalize_flag(raw: &str) -> Option<&'static str> {
         "-r" | "--recursive" => Some("recursive"),
         "-c" | "--create" => Some("create"),
         "-m" | "--message" => Some("m"),
+        "-h" | "--help" => Some("help"),
+        "-i" | "--ignore-case" => Some("ignore-case"),
         _ => {
             let name = raw.strip_prefix("--")?;
             SWITCH_FLAGS

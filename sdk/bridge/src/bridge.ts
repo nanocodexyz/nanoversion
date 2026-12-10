@@ -69,6 +69,7 @@ export interface CommonBridgeOptions {
   client: NanoversionClient;
   git: GitRepo;
   branch: string;
+  gitRef?: string;
   nvRef?: string;
   watermarkRef?: string;
   pathFilter?: (path: string) => boolean;
@@ -193,6 +194,89 @@ export interface GitHubActionsRunOverrides {
   transformMessage?: (message: string, ctx: MessageTransformContext) => string;
   onProgress?: (event: BridgeProgressEvent) => void;
   fetch?: typeof globalThis.fetch;
+}
+
+export type BranchSyncStatus =
+  | "up-to-date"
+  | "synced"
+  | "git-to-nv"
+  | "nv-to-git"
+  | "reconciled"
+  | "pr-branch"
+  | "conflict"
+  | "dry-run";
+
+export interface BranchSyncEntry {
+  branch: string;
+  nvRef: string;
+  direction: SyncDirection;
+  status: BranchSyncStatus;
+  gitSha: string | null;
+  nvId: HashHex | null;
+  commitsImported: number;
+  commitsExported: number;
+  rebased: boolean;
+  pushed: boolean;
+  dryRun: boolean;
+  targetBranch?: string;
+  prBranch?: string;
+  prBranchSha?: string;
+  conflictBranch?: string;
+  conflictBranchSha?: string;
+  conflictPaths?: string[];
+  error?: string;
+  pullRequest?: OpenPullRequestResult;
+  result?: GitToNvResult | NvToGitResult | BidirectionalSyncResult;
+}
+
+export interface SyncBranchesSummary {
+  total: number;
+  synced: number;
+  upToDate: number;
+  prBranches: number;
+  conflicts: number;
+  dryRun: number;
+}
+
+export interface SyncBranchesResult {
+  direction: SyncDirection;
+  strategy: DivergenceStrategy;
+  patterns: string[];
+  status: "up-to-date" | "synced" | "partial-conflict" | "conflict" | "pr-branch" | "dry-run";
+  branches: BranchSyncEntry[];
+  summary: SyncBranchesSummary;
+  dryRun: boolean;
+}
+
+export interface DiscoverBranchesOptions {
+  client?: NanoversionClient | string;
+  git?: GitRepo | string;
+  token?: string;
+  patterns: string[];
+  direction?: SyncDirection;
+  remote?: string;
+  includeRemoteBranches?: boolean;
+  excludePrefixes?: string[];
+}
+
+export interface SyncBranchesOptions {
+  client: NanoversionClient | string;
+  git: GitRepo | string;
+  token?: string;
+  patterns: string[];
+  direction?: SyncDirection;
+  mode?: ImportMode;
+  strategy?: DivergenceStrategy;
+  prBranchPrefix?: string;
+  conflictBranchPrefix?: string;
+  remote?: string;
+  includeRemoteBranches?: boolean;
+  push?: boolean;
+  forcePush?: boolean;
+  dryRun?: boolean;
+  pathFilter?: (path: string) => boolean;
+  transformMessage?: (message: string, ctx: MessageTransformContext) => string;
+  onProgress?: (event: BridgeProgressEvent) => void;
 }
 
 export interface GitHubActionsRunResult {
@@ -899,7 +983,7 @@ export async function syncGitToNanoversion(
 
   opts.onProgress?.({ phase: "inspect", message: `Inspecting git ${branch} and nanoversion ${nvRef}` });
 
-  const gitFullRef = branch.startsWith("refs/") ? branch : `refs/heads/${branch}`;
+  const gitFullRef = opts.gitRef ?? (branch.startsWith("refs/") ? branch : `refs/heads/${branch}`);
   const gitTip = await git.revParseCommit(gitFullRef);
   if (gitTip === null) {
     throw new Error(`git branch not found: ${branch}`);
@@ -1356,7 +1440,7 @@ export async function syncNanoversionToGit(
   });
 
   const targetFullRef = targetBranch.startsWith("refs/") ? targetBranch : `refs/heads/${targetBranch}`;
-  const sourceFullRef = branch.startsWith("refs/") ? branch : `refs/heads/${branch}`;
+  const sourceFullRef = opts.gitRef ?? (branch.startsWith("refs/") ? branch : `refs/heads/${branch}`);
 
   const [nvTip, targetGitTip, sourceGitTip, wmRead] = await Promise.all([
     client.getRef(nvRef),
@@ -1585,7 +1669,7 @@ export async function syncBidirectional(
   const strategy: DivergenceStrategy = opts.strategy ?? "nanoversion-rebase";
   const prBranch = opts.prBranch ?? `nv/${branch}`;
   const dryRun = opts.dryRun ?? false;
-  const gitFullRef = branch.startsWith("refs/") ? branch : `refs/heads/${branch}`;
+  const gitFullRef = opts.gitRef ?? (branch.startsWith("refs/") ? branch : `refs/heads/${branch}`);
 
   opts.onProgress?.({
     phase: "inspect",
@@ -1620,6 +1704,7 @@ export async function syncBidirectional(
       client,
       git,
       branch,
+      gitRef: opts.gitRef,
       nvRef,
       watermarkRef,
       mode: opts.mode,
@@ -1751,6 +1836,7 @@ export async function syncBidirectional(
       client,
       git,
       branch,
+      gitRef: opts.gitRef,
       nvRef,
       watermarkRef,
       mode: opts.mode,
@@ -1881,6 +1967,7 @@ export async function syncBidirectional(
       client,
       git,
       branch,
+      gitRef: opts.gitRef,
       nvRef,
       watermarkRef,
       mode: opts.mode,
@@ -2332,6 +2419,444 @@ export class GitHubBridge {
       dryRun: overrides?.dryRun,
     });
   }
+
+  syncBranches(
+    overrides: Partial<Omit<SyncBranchesOptions, "client" | "git">> & { patterns: string[] },
+  ): Promise<SyncBranchesResult> {
+    return syncBranches({
+      client: this.client,
+      git: this.git,
+      patterns: overrides.patterns,
+      direction: overrides.direction,
+      mode: overrides.mode,
+      strategy: overrides.strategy,
+      prBranchPrefix: overrides.prBranchPrefix,
+      conflictBranchPrefix: overrides.conflictBranchPrefix,
+      remote: overrides.remote ?? this.remote,
+      includeRemoteBranches: overrides.includeRemoteBranches,
+      push: overrides.push,
+      forcePush: overrides.forcePush,
+      dryRun: overrides.dryRun,
+      pathFilter: overrides.pathFilter ?? this.pathFilter,
+      transformMessage: overrides.transformMessage ?? this.transformMessage,
+      onProgress: overrides.onProgress ?? this.onProgress,
+    });
+  }
+}
+
+export function isInternalBridgeRef(refName: string, extraPrefixes: string[] = []): boolean {
+  if (
+    refName === "" ||
+    refName === "HEAD" ||
+    refName === "bridge" ||
+    refName.startsWith("bridge/") ||
+    refName === "nv" ||
+    refName.startsWith("nv/")
+  ) {
+    return true;
+  }
+  for (const prefix of extraPrefixes) {
+    if (!prefix) continue;
+    const trimmed = prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
+    if (refName === trimmed || refName.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function matchBranchPattern(branch: string, pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed) return false;
+  let re = "^";
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i]!;
+    if (ch === "*") {
+      if (trimmed[i + 1] === "*") {
+        if (trimmed[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 3;
+        } else {
+          re += ".*";
+          i += 2;
+        }
+      } else {
+        re += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+      i += 1;
+    } else {
+      re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
+  }
+  re += "$";
+  return new RegExp(re).test(branch);
+}
+
+function normalizePatterns(patterns: string[]): string[] {
+  const normalized = patterns.map((p) => p.trim()).filter((p) => p.length > 0);
+  if (normalized.length === 0) {
+    throw new Error("syncBranches requires at least one non-empty branch pattern");
+  }
+  return normalized;
+}
+
+async function collectGitBranchMaps(
+  git: GitRepo,
+  remote?: string,
+  includeRemoteBranches?: boolean,
+): Promise<{ localBranches: Map<string, string>; remoteBranches: Map<string, string> }> {
+  const localBranches = new Map<string, string>();
+  const remoteBranches = new Map<string, string>();
+
+  const localRefs = await git.forEachRef("refs/heads/");
+  for (const ref of localRefs) {
+    if (!ref.name.startsWith("refs/heads/")) continue;
+    localBranches.set(ref.name.slice("refs/heads/".length), ref.sha);
+  }
+
+  const shouldIncludeRemote = includeRemoteBranches ?? Boolean(remote);
+  if (remote && shouldIncludeRemote) {
+    const remotePrefix = `refs/remotes/${remote}/`;
+    const remoteRefs = await git.forEachRef(remotePrefix);
+    for (const ref of remoteRefs) {
+      if (!ref.name.startsWith(remotePrefix)) continue;
+      const name = ref.name.slice(remotePrefix.length);
+      if (!name || name === "HEAD") continue;
+      remoteBranches.set(name, ref.sha);
+    }
+  }
+
+  return { localBranches, remoteBranches };
+}
+
+export async function discoverBranches(opts: DiscoverBranchesOptions): Promise<string[]> {
+  const patterns = normalizePatterns(opts.patterns);
+  const direction: SyncDirection = opts.direction ?? "bidirectional";
+  const extraPrefixes = opts.excludePrefixes ?? [];
+  const candidates = new Set<string>();
+
+  if ((direction === "git-to-nv" || direction === "bidirectional") && opts.git) {
+    const git = typeof opts.git === "string" ? new GitRepo(opts.git) : opts.git;
+    const { localBranches, remoteBranches } = await collectGitBranchMaps(
+      git,
+      opts.remote,
+      opts.includeRemoteBranches,
+    );
+    for (const name of localBranches.keys()) candidates.add(name);
+    for (const name of remoteBranches.keys()) candidates.add(name);
+  }
+
+  if ((direction === "nv-to-git" || direction === "bidirectional") && opts.client) {
+    const client =
+      typeof opts.client === "string"
+        ? new NanoversionClient({ url: opts.client, token: opts.token })
+        : opts.client;
+    const nvRefs = await client.listRefs();
+    for (const ref of nvRefs) {
+      candidates.add(ref.name);
+    }
+  }
+
+  const matched: string[] = [];
+  for (const name of candidates) {
+    if (isInternalBridgeRef(name, extraPrefixes)) continue;
+    if (patterns.some((pattern) => matchBranchPattern(name, pattern))) {
+      matched.push(name);
+    }
+  }
+  matched.sort(compareUtf8Paths);
+  return matched;
+}
+
+export async function syncBranches(opts: SyncBranchesOptions): Promise<SyncBranchesResult> {
+  const patterns = normalizePatterns(opts.patterns);
+  const client =
+    typeof opts.client === "string"
+      ? new NanoversionClient({ url: opts.client, token: opts.token })
+      : opts.client;
+  const git = typeof opts.git === "string" ? new GitRepo(opts.git) : opts.git;
+  const direction: SyncDirection = opts.direction ?? "bidirectional";
+  const strategy: DivergenceStrategy = opts.strategy ?? "nanoversion-rebase";
+  const prBranchPrefix = opts.prBranchPrefix ?? "nv/";
+  const conflictBranchPrefix = opts.conflictBranchPrefix;
+  const dryRun = opts.dryRun ?? false;
+
+  const extraPrefixes: string[] = [];
+  if (prBranchPrefix) extraPrefixes.push(prBranchPrefix);
+  if (conflictBranchPrefix) extraPrefixes.push(conflictBranchPrefix);
+
+  opts.onProgress?.({
+    phase: "inspect",
+    message: `Discovering branches matching ${patterns.join(", ")} (${direction})`,
+  });
+
+  const { localBranches, remoteBranches } = await collectGitBranchMaps(
+    git,
+    opts.remote,
+    opts.includeRemoteBranches,
+  );
+
+  const candidates = new Set<string>();
+  if (direction === "git-to-nv" || direction === "bidirectional") {
+    for (const name of localBranches.keys()) candidates.add(name);
+    for (const name of remoteBranches.keys()) candidates.add(name);
+  }
+  if (direction === "nv-to-git" || direction === "bidirectional") {
+    const nvRefs = await client.listRefs();
+    for (const ref of nvRefs) {
+      candidates.add(ref.name);
+    }
+  }
+
+  const matchedBranches: string[] = [];
+  for (const name of candidates) {
+    if (isInternalBridgeRef(name, extraPrefixes)) continue;
+    if (patterns.some((pattern) => matchBranchPattern(name, pattern))) {
+      matchedBranches.push(name);
+    }
+  }
+  matchedBranches.sort(compareUtf8Paths);
+
+  const branches: BranchSyncEntry[] = [];
+
+  for (let i = 0; i < matchedBranches.length; i++) {
+    const branch = matchedBranches[i]!;
+    const nvRef = branch;
+    const watermarkRef = defaultWatermarkRef(branch);
+
+    opts.onProgress?.({
+      phase: "inspect",
+      message: `Syncing branch ${i + 1}/${matchedBranches.length}: ${branch}`,
+      current: i + 1,
+      total: matchedBranches.length,
+    });
+
+    let gitRefOverride: string | undefined;
+    if (
+      (direction === "git-to-nv" || direction === "bidirectional") &&
+      !localBranches.has(branch) &&
+      remoteBranches.has(branch) &&
+      opts.remote
+    ) {
+      const remoteSha = remoteBranches.get(branch)!;
+      if (dryRun) {
+        gitRefOverride = `refs/remotes/${opts.remote}/${branch}`;
+      } else {
+        await git.updateRef(`refs/heads/${branch}`, remoteSha, null);
+        localBranches.set(branch, remoteSha);
+      }
+    }
+
+    if (direction === "git-to-nv") {
+      try {
+        const res = await syncGitToNanoversion({
+          client,
+          git,
+          branch,
+          gitRef: gitRefOverride,
+          nvRef,
+          watermarkRef,
+          mode: opts.mode,
+          pathFilter: opts.pathFilter,
+          transformMessage: opts.transformMessage,
+          onProgress: opts.onProgress,
+          dryRun,
+        });
+        branches.push({
+          branch,
+          nvRef,
+          direction,
+          status: res.status,
+          gitSha: res.gitSha,
+          nvId: res.nvId,
+          commitsImported: res.commitsImported,
+          commitsExported: 0,
+          rebased: res.rebased,
+          pushed: false,
+          dryRun: res.dryRun,
+          result: res,
+        });
+      } catch (err) {
+        if (err instanceof BridgeConflictError) {
+          branches.push({
+            branch,
+            nvRef,
+            direction,
+            status: "conflict",
+            gitSha: err.gitSha,
+            nvId: err.nvId,
+            commitsImported: 0,
+            commitsExported: 0,
+            rebased: false,
+            pushed: false,
+            dryRun,
+            conflictPaths: [...err.paths],
+            error: err.message,
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else if (direction === "nv-to-git") {
+      const usePrBranch = strategy === "pr-branch";
+      const targetBranch = usePrBranch ? `${prBranchPrefix}${branch}` : branch;
+      const res = await syncNanoversionToGit({
+        client,
+        git,
+        branch,
+        targetBranch,
+        nvRef,
+        watermarkRef,
+        remote: opts.remote,
+        push: opts.push,
+        forcePush: usePrBranch ? (opts.forcePush ?? true) : opts.forcePush,
+        updateWatermark: usePrBranch ? false : true,
+        pathFilter: opts.pathFilter,
+        transformMessage: opts.transformMessage,
+        onProgress: opts.onProgress,
+        dryRun,
+      });
+      const entryStatus: BranchSyncStatus =
+        usePrBranch && res.status === "synced" ? "pr-branch" : res.status;
+      branches.push({
+        branch,
+        nvRef,
+        direction,
+        status: entryStatus,
+        gitSha: res.gitSha,
+        nvId: res.nvId,
+        commitsImported: 0,
+        commitsExported: res.commitsExported,
+        rebased: false,
+        pushed: res.pushed,
+        dryRun: res.dryRun,
+        targetBranch,
+        prBranch: usePrBranch ? targetBranch : undefined,
+        prBranchSha: usePrBranch ? (res.gitSha ?? undefined) : undefined,
+        result: res,
+      });
+    } else {
+      const prBranch = `${prBranchPrefix}${branch}`;
+      const conflictBranch = conflictBranchPrefix ? `${conflictBranchPrefix}${branch}` : undefined;
+      try {
+        const res = await syncBidirectional({
+          client,
+          git,
+          branch,
+          gitRef: gitRefOverride,
+          nvRef,
+          watermarkRef,
+          mode: opts.mode,
+          strategy,
+          prBranch,
+          conflictBranch,
+          remote: opts.remote,
+          push: opts.push,
+          pathFilter: opts.pathFilter,
+          transformMessage: opts.transformMessage,
+          onProgress: opts.onProgress,
+          dryRun,
+        });
+        branches.push({
+          branch,
+          nvRef,
+          direction,
+          status: res.status,
+          gitSha: res.gitSha,
+          nvId: res.nvId,
+          commitsImported: res.commitsImported,
+          commitsExported: res.commitsExported,
+          rebased: res.rebased,
+          pushed: res.pushed,
+          dryRun: res.dryRun,
+          prBranch: res.prBranch,
+          prBranchSha: res.prBranchSha,
+          conflictBranch: res.conflictBranch,
+          conflictBranchSha: res.conflictBranchSha,
+          conflictPaths: res.conflictPaths,
+          result: res,
+        });
+      } catch (err) {
+        if (err instanceof BridgeConflictError) {
+          branches.push({
+            branch,
+            nvRef,
+            direction,
+            status: "conflict",
+            gitSha: err.gitSha,
+            nvId: err.nvId,
+            commitsImported: 0,
+            commitsExported: 0,
+            rebased: false,
+            pushed: false,
+            dryRun,
+            conflictPaths: [...err.paths],
+            error: err.message,
+          });
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  const summary: SyncBranchesSummary = {
+    total: branches.length,
+    synced: 0,
+    upToDate: 0,
+    prBranches: 0,
+    conflicts: 0,
+    dryRun: 0,
+  };
+
+  for (const entry of branches) {
+    if (entry.status === "up-to-date") {
+      summary.upToDate++;
+    } else if (entry.status === "conflict") {
+      summary.conflicts++;
+    } else if (entry.status === "pr-branch") {
+      summary.prBranches++;
+    } else if (entry.status === "dry-run") {
+      summary.dryRun++;
+    } else {
+      summary.synced++;
+    }
+  }
+
+  let overallStatus: SyncBranchesResult["status"];
+  if (dryRun) {
+    overallStatus = "dry-run";
+  } else if (branches.length === 0) {
+    overallStatus = "up-to-date";
+  } else if (summary.conflicts > 0) {
+    overallStatus = summary.conflicts === branches.length ? "conflict" : "partial-conflict";
+  } else if (summary.synced > 0) {
+    overallStatus = "synced";
+  } else if (summary.prBranches > 0) {
+    overallStatus = "pr-branch";
+  } else {
+    overallStatus = "up-to-date";
+  }
+
+  opts.onProgress?.({
+    phase: "done",
+    message: `Synced ${summary.total} branch(es): ${summary.synced} synced, ${summary.upToDate} up-to-date, ${summary.prBranches} pr-branch, ${summary.conflicts} conflict(s)`,
+  });
+
+  return {
+    direction,
+    strategy,
+    patterns,
+    status: overallStatus,
+    branches,
+    summary,
+    dryRun,
+  };
 }
 
 export async function openPullRequest(

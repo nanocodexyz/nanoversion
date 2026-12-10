@@ -346,4 +346,89 @@ assert_json "$info_remote" "d.healthy" "true" "info checkout-free healthy"
 assert_json "$info_remote" "d.server" "$SERVE" "info checkout-free server"
 (cd "$WORK/clone1" && "$NV" info | grep -q "health   ok") || fail "info text missing health ok"
 
+echo "17. nv --version / -V and <subcommand> --help"
+assert_eq "$("$NV" --version)" "nv 0.2.0" "nv --version prints nv 0.2.0"
+assert_eq "$("$NV" -V)" "nv 0.2.0" "nv -V prints nv 0.2.0"
+for cmd in clone land grep resolve completions ls write; do
+  "$NV" "$cmd" --help | grep -q "usage: nv $cmd" || fail "nv $cmd --help missing usage"
+  "$NV" "$cmd" -h | grep -q "usage: nv $cmd" || fail "nv $cmd -h missing usage"
+  "$NV" help "$cmd" | grep -q "usage: nv $cmd" || fail "nv help $cmd missing usage"
+done
+
+echo "18. nv grep (checkout-free, path filter, -i, --limit, --json, binary skip)"
+printf 'alpha\x00binary_needle\n' >"$WORK/bin_blob.dat"
+"$NV" write --server "$SERVE" --ref main --put "assets/bin_blob.dat=$WORK/bin_blob.dat" -m "add binary blob" >/dev/null
+grep_text="$("$NV" grep "alpha" main --server "$SERVE")"
+printf '%s\n' "$grep_text" | grep -q "^notes.txt:1:alpha" || fail "nv grep text missing notes.txt:1:alpha"
+if printf '%s\n' "$grep_text" | grep -q "assets/bin_blob.dat"; then
+  fail "nv grep did not skip binary blob"
+fi
+grep_icase="$("$NV" grep "ALPHA" main --server "$SERVE" -i --json)"
+assert_json "$grep_icase" "d.ignore_case === true && d.matches.some(m => m.path === 'notes.txt' && m.line === 1)" "true" "nv grep -i --json"
+grep_path="$("$NV" grep "alpha" main notes.txt --server "$SERVE" --json)"
+assert_json "$grep_path" "d.path === 'notes.txt' && d.matches.length === 1" "true" "nv grep path filter"
+grep_limit="$("$NV" grep "e" main --server "$SERVE" --limit 2 --json)"
+assert_json "$grep_limit" "d.matches.length === 2 && d.truncated === true" "true" "nv grep --limit 2"
+
+echo "19. nv resolve (default markers, --ours, --theirs)"
+(cd "$WORK/clone1" && "$NV" switch main >/dev/null && "$NV" sync >/dev/null)
+(cd "$WORK/clone2" && "$NV" sync >/dev/null)
+sed -i 's/^beta$/beta from clone1/' "$WORK/clone1/notes.txt"
+echo "synced from upstream" >"$WORK/clone1/upstream_sync.txt"
+(cd "$WORK/clone1" && "$NV" land -m "clone1 beta + upstream_sync" >/dev/null)
+sed -i 's/^beta$/beta from clone2/' "$WORK/clone2/notes.txt"
+if (cd "$WORK/clone2" && "$NV" land -m "clone2 beta" >/dev/null 2>&1); then
+  fail "expected conflict before nv resolve markers"
+fi
+resolve_markers_json="$(cd "$WORK/clone2" && "$NV" resolve --json)"
+assert_json "$resolve_markers_json" "d.mode === 'markers' && d.synced_written === 1 && d.resolved.length === 1 && d.resolved[0].path === 'notes.txt' && d.resolved[0].action === 'markers' && d.resolved[0].conflicts === 1" "true" "nv resolve markers json"
+grep -q "^<<<<<<< ours$" "$WORK/clone2/notes.txt" || fail "missing <<<<<<< ours marker"
+grep -q "^=======$" "$WORK/clone2/notes.txt" || fail "missing ======= marker"
+grep -q "^>>>>>>> theirs$" "$WORK/clone2/notes.txt" || fail "missing >>>>>>> theirs marker"
+[ -f "$WORK/clone2/upstream_sync.txt" ] || fail "non-conflicting upstream_sync.txt not synced during resolve"
+assert_eq "$(cd "$WORK/clone2" && "$NV" status)" "M notes.txt" "status after resolve markers shows only M notes.txt"
+printf 'alpha by clone1\nbeta resolved both\ngamma\nfourth line\none shot line\n' >"$WORK/clone2/notes.txt"
+(cd "$WORK/clone2" && "$NV" land -m "land resolved markers" >/dev/null)
+"$NV" cat main notes.txt --server "$SERVE" | grep -q "^beta resolved both$" || fail "resolved markers content did not land"
+
+(cd "$WORK/clone1" && "$NV" sync >/dev/null)
+sed -i 's/^gamma$/gamma clone1/' "$WORK/clone1/notes.txt"
+(cd "$WORK/clone1" && "$NV" land -m "clone1 gamma" >/dev/null)
+sed -i 's/^gamma$/gamma clone2 ours/' "$WORK/clone2/notes.txt"
+if (cd "$WORK/clone2" && "$NV" land -m "clone2 gamma" >/dev/null 2>&1); then
+  fail "expected conflict before nv resolve --ours"
+fi
+resolve_ours_json="$(cd "$WORK/clone2" && "$NV" resolve --ours --json)"
+assert_json "$resolve_ours_json" "d.mode === 'ours' && d.resolved.length === 1 && d.resolved[0].action === 'ours'" "true" "nv resolve --ours json"
+grep -q "^gamma clone2 ours$" "$WORK/clone2/notes.txt" || fail "resolve --ours did not keep local content"
+(cd "$WORK/clone2" && "$NV" land -m "land ours resolution" >/dev/null)
+"$NV" cat main notes.txt --server "$SERVE" | grep -q "^gamma clone2 ours$" || fail "resolved --ours content did not land"
+
+(cd "$WORK/clone1" && "$NV" sync >/dev/null)
+sed -i 's/^fourth line$/fourth line clone1/' "$WORK/clone1/notes.txt"
+(cd "$WORK/clone1" && "$NV" land -m "clone1 fourth" >/dev/null)
+sed -i 's/^fourth line$/fourth line clone2/' "$WORK/clone2/notes.txt"
+if (cd "$WORK/clone2" && "$NV" land -m "clone2 fourth" >/dev/null 2>&1); then
+  fail "expected conflict before nv resolve --theirs"
+fi
+resolve_theirs_json="$(cd "$WORK/clone2" && "$NV" resolve --theirs --json)"
+assert_json "$resolve_theirs_json" "d.mode === 'theirs' && d.resolved.length === 1 && d.resolved[0].action === 'theirs'" "true" "nv resolve --theirs json"
+grep -q "^fourth line clone1$" "$WORK/clone2/notes.txt" || fail "resolve --theirs did not accept upstream content"
+[ -z "$(cd "$WORK/clone2" && "$NV" status)" ] || fail "working copy not clean after resolve --theirs"
+both_exit=0
+(cd "$WORK/clone2" && "$NV" resolve --ours --theirs >/dev/null 2>&1) || both_exit=$?
+assert_eq "$both_exit" "2" "resolve --ours --theirs rejected with exit 2"
+
+echo "20. nv completions (bash, zsh, fish)"
+"$NV" completions bash | grep -q "_nv_completions" || fail "bash completions missing function"
+"$NV" completions bash | grep -q "resolve" || fail "bash completions missing resolve"
+"$NV" completions bash | grep -q "grep" || fail "bash completions missing grep"
+"$NV" completions zsh | grep -q "#compdef nv" || fail "zsh completions missing header"
+"$NV" completions zsh | grep -q "resolve:" || fail "zsh completions missing resolve"
+"$NV" completions fish | grep -q "complete -c nv" || fail "fish completions missing complete"
+"$NV" completions fish | grep -q "completions" || fail "fish completions missing completions"
+bad_shell_exit=0
+"$NV" completions tcsh >/dev/null 2>&1 || bad_shell_exit=$?
+assert_eq "$bad_shell_exit" "2" "invalid completion shell exits 2"
+
 echo "e2e-cli: PASS"

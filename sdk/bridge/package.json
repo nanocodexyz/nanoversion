@@ -1,6 +1,6 @@
 {
   "name": "@nanoversion/bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency TypeScript/Bun SDK for bridging Nanoversion and GitHub directly from GitHub Actions",
   "type": "module",
   "license": "MIT",

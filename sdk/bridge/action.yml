@@ -1,0 +1,275 @@
+name: Nanoversion GitHub Bridge
+description: Synchronize GitHub branches and Nanoversion refs directly from GitHub Actions using your own GITHUB_TOKEN
+author: nanocodexyz
+
+inputs:
+  nv-url:
+    description: Nanoversion repository URL (e.g. https://nanoversion.nanocode.xyz/my-repo)
+    required: true
+  nv-token:
+    description: Optional bearer token for auth-enabled self-hosted Nanoversion servers
+    required: false
+    default: ""
+  command:
+    description: Bridge command to run (git-to-nv, nv-to-git, sync, or sync-branches)
+    required: false
+    default: "sync"
+  branch:
+    description: Git branch name (used by git-to-nv, nv-to-git, and sync)
+    required: false
+    default: ${{ github.ref_name }}
+  nv-ref:
+    description: Nanoversion ref name (defaults to branch)
+    required: false
+    default: ""
+  patterns:
+    description: Comma-separated branch glob patterns for sync-branches (e.g. main,agent/*)
+    required: false
+    default: ""
+  direction:
+    description: Sync direction for sync-branches (git-to-nv, nv-to-git, or bidirectional)
+    required: false
+    default: "bidirectional"
+  mode:
+    description: Git-to-Nanoversion import mode (commits or snapshot)
+    required: false
+    default: "commits"
+  strategy:
+    description: Divergence strategy (nanoversion-rebase or pr-branch)
+    required: false
+    default: "nanoversion-rebase"
+  pr-branch:
+    description: Target PR branch for sync with pr-branch strategy (default nv/<branch>)
+    required: false
+    default: ""
+  pr-branch-prefix:
+    description: Prefix for per-branch PR exports in sync-branches (default nv/)
+    required: false
+    default: "nv/"
+  target-branch:
+    description: Target Git branch for nv-to-git (default <branch>)
+    required: false
+    default: ""
+  conflict-branch:
+    description: Export Nanoversion tip here on conflict for sync instead of failing
+    required: false
+    default: ""
+  conflict-branch-prefix:
+    description: Conflict branch prefix for sync-branches (e.g. nv/conflict-)
+    required: false
+    default: ""
+  watermark-ref:
+    description: Custom watermark ref name (default bridge/git/<branch>)
+    required: false
+    default: ""
+  git-dir:
+    description: Path to Git repository
+    required: false
+    default: "."
+  remote:
+    description: Git remote name for pushing updated branches
+    required: false
+    default: "origin"
+  push:
+    description: Push updated Git branch(es) to remote
+    required: false
+    default: "true"
+  force-push:
+    description: Force-push when updating PR branches
+    required: false
+    default: "false"
+  dry-run:
+    description: Plan sync without mutating Git or Nanoversion
+    required: false
+    default: "false"
+  open-pr:
+    description: Automatically open or update GitHub PRs when exporting PR or conflict branches
+    required: false
+    default: "true"
+  fail-on-conflict:
+    description: Exit with code 2 when sync-branches reports branch conflicts
+    required: false
+    default: "false"
+  github-token:
+    description: GitHub token used for pushing branches and opening Pull Requests
+    required: false
+    default: ${{ github.token }}
+  bun-version:
+    description: Bun version to install if Bun is not already present on PATH
+    required: false
+    default: "latest"
+
+outputs:
+  status:
+    description: Sync outcome status (up-to-date, synced, git-to-nv, nv-to-git, reconciled, pr-branch, conflict, partial-conflict, dry-run)
+    value: ${{ steps.bridge.outputs.status }}
+  nv_id:
+    description: Resulting Nanoversion changeset ID (empty when syncing multiple branches)
+    value: ${{ steps.bridge.outputs.nv_id }}
+  git_sha:
+    description: Resulting Git commit SHA (empty when syncing multiple branches)
+    value: ${{ steps.bridge.outputs.git_sha }}
+  result_json:
+    description: Full structured JSON output returned by the bridge CLI
+    value: ${{ steps.bridge.outputs.result_json }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check Bun availability
+      id: check-bun
+      shell: bash
+      run: |
+        if command -v bun >/dev/null 2>&1; then
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "installed=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Setup Bun
+      if: steps.check-bun.outputs.installed != 'true'
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: ${{ inputs.bun-version }}
+
+    - name: Run Nanoversion Bridge
+      id: bridge
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        NV_URL: ${{ inputs.nv-url }}
+        NV_TOKEN: ${{ inputs.nv-token }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_BRANCH: ${{ inputs.branch }}
+        INPUT_NV_REF: ${{ inputs.nv-ref }}
+        INPUT_PATTERNS: ${{ inputs.patterns }}
+        INPUT_DIRECTION: ${{ inputs.direction }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_STRATEGY: ${{ inputs.strategy }}
+        INPUT_PR_BRANCH: ${{ inputs.pr-branch }}
+        INPUT_PR_BRANCH_PREFIX: ${{ inputs.pr-branch-prefix }}
+        INPUT_TARGET_BRANCH: ${{ inputs.target-branch }}
+        INPUT_CONFLICT_BRANCH: ${{ inputs.conflict-branch }}
+        INPUT_CONFLICT_BRANCH_PREFIX: ${{ inputs.conflict-branch-prefix }}
+        INPUT_WATERMARK_REF: ${{ inputs.watermark-ref }}
+        INPUT_GIT_DIR: ${{ inputs.git-dir }}
+        INPUT_REMOTE: ${{ inputs.remote }}
+        INPUT_PUSH: ${{ inputs.push }}
+        INPUT_FORCE_PUSH: ${{ inputs.force-push }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_OPEN_PR: ${{ inputs.open-pr }}
+        INPUT_FAIL_ON_CONFLICT: ${{ inputs.fail-on-conflict }}
+      run: |
+        set -euo pipefail
+
+        case "$INPUT_COMMAND" in
+          git-to-nv|nv-to-git|sync|sync-branches) ;;
+          *)
+            echo "::error::Unsupported command '$INPUT_COMMAND' (expected git-to-nv, nv-to-git, sync, or sync-branches)"
+            exit 1
+            ;;
+        esac
+
+        args=(
+          "$ACTION_PATH/src/cli.ts"
+          "$INPUT_COMMAND"
+          --nv-url "$NV_URL"
+          --git-dir "$INPUT_GIT_DIR"
+          --remote "$INPUT_REMOTE"
+          --mode "$INPUT_MODE"
+          --strategy "$INPUT_STRATEGY"
+          --json
+        )
+
+        if [ -n "$NV_TOKEN" ]; then
+          args+=(--nv-token "$NV_TOKEN")
+        fi
+
+        if [ "$INPUT_COMMAND" = "sync-branches" ]; then
+          if [ -z "$INPUT_PATTERNS" ]; then
+            echo "::error::Input 'patterns' is required when command is 'sync-branches'"
+            exit 1
+          fi
+          args+=(--patterns "$INPUT_PATTERNS" --direction "$INPUT_DIRECTION")
+          if [ -n "$INPUT_PR_BRANCH_PREFIX" ]; then
+            args+=(--pr-branch-prefix "$INPUT_PR_BRANCH_PREFIX")
+          fi
+          if [ -n "$INPUT_CONFLICT_BRANCH_PREFIX" ]; then
+            args+=(--conflict-branch-prefix "$INPUT_CONFLICT_BRANCH_PREFIX")
+          fi
+          if [ "$INPUT_FAIL_ON_CONFLICT" = "true" ]; then
+            args+=(--fail-on-conflict)
+          fi
+        else
+          branch="${INPUT_BRANCH:-main}"
+          args+=(--branch "$branch")
+          if [ -n "$INPUT_NV_REF" ]; then
+            args+=(--nv-ref "$INPUT_NV_REF")
+          fi
+          if [ -n "$INPUT_WATERMARK_REF" ]; then
+            args+=(--watermark-ref "$INPUT_WATERMARK_REF")
+          fi
+          if [ -n "$INPUT_PR_BRANCH" ]; then
+            args+=(--pr-branch "$INPUT_PR_BRANCH")
+          fi
+          if [ -n "$INPUT_TARGET_BRANCH" ]; then
+            args+=(--target-branch "$INPUT_TARGET_BRANCH")
+          fi
+          if [ -n "$INPUT_CONFLICT_BRANCH" ]; then
+            args+=(--conflict-branch "$INPUT_CONFLICT_BRANCH")
+          fi
+        fi
+
+        if [ "$INPUT_PUSH" = "true" ] && [ "$INPUT_COMMAND" != "git-to-nv" ]; then
+          args+=(--push)
+        fi
+        if [ "$INPUT_FORCE_PUSH" = "true" ]; then
+          args+=(--force-push)
+        fi
+        if [ "$INPUT_DRY_RUN" = "true" ]; then
+          args+=(--dry-run)
+        fi
+        if [ "$INPUT_OPEN_PR" = "true" ]; then
+          args+=(--open-pr)
+        fi
+
+        result_file="$(mktemp)"
+        trap 'rm -f "$result_file"' EXIT
+
+        set +e
+        bun "${args[@]}" > "$result_file"
+        cli_exit=$?
+        set -e
+
+        if [ -s "$result_file" ]; then
+          cat "$result_file"
+          RESULT_FILE="$result_file" bun -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            import { randomBytes } from "node:crypto";
+            const raw = readFileSync(process.env.RESULT_FILE!, "utf8").trim();
+            const parsed = JSON.parse(raw);
+            const single = Array.isArray(parsed.branches)
+              ? (parsed.branches.length === 1 ? parsed.branches[0] : null)
+              : parsed;
+            const status = typeof parsed.status === "string" ? parsed.status : "";
+            const nvId = single && typeof single.nvId === "string" ? single.nvId : "";
+            const gitSha = single && typeof single.gitSha === "string" ? single.gitSha : "";
+            const compact = JSON.stringify(parsed);
+            const delimiter = "NV_BRIDGE_" + randomBytes(8).toString("hex");
+            const lines = [
+              "status=" + status,
+              "nv_id=" + nvId,
+              "git_sha=" + gitSha,
+              "result_json<<" + delimiter,
+              compact,
+              delimiter,
+              "",
+            ].join("\n");
+            if (process.env.GITHUB_OUTPUT) {
+              appendFileSync(process.env.GITHUB_OUTPUT, lines);
+            }
+          '
+        fi
+
+        exit "$cli_exit"

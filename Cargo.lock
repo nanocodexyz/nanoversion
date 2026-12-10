@@ -110,14 +110,14 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "nanoversion-auth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanoversion-core",
 ]
 
 [[package]]
 name = "nanoversion-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanoversion-core",
  "nanoversion-http",
@@ -127,11 +127,11 @@ dependencies = [
 
 [[package]]
 name = "nanoversion-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "nanoversion-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustls",
  "webpki-roots",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "nanoversion-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanoversion-auth",
  "nanoversion-core",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "nanoversion-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanoversion-auth",
  "nanoversion-core",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "nanoversion-stores"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanoversion-core",
  "nanoversion-http",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "nanoversion-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanoversion-auth",
  "nanoversion-core",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "nv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanoversion-core",
  "nanoversion-http",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "nv-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nanoversion-auth",
  "nanoversion-core",

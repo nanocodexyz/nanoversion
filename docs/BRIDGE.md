@@ -1,14 +1,14 @@
 # Nanoversion <-> GitHub Bridge SDK
 
-`@nanoversion/bridge` is a zero-runtime-dependency TypeScript/Bun SDK for synchronizing a GitHub repository with a Nanoversion repository directly from your own GitHub Actions workflows.
+`@nanoversion/bridge` is a zero-runtime-dependency TypeScript/Bun SDK and GitHub Composite Action for synchronizing a GitHub repository with a Nanoversion repository directly from your own GitHub Actions workflows.
 
 ## Why a CI-side SDK instead of a central push bot
 
 Rather than granting a central service write access to your GitHub repositories:
 
 - **Your credentials stay in your repo:** workflows run with GitHub's short-lived `GITHUB_TOKEN` scoped to the repository.
-- **Branch protection & PR gates remain yours:** export Nanoversion lands directly into `main` via fast-forward merge commits, or route them into a review branch (`nv/main`) and open a Pull Request.
-- **Full customization:** filter paths (e.g. skip secrets or generated directories), rewrite commit messages, choose commit-by-commit vs. snapshot imports, or compose custom workflows with the typed `NanoversionClient`.
+- **Branch protection & PR gates remain yours:** export Nanoversion lands directly into `main` via fast-forward merge commits, or route them into review branches (`nv/<branch>`) and open Pull Requests.
+- **Full customization:** sync single branches or glob patterns (`main,agent/*`), filter paths (e.g. skip secrets or generated directories), rewrite commit messages, choose commit-by-commit vs. snapshot imports, or compose custom workflows with the typed `NanoversionClient`.
 - **Works everywhere:** speaks Nanoversion's binary `/v1/...` HTTP protocol directly—identical behavior against `https://nanoversion.nanocode.xyz/<repo>` and any self-hosted `nv-server` (with optional bearer `token`).
 
 ## Architecture
@@ -23,15 +23,9 @@ GitHub Actions Runner (ephemeral)
         └── tracks (gitSha, nvId) + bounded commit maps -> stateless CI runners, zero sync loops
 ```
 
-## Quickstart (GitHub Actions)
+## Quickstart (GitHub Composite Action)
 
-Ready-to-copy workflow templates live in `sdk/bridge/examples/workflows/`:
-
-- `git-to-nanoversion.yml` — mirror pushes from GitHub into Nanoversion.
-- `nanoversion-to-git-pr.yml` — export Nanoversion changesets to a `nv/main` branch and open/update a GitHub PR.
-- `bidirectional-sync.yml` — two-way sync using server-side 3-way rebase with automatic conflict PR fallback.
-
-Minimal bidirectional workflow:
+Drop the Composite Action into `.github/workflows/nanoversion-sync.yml`. It automatically installs Bun if not already present, runs the bridge CLI using your repository's `GITHUB_TOKEN`, and exposes `status`, `nv_id`, `git_sha`, and `result_json` outputs:
 
 ```yaml
 name: Bidirectional Nanoversion Sync
@@ -46,10 +40,6 @@ permissions:
   contents: write
   pull-requests: write
 
-concurrency:
-  group: nanoversion-bridge-sync-main
-  cancel-in-progress: false
-
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -57,17 +47,52 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@v2
-      - env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REF_NAME: main
-          NV_URL: https://nanoversion.nanocode.xyz/my-repo
-          NV_STRATEGY: nanoversion-rebase
-          NV_CONFLICT_BRANCH: nv/conflict-main
-        run: bunx @nanoversion/bridge github-actions --json
+      - id: bridge
+        uses: nanocodexyz/nanoversion/sdk/bridge@v0.2.0
+        with:
+          nv-url: https://nanoversion.nanocode.xyz/my-repo
+          command: sync
+          strategy: nanoversion-rebase
+          conflict-branch: nv/conflict-main
 ```
 
-## Programmatic SDK Usage
+### Multi-Branch Sync in GitHub Actions
+
+Sync `main` and all `agent/*` branches across Git and Nanoversion in a single step (internal `bridge/*` and `nv/*` refs are automatically ignored, and a conflict on one branch never blocks the others):
+
+```yaml
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: bridge
+        uses: nanocodexyz/nanoversion/sdk/bridge@v0.2.0
+        with:
+          nv-url: https://nanoversion.nanocode.xyz/my-repo
+          command: sync-branches
+          patterns: main,agent/*
+          strategy: pr-branch
+          push: "true"
+```
+
+### Composite Action Outputs
+
+| Output | Description |
+| --- | --- |
+| `status` | Outcome status (`up-to-date`, `synced`, `git-to-nv`, `nv-to-git`, `reconciled`, `pr-branch`, `conflict`, `partial-conflict`, `dry-run`) |
+| `nv_id` | Resulting Nanoversion changeset ID (empty when syncing multiple branches) |
+| `git_sha` | Resulting Git commit SHA (empty when syncing multiple branches) |
+| `result_json` | Full structured JSON result returned by the bridge CLI |
+
+Ready-to-copy workflow templates live in `sdk/bridge/examples/workflows/`:
+
+- `git-to-nanoversion.yml` — mirror pushes from GitHub into Nanoversion.
+- `nanoversion-to-git-pr.yml` — export Nanoversion changesets to a `nv/main` branch and open/update a GitHub PR.
+- `bidirectional-sync.yml` — two-way sync using server-side 3-way rebase with automatic conflict PR fallback.
+- `multi-branch-sync.yml` — discover and sync multiple branch patterns (`main,agent/*`) with per-branch PR exports.
+
+## Programmatic TypeScript SDK Usage
+
+Use the TypeScript SDK directly when you need custom path filters, commit message transforms, progress hooks, or custom orchestration:
 
 ```ts
 import {
@@ -117,6 +142,33 @@ try {
 }
 ```
 
+### Multi-Branch Pattern Sync (`syncBranches`)
+
+```ts
+import { syncBranches } from "@nanoversion/bridge";
+
+const report = await syncBranches({
+  client: "https://nanoversion.nanocode.xyz/my-repo",
+  token: process.env.NV_TOKEN,
+  git: process.cwd(),
+  patterns: ["main", "agent/*"],
+  direction: "bidirectional",
+  strategy: "nanoversion-rebase",
+  conflictBranchPrefix: "nv/conflict-",
+  remote: "origin",
+  push: true,
+});
+
+console.log(report.status, report.summary);
+for (const entry of report.branches) {
+  if (entry.status === "conflict") {
+    console.error(`Conflict on ${entry.branch}: ${entry.conflictPaths?.join(", ")}`);
+  }
+}
+```
+
+`syncBranches` discovers matching branches from Git (local `refs/heads/*` and remote-tracking `refs/remotes/<remote>/*`) and/or Nanoversion refs, always ignores internal `bridge/*` and `nv/*` refs, syncs branches in deterministic sorted order, and isolates conflicts per branch so one conflicting branch never stops the rest from syncing.
+
 ### Using `NanoversionClient` directly
 
 ```ts
@@ -157,24 +209,41 @@ GitHub Actions runners start clean on every run, so bridge state is stored in Na
 ## CLI Reference
 
 ```text
-bun sdk/bridge/src/cli.ts <git-to-nv | nv-to-git | sync | github-actions> [options]
+bun sdk/bridge/src/cli.ts <git-to-nv | nv-to-git | sync | sync-branches | github-actions> [options]
 
-  --nv-url <url>             Nanoversion repository URL (or NV_URL)
-  --nv-token <token>         Optional bearer token (or NV_TOKEN)
-  --branch <name>            Git branch name (default: main)
-  --nv-ref <name>            Nanoversion ref name (default: <branch>)
-  --watermark-ref <name>     Watermark ref (default: bridge/git/<branch>)
-  --git-dir <path>           Path to git repository (default: .)
-  --remote <name>            Git remote for --push (default: origin)
-  --mode <commits|snapshot>  Import mode for git-to-nv (default: commits)
-  --strategy <mode>          nanoversion-rebase | pr-branch
-  --pr-branch <name>         Target branch for pr-branch strategy (default: nv/<branch>)
-  --conflict-branch <name>   Export Nanoversion tip here on conflict
-  --target-branch <name>     Target Git branch for nv-to-git (default: <branch>)
-  --push                     Push updated Git branch to --remote
-  --force-push               Force-push when updating a PR branch
-  --dry-run                  Plan sync without mutating Git or Nanoversion
-  --json                     Print structured JSON result
+  --nv-url <url>                   Nanoversion repository URL (or NV_URL)
+  --nv-token <token>               Optional bearer token (or NV_TOKEN)
+  --branch <name>                  Git branch name (default: main)
+  --nv-ref <name>                  Nanoversion ref name (default: <branch>)
+  --patterns <p1,p2,...>           Comma-separated branch patterns for sync-branches (or NV_PATTERNS)
+  --direction <mode>               Direction for sync-branches: git-to-nv | nv-to-git | bidirectional
+  --watermark-ref <name>           Watermark ref (default: bridge/git/<branch>)
+  --git-dir <path>                 Path to git repository (default: .)
+  --remote <name>                  Git remote for --push (default: origin)
+  --mode <commits|snapshot>        Import mode for git-to-nv (default: commits)
+  --strategy <mode>                nanoversion-rebase | pr-branch
+  --pr-branch <name>               Target branch for pr-branch strategy (default: nv/<branch>)
+  --pr-branch-prefix <prefix>      PR branch prefix for sync-branches (default: nv/)
+  --conflict-branch <name>         Export Nanoversion tip here on conflict
+  --conflict-branch-prefix <pfx>   Conflict branch prefix for sync-branches (e.g. nv/conflict-)
+  --target-branch <name>           Target Git branch for nv-to-git (default: <branch>)
+  --push                           Push updated Git branch(es) to --remote
+  --force-push                     Force-push when updating a PR branch
+  --open-pr                        Open/update GitHub PRs via GITHUB_TOKEN on PR/conflict exports
+  --fail-on-conflict               Exit with code 2 when sync-branches encounters conflicts
+  --dry-run                        Plan sync without mutating Git or Nanoversion
+  --json                           Print structured JSON result
+```
+
+Example multi-branch CLI invocation:
+
+```bash
+bun sdk/bridge/src/cli.ts sync-branches \
+  --nv-url https://nanoversion.nanocode.xyz/my-repo \
+  --patterns main,agent/* \
+  --strategy pr-branch \
+  --push \
+  --json
 ```
 
 ## Local Verification
@@ -182,7 +251,7 @@ bun sdk/bridge/src/cli.ts <git-to-nv | nv-to-git | sync | github-actions> [optio
 ```bash
 cd sdk/bridge
 bun install
-bunx tsc --noEmit
+bun x tsc --noEmit
 bun test
 bun test/sim.ts
 ```

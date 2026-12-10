@@ -1,6 +1,6 @@
 import { HUB_LIST_PAGE_MAX, HUB_REPOS_MAX, type HubPage, type HubSnapshot, type RepoRecord } from "./hub";
 import { BINARY_TYPE } from "../codec";
-import { type ChangesetJson, type EntryJson, type FileKind, type WriteEditInput, decodeBlame, decodeBool, decodeChangeset, decodeHash, decodeHashes, decodeLand, decodeOptionHash, decodeRefs, decodeTree, decodeWriteResult, encodeCas, encodeMergeRequest, encodeWriteRequest } from "./wire";
+import { type ChangesetJson, type EntryJson, type FileKind, Reader, type WriteEditInput, decodeBlame, decodeBool, decodeChangeset, decodeHash, decodeHashes, decodeLand, decodeOptionHash, decodeRefs, decodeTree, decodeWriteResult, encodeCas, encodeMergeRequest, encodeWriteRequest } from "./wire";
 
 export interface UiEnv {
   REPOS: DurableObjectNamespace<import("../repo").RepoObject>;
@@ -35,16 +35,22 @@ const R2_LIST_REPOS_MAX = 1000;
 export const HUB_CACHE_TTL_MS = 2000;
 export const HUB_STALE_MS = 30_000;
 const LADDER_STEP_CHANGESETS = 64;
+const LADDER_DEPTH_MAX = 8;
+const LADDER_PROBES_MAX = 64;
+const FALLBACK_BUDGET_MS = 4000;
+const HISTORY_SCAN_CHANGESETS_MAX = 512;
 const BLAME_WARM_CHANGESETS_MAX = 1000;
 const BLAME_WARM_STEP = 32;
-const HISTORY_FALLBACK_CHUNK = 32;
-const LADDER_PROBES_MAX = 4096;
+const BLAME_WARM_PROBES_MAX = 16;
+const BLAME_FALLBACK_COMMITS_MAX = 32;
+const BLAME_LCS_CELLS_MAX = 65_536;
 const ROUNDS_FULL = /rounds_max/;
 const LOG_EDGE_STEPS_MAX = 8;
 const EDGE_PROTO_TARGET = /^\/v1\/(history|blame)\/[0-9a-f]{64}\//;
 const WRITE_JSON_BYTES_MAX = 16 * 1024 * 1024;
 const WRITE_FILES_MAX = 4096;
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 export interface Summary {
   id: string;
@@ -225,30 +231,67 @@ export class Repo {
 
   private probes = 0;
 
-  async ladder<T>(id: string, probe: (changeset: string) => Promise<T>, step = LADDER_STEP_CHANGESETS): Promise<T> {
+  async ladder<T>(
+    id: string,
+    probe: (changeset: string) => Promise<T>,
+    step = LADDER_STEP_CHANGESETS,
+    deadlineMs = Date.now() + FALLBACK_BUDGET_MS,
+    depth = 0,
+  ): Promise<T> {
     try {
       return await probe(id);
     } catch (error) {
-      if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message) || ++this.probes > LADDER_PROBES_MAX) throw error;
+      if (
+        !(error instanceof ApiError) ||
+        !ROUNDS_FULL.test(error.message) ||
+        depth >= LADDER_DEPTH_MAX ||
+        Date.now() >= deadlineMs ||
+        ++this.probes > LADDER_PROBES_MAX
+      ) {
+        throw error;
+      }
     }
     const chain: string[] = [];
     let cursor = id;
     while (chain.length < step) {
+      if (Date.now() >= deadlineMs) throw new ApiError(504, "history lookup timed out");
       const parent = (await this.changeset(cursor)).parents[0];
       if (parent === undefined) break;
       chain.push(parent);
       cursor = parent;
     }
     if (chain.length === 0) return probe(id);
-    await this.ladder(chain[chain.length - 1], probe, step);
+    await this.ladder(chain[chain.length - 1], probe, step, deadlineMs, depth + 1);
     try {
       return await probe(id);
     } catch (error) {
-      if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message) || chain.length < 2 || ++this.probes > LADDER_PROBES_MAX) throw error;
+      if (
+        !(error instanceof ApiError) ||
+        !ROUNDS_FULL.test(error.message) ||
+        chain.length < 2 ||
+        depth >= LADDER_DEPTH_MAX ||
+        Date.now() >= deadlineMs ||
+        ++this.probes > LADDER_PROBES_MAX
+      ) {
+        throw error;
+      }
     }
     const mid = Math.floor(chain.length / 2);
-    await this.ladder(chain[mid], probe, Math.max(1, mid));
-    return this.ladder(id, probe, Math.max(1, mid));
+    await this.ladder(chain[mid], probe, Math.max(1, mid), deadlineMs, depth + 1);
+    return this.ladder(id, probe, Math.max(1, mid), deadlineMs, depth + 1);
+  }
+
+  async ancestrySkips(id: string): Promise<string[] | null> {
+    const key = this.name + "/a/" + id;
+    const held = recall<string[] | null>(key);
+    if (held !== undefined) return held;
+    try {
+      const bytes = await this.proto("/v1/object/derived-3/" + id);
+      const skips = bytes.length === 0 ? null : decodeAncestrySkips(bytes);
+      return remember(key, skips, skips === null ? 8 : skips.length * 64);
+    } catch {
+      return null;
+    }
   }
 
   async ref(name: string): Promise<string | null> {
@@ -513,30 +556,344 @@ async function summaries(repo: Repo, ids: string[]): Promise<Record<string, Summ
   return Object.fromEntries(found.map((changeset) => [changeset.id, summarize(changeset)]));
 }
 
-async function historyIds(repo: Repo, id: string, path: string, limit: number): Promise<string[]> {
-  const target = (changeset: string, count: number) => "/v1/history/" + changeset + "/" + pathTarget(path) + "?limit=" + count;
+function decodeAncestrySkips(bytes: Uint8Array): string[] | null {
   try {
-    return decodeHashes(await repo.proto(target(id, limit)));
-  } catch (error) {
-    if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
+    const reader = new Reader(bytes);
+    reader.u64();
+    reader.u64();
+    reader.u64();
+    const parentsCount = reader.u8();
+    for (let index = 0; index < parentsCount; index++) reader.hash();
+    const skipsCount = reader.u8();
+    const skips: string[] = [];
+    for (let index = 0; index < skipsCount; index++) skips.push(reader.hash());
+    return skips;
+  } catch {
+    return null;
   }
-  await repo.ladder(id, async (changeset) => repo.proto(target(changeset, 1)));
-  try {
-    return decodeHashes(await repo.proto(target(id, limit)));
-  } catch (error) {
-    if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
+}
+
+interface ScanSegment {
+  start: string;
+  stop: string | null;
+  maxSteps: number;
+}
+
+interface HistoryScan {
+  ids: string[];
+  oldest: string;
+  fromServer: boolean;
+}
+
+async function scanSegment(
+  repo: Repo,
+  segment: ScanSegment,
+  path: string,
+  limit: number,
+  deadlineMs: number,
+): Promise<{ ids: string[]; oldest: string; hitRoot: boolean }> {
+  const found: string[] = [];
+  let cursor: string | null = segment.start;
+  let oldest = segment.start;
+  let steps = 0;
+  let hitRoot = false;
+  while (cursor !== null && cursor !== segment.stop && steps < segment.maxSteps && found.length < limit && Date.now() < deadlineMs) {
+    const changeset = await repo.changeset(cursor);
+    oldest = cursor;
+    steps += 1;
+    if (changeset.changes.some((change) => change.path === path)) found.push(cursor);
+    const parent = changeset.parents[0] ?? null;
+    if (parent === null) {
+      hitRoot = true;
+      break;
+    }
+    cursor = parent;
   }
+  return { ids: found, oldest, hitRoot };
+}
+
+async function subdivideSegment(repo: Repo, start: string, span: number, stop: string | null): Promise<ScanSegment[]> {
+  if (span <= 32) return [{ start, stop, maxSteps: span }];
+  const skips = await repo.ancestrySkips(start);
+  const half = Math.floor(span / 2);
+  const level = Math.round(Math.log2(half));
+  const mid = skips !== null && level >= 0 && level < skips.length ? skips[level] : null;
+  if (mid === null || mid === stop) return [{ start, stop, maxSteps: span }];
+  return [
+    { start, stop: mid, maxSteps: half },
+    { start: mid, stop, maxSteps: span - half },
+  ];
+}
+
+async function scanHistoryIds(repo: Repo, id: string, path: string, limit: number, deadlineMs: number): Promise<HistoryScan> {
   const out: string[] = [];
-  let cursor: string | undefined = id;
-  while (cursor !== undefined && out.length < limit) {
-    const at: string = cursor;
-    const want = Math.min(HISTORY_FALLBACK_CHUNK, limit - out.length);
-    const batch = await repo.ladder(at, async (changeset) => decodeHashes(await repo.proto(target(changeset, want))));
-    if (batch.length === 0) break;
-    out.push(...batch);
-    cursor = (await repo.changeset(batch[batch.length - 1])).parents[0];
+  let oldest = id;
+  const rootSkips = await repo.ancestrySkips(id);
+  if (rootSkips !== null && rootSkips.length >= 5) {
+    const at16 = rootSkips[4] ?? null;
+    const at32 = rootSkips[5] ?? null;
+    const at64 = rootSkips[6] ?? null;
+    const at128 = rootSkips[7] ?? null;
+    const at256 = rootSkips[8] ?? null;
+    const at512 = rootSkips[9] ?? null;
+    const wave1: ScanSegment[] = [{ start: id, stop: at16, maxSteps: 16 }];
+    if (at16 !== null) wave1.push({ start: at16, stop: at32, maxSteps: 16 });
+    if (at32 !== null) wave1.push({ start: at32, stop: at64, maxSteps: 32 });
+    const runWave = async (segments: ScanSegment[]): Promise<boolean> => {
+      if (segments.length === 0 || out.length >= limit || Date.now() >= deadlineMs) return true;
+      const results = await parallel(segments, FETCH_PARALLEL_MAX, (segment) => scanSegment(repo, segment, path, limit - out.length, deadlineMs));
+      for (const part of results) {
+        oldest = part.oldest;
+        for (const matched of part.ids) {
+          if (out.length < limit) out.push(matched);
+        }
+        if (part.hitRoot || out.length >= limit) return true;
+      }
+      return Date.now() >= deadlineMs;
+    };
+    if (await runWave(wave1)) return { ids: out, oldest, fromServer: false };
+    const wave2Parts: Promise<ScanSegment[]>[] = [];
+    if (at64 !== null) wave2Parts.push(subdivideSegment(repo, at64, 64, at128));
+    if (at128 !== null) wave2Parts.push(subdivideSegment(repo, at128, 128, at256));
+    const wave2 = (await Promise.all(wave2Parts)).flat();
+    if (await runWave(wave2)) return { ids: out, oldest, fromServer: false };
+    if (at256 !== null && Date.now() < deadlineMs) {
+      const halves = await subdivideSegment(repo, at256, 256, at512);
+      const wave3 = (await Promise.all(halves.map((seg) => subdivideSegment(repo, seg.start, seg.maxSteps, seg.stop)))).flat();
+      await runWave(wave3);
+    }
+    return { ids: out, oldest, fromServer: false };
   }
-  return out;
+  let cursor: string | null = id;
+  let scanned = 0;
+  while (cursor !== null && out.length < limit && scanned < HISTORY_SCAN_CHANGESETS_MAX && Date.now() < deadlineMs) {
+    if (repo.shared) {
+      const hit = await cachedLog(repo, cursor, LOG_LIMIT_DEFAULT);
+      if (hit !== null && hit.entries.length > 0) {
+        const remaining = HISTORY_SCAN_CHANGESETS_MAX - scanned;
+        const batchIds = hit.entries.slice(0, remaining).map((entry) => entry.id);
+        const batch = await parallel(batchIds, FETCH_PARALLEL_MAX, (entryId) => repo.changeset(entryId));
+        for (const changeset of batch) {
+          oldest = changeset.id;
+          scanned += 1;
+          if (changeset.changes.some((change) => change.path === path)) {
+            out.push(changeset.id);
+            if (out.length >= limit) break;
+          }
+        }
+        cursor = batch.length > 0 ? (batch[batch.length - 1].parents[0] ?? null) : null;
+        continue;
+      }
+    }
+    const changeset = await repo.changeset(cursor);
+    oldest = cursor;
+    scanned += 1;
+    if (changeset.changes.some((change) => change.path === path)) out.push(cursor);
+    cursor = changeset.parents[0] ?? null;
+  }
+  return { ids: out, oldest, fromServer: false };
+}
+
+async function historyIdsWithMeta(repo: Repo, id: string, path: string, limit: number, deadlineMs: number): Promise<HistoryScan> {
+  const target = "/v1/history/" + id + "/" + pathTarget(path) + "?limit=" + limit;
+  try {
+    return { ids: decodeHashes(await repo.proto(target)), oldest: id, fromServer: true };
+  } catch (error) {
+    if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
+  }
+  return scanHistoryIds(repo, id, path, limit, deadlineMs);
+}
+
+async function historyIds(repo: Repo, id: string, path: string, limit: number): Promise<string[]> {
+  return (await historyIdsWithMeta(repo, id, path, limit, Date.now() + FALLBACK_BUDGET_MS)).ids;
+}
+
+function splitBlobLines(bytes: Uint8Array, maxLines: number): string[] {
+  if (bytes.length === 0) return [];
+  const text = textDecoder.decode(bytes);
+  const trimmed = text.endsWith("\n") ? text.slice(0, -1) : text;
+  if (trimmed.length === 0) return [""];
+  const parts = trimmed.split("\n");
+  return parts.length > maxLines ? parts.slice(0, maxLines) : parts;
+}
+
+function collapseRanges(owners: string[]): { start: number; end: number; id: string }[] {
+  const ranges: { start: number; end: number; id: string }[] = [];
+  for (let index = 0; index < owners.length; index++) {
+    const id = owners[index];
+    const last = ranges[ranges.length - 1];
+    if (last !== undefined && last.id === id) last.end = index + 1;
+    else ranges.push({ start: index, end: index + 1, id });
+  }
+  return ranges;
+}
+
+function lcsMatches(oldLines: string[], aStart: number, aEnd: number, newLines: string[], bStart: number, bEnd: number): [number, number][] {
+  const n = aEnd - aStart;
+  const m = bEnd - bStart;
+  if (n <= 0 || m <= 0) return [];
+  if (n * m <= BLAME_LCS_CELLS_MAX) {
+    const cols = m + 1;
+    const dp = new Uint16Array((n + 1) * cols);
+    for (let i = n - 1; i >= 0; i--) {
+      const aLine = oldLines[aStart + i];
+      const row = i * cols;
+      const nextRow = (i + 1) * cols;
+      for (let j = m - 1; j >= 0; j--) {
+        if (aLine === newLines[bStart + j]) dp[row + j] = dp[nextRow + j + 1] + 1;
+        else dp[row + j] = dp[nextRow + j] >= dp[row + j + 1] ? dp[nextRow + j] : dp[row + j + 1];
+      }
+    }
+    const pairs: [number, number][] = [];
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (oldLines[aStart + i] === newLines[bStart + j]) {
+        pairs.push([aStart + i, bStart + j]);
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+        i += 1;
+      } else {
+        j += 1;
+      }
+    }
+    return pairs;
+  }
+  const aCounts = new Map<string, number>();
+  for (let i = aStart; i < aEnd; i++) aCounts.set(oldLines[i], (aCounts.get(oldLines[i]) ?? 0) + 1);
+  const bCounts = new Map<string, number>();
+  for (let j = bStart; j < bEnd; j++) bCounts.set(newLines[j], (bCounts.get(newLines[j]) ?? 0) + 1);
+  const aPos = new Map<string, number>();
+  for (let i = aStart; i < aEnd; i++) {
+    const line = oldLines[i];
+    if (aCounts.get(line) === 1 && bCounts.get(line) === 1) aPos.set(line, i);
+  }
+  const candidates: [number, number][] = [];
+  for (let j = bStart; j < bEnd; j++) {
+    const ai = aPos.get(newLines[j]);
+    if (ai !== undefined) candidates.push([ai, j]);
+  }
+  if (candidates.length === 0) return [];
+  const tails: number[] = [];
+  const prev = new Int32Array(candidates.length).fill(-1);
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const ai = candidates[idx][0];
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (candidates[tails[mid]][0] < ai) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[idx] = tails[lo - 1];
+    tails[lo] = idx;
+  }
+  const anchors: [number, number][] = [];
+  for (let k = tails[tails.length - 1]; k !== -1; k = prev[k]) anchors.push(candidates[k]);
+  anchors.reverse();
+  const pairs: [number, number][] = [];
+  let prevA = aStart;
+  let prevB = bStart;
+  for (const [ai, bj] of anchors) {
+    let leftA = prevA;
+    let leftB = prevB;
+    while (leftA < ai && leftB < bj && oldLines[leftA] === newLines[leftB]) {
+      pairs.push([leftA, leftB]);
+      leftA += 1;
+      leftB += 1;
+    }
+    const tailPairs: [number, number][] = [];
+    let rightA = ai - 1;
+    let rightB = bj - 1;
+    while (rightA >= leftA && rightB >= leftB && oldLines[rightA] === newLines[rightB]) {
+      tailPairs.push([rightA, rightB]);
+      rightA -= 1;
+      rightB -= 1;
+    }
+    for (let t = tailPairs.length - 1; t >= 0; t--) pairs.push(tailPairs[t]);
+    pairs.push([ai, bj]);
+    prevA = ai + 1;
+    prevB = bj + 1;
+  }
+  while (prevA < aEnd && prevB < bEnd && oldLines[prevA] === newLines[prevB]) {
+    pairs.push([prevA, prevB]);
+    prevA += 1;
+    prevB += 1;
+  }
+  return pairs;
+}
+
+function stepBlameOwners(oldLines: string[], oldOwners: string[], newLines: string[], commitId: string): string[] {
+  const owners = new Array<string>(newLines.length).fill(commitId);
+  let aStart = 0;
+  let bStart = 0;
+  let aEnd = oldLines.length;
+  let bEnd = newLines.length;
+  while (aStart < aEnd && bStart < bEnd && oldLines[aStart] === newLines[bStart]) {
+    owners[bStart] = oldOwners[aStart];
+    aStart += 1;
+    bStart += 1;
+  }
+  while (aStart < aEnd && bStart < bEnd && oldLines[aEnd - 1] === newLines[bEnd - 1]) {
+    owners[bEnd - 1] = oldOwners[aEnd - 1];
+    aEnd -= 1;
+    bEnd -= 1;
+  }
+  for (const [ai, bj] of lcsMatches(oldLines, aStart, aEnd, newLines, bStart, bEnd)) {
+    owners[bj] = oldOwners[ai];
+  }
+  return owners;
+}
+
+async function computeBlameFallback(
+  repo: Repo,
+  id: string,
+  path: string,
+  changes: string[],
+  oldest: string,
+  deadlineMs: number,
+): Promise<{ start: number; end: number; id: string }[]> {
+  if (changes.length === 0) {
+    const located = await repo.lookup(await repo.rootTree(id), path);
+    if (!located || located.kind === "dir") throw new ApiError(404, "no file " + path);
+    const lines = splitBlobLines(await repo.blob(located.hash), BLAME_LINES_MAX);
+    return lines.length === 0 ? [] : [{ start: 0, end: lines.length, id: oldest }];
+  }
+  const windowIds = changes.slice(0, BLAME_FALLBACK_COMMITS_MAX).reverse();
+  const commits = await parallel(windowIds, FETCH_PARALLEL_MAX, (commitId) => repo.changeset(commitId));
+  let startIndex = 0;
+  for (let index = 0; index < commits.length; index++) {
+    const change = commits[index].changes.find((item) => item.path === path);
+    if (change?.op === "delete") startIndex = index + 1;
+  }
+  const active: { id: string; blob: string }[] = [];
+  for (let index = startIndex; index < commits.length; index++) {
+    const change = commits[index].changes.find((item) => item.path === path);
+    if (change?.op === "put" && change.blob !== undefined) active.push({ id: commits[index].id, blob: change.blob });
+  }
+  if (active.length === 0) throw new ApiError(404, "no file " + path);
+  const newestBlob = active[active.length - 1].blob;
+  const uniqueBlobs = [...new Set(active.map((entry) => entry.blob))];
+  const fetched = await parallel(uniqueBlobs, FETCH_PARALLEL_MAX, async (hash) => {
+    if (hash !== newestBlob && Date.now() >= deadlineMs) return null;
+    return repo.blob(hash);
+  });
+  const blobMap = new Map<string, string[]>();
+  uniqueBlobs.forEach((hash, index) => {
+    const bytes = fetched[index];
+    if (bytes !== null) blobMap.set(hash, splitBlobLines(bytes, BLAME_LINES_MAX));
+  });
+  const available = active.filter((entry) => blobMap.has(entry.blob));
+  if (available.length === 0) return [];
+  let prevLines = blobMap.get(available[0].blob) ?? [];
+  let prevOwners = new Array<string>(prevLines.length).fill(available[0].id);
+  for (let index = 1; index < available.length; index++) {
+    const nextLines = blobMap.get(available[index].blob) ?? [];
+    prevOwners = stepBlameOwners(prevLines, prevOwners, nextLines, available[index].id);
+    prevLines = nextLines;
+  }
+  return collapseRanges(prevOwners);
 }
 
 async function blameRanges(repo: Repo, id: string, path: string): Promise<{ start: number; end: number; id: string }[]> {
@@ -546,12 +903,19 @@ async function blameRanges(repo: Repo, id: string, path: string): Promise<{ star
   } catch (error) {
     if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
   }
-  const changes = await historyIds(repo, id, path, BLAME_WARM_CHANGESETS_MAX);
+  const deadlineMs = Date.now() + FALLBACK_BUDGET_MS;
+  const history = await historyIdsWithMeta(repo, id, path, BLAME_WARM_CHANGESETS_MAX, deadlineMs);
+  const changes = history.ids;
+  if (!history.fromServer) {
+    return computeBlameFallback(repo, id, path, changes, history.oldest, deadlineMs);
+  }
   let lastBytes: Uint8Array | null = null;
   let lastId = "";
+  let probes = 0;
   let index = changes.length - 1;
-  while (index >= 0) {
+  while (index >= 0 && probes < BLAME_WARM_PROBES_MAX && Date.now() < deadlineMs) {
     const checkpoint = changes[index];
+    probes += 1;
     try {
       lastBytes = await repo.proto(target(checkpoint));
       lastId = checkpoint;
@@ -562,14 +926,15 @@ async function blameRanges(repo: Repo, id: string, path: string): Promise<{ star
       if (index + BLAME_WARM_STEP >= changes.length) break;
       let step = Math.floor(BLAME_WARM_STEP / 2);
       let cursor = Math.min(changes.length - 1, index + BLAME_WARM_STEP - step);
-      while (cursor >= index) {
+      while (cursor >= index && probes < BLAME_WARM_PROBES_MAX && Date.now() < deadlineMs) {
+        probes += 1;
         try {
           lastBytes = await repo.proto(target(changes[cursor]));
           lastId = changes[cursor];
           if (cursor === index) break;
           cursor = Math.max(index, cursor - Math.max(1, step));
         } catch (inner) {
-          if (!(inner instanceof ApiError) || !ROUNDS_FULL.test(inner.message) || step <= 1) throw inner;
+          if (!(inner instanceof ApiError) || !ROUNDS_FULL.test(inner.message) || step <= 1) break;
           step = Math.floor(step / 2);
           cursor = Math.min(changes.length - 1, cursor + step);
         }
@@ -579,7 +944,14 @@ async function blameRanges(repo: Repo, id: string, path: string): Promise<{ star
     }
   }
   if (lastBytes !== null && lastId === id) return decodeBlame(lastBytes, BLAME_LINES_MAX);
-  return decodeBlame(await repo.proto(target(id)), BLAME_LINES_MAX);
+  if (Date.now() < deadlineMs) {
+    try {
+      return decodeBlame(await repo.proto(target(id)), BLAME_LINES_MAX);
+    } catch (error) {
+      if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
+    }
+  }
+  return computeBlameFallback(repo, id, path, changes, history.oldest, Date.now() + FALLBACK_BUDGET_MS);
 }
 
 export async function blameData(repo: Repo, id: string, path: string): Promise<BlameResult> {

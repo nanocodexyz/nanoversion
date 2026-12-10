@@ -76,7 +76,7 @@ impl fmt::Display for NvError {
                 if let Some(first) = paths.first() {
                     write!(
                         formatter,
-                        "\nhint: inspect upstream with `nv cat {ref_name} {}` or `nv diff . {ref_name}`",
+                        "\nhint: inspect upstream with `nv cat {ref_name} {}` or `nv diff . {ref_name}`, or run `nv resolve`",
                         first.as_str()
                     )?;
                 }

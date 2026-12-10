@@ -19,23 +19,19 @@ jobs:
   bidirectional-sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Reconcile Git and Nanoversion
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REF_NAME: main
-          NV_URL: https://nanoversion.nanocode.xyz/my-repo
-          NV_REF: main
-          NV_DIRECTION: bidirectional
-          NV_STRATEGY: nanoversion-rebase
-          NV_CONFLICT_BRANCH: nv/conflict-main
-          NV_OPEN_PR: "true"
-        run: bunx @nanoversion/bridge github-actions --json
+      - id: sync
+        uses: nanocodexyz/nanoversion/sdk/bridge@v0.2.0
+        with:
+          nv-url: https://nanoversion.nanocode.xyz/my-repo
+          command: sync
+          branch: main
+          strategy: nanoversion-rebase
+          conflict-branch: nv/conflict-main
+          push: "true"
+          open-pr: "true"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Summary
+        run: echo "status=${{ steps.sync.outputs.status }} nv_id=${{ steps.sync.outputs.nv_id }} git_sha=${{ steps.sync.outputs.git_sha }}"
