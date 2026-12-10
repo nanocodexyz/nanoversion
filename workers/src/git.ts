@@ -1,6 +1,6 @@
 import { toHex } from "./codec";
 import { ApiError, type Inner, Repo, type UiEnv, parallel } from "./ui/api";
-import { type ChangesetJson, type EntryJson, type EntryKind } from "./ui/wire";
+import { type ChangesetJson, type EntryJson, type EntryKind, decodeTree } from "./ui/wire";
 
 const GIT_PATH = /^\/([a-z0-9][a-z0-9_-]{0,62})\.git(?:\/(.*))?$/;
 const FETCH_PARALLEL = 16;
@@ -260,12 +260,52 @@ async function buildGraph(repo: Repo, keepBodies: boolean): Promise<BuiltGraph |
   }
   if (changesets.size === 0) return null;
   const allCommitIds = Array.from(changesets.keys());
-  const rootPairs = await parallel(allCommitIds, FETCH_PARALLEL, async (id) => [id, await repo.rootTree(id)] as const);
-  const rootTrees = new Map<string, string>(rootPairs);
   const trees = new Map<string, EntryJson[]>();
-  let treeWave = Array.from(new Set(rootTrees.values()));
+  const packedBlobs = new Map<string, Uint8Array>();
+  const rootTrees = new Map<string, string>();
+  const tipIds = Array.from(new Set(sortedRefs.map((ref) => ref.id).filter((id) => changesets.has(id))));
+  await parallel(tipIds, Math.min(FETCH_PARALLEL, 4), async (tipId) => {
+    try {
+      const pack = await repo.packChangeset(tipId);
+      if (pack.length < 4) return;
+      const view = new DataView(pack.buffer, pack.byteOffset, pack.byteLength);
+      const count = view.getUint32(0, true);
+      let offset = 4;
+      for (let i = 0; i < count && offset + 37 <= pack.length; i++) {
+        const tag = pack[offset];
+        const hashHex = toHex(pack.subarray(offset + 1, offset + 33));
+        const len = view.getUint32(offset + 33, true);
+        offset += 37;
+        if (offset + len > pack.length) break;
+        const payload = pack.subarray(offset, offset + len);
+        offset += len;
+        if (tag === 3) {
+          if (i === 0) rootTrees.set(tipId, hashHex);
+          if (!trees.has(hashHex)) trees.set(hashHex, decodeTree(payload));
+        } else if (tag === 1 && (payload.length === 0 || payload[0] !== 0xf7)) {
+          if (!packedBlobs.has(hashHex)) packedBlobs.set(hashHex, payload.slice());
+        }
+      }
+    } catch {
+      return;
+    }
+  });
+  const missingRoots = allCommitIds.filter((id) => !rootTrees.has(id));
+  if (missingRoots.length > 0) {
+    const rootPairs = await parallel(missingRoots, FETCH_PARALLEL, async (id) => [id, await repo.rootTree(id)] as const);
+    for (const [id, root] of rootPairs) rootTrees.set(id, root);
+  }
+  let treeWave: string[] = [];
+  for (const root of new Set(rootTrees.values())) {
+    if (!trees.has(root)) treeWave.push(root);
+    else {
+      for (const entry of trees.get(root)!) {
+        if (entry.kind === "dir" && !trees.has(entry.hash)) treeWave.push(entry.hash);
+      }
+    }
+  }
   while (treeWave.length > 0) {
-    const missing = treeWave.filter((hash) => !trees.has(hash));
+    const missing = Array.from(new Set(treeWave.filter((hash) => !trees.has(hash))));
     if (missing.length === 0) break;
     const fetched = await parallel(missing, FETCH_PARALLEL, async (hash) => [hash, await repo.tree(hash)] as const);
     const next: string[] = [];
@@ -275,7 +315,7 @@ async function buildGraph(repo: Repo, keepBodies: boolean): Promise<BuiltGraph |
         if (entry.kind === "dir" && !trees.has(entry.hash)) next.push(entry.hash);
       }
     }
-    treeWave = Array.from(new Set(next));
+    treeWave = next;
   }
   const allBlobHashes = new Set<string>();
   for (const entries of trees.values()) {
@@ -293,6 +333,18 @@ async function buildGraph(repo: Repo, keepBodies: boolean): Promise<BuiltGraph |
         nvBlobToGitSha.set(hash, cached);
         continue;
       }
+    }
+    const packed = packedBlobs.get(hash);
+    if (packed !== undefined) {
+      const sha1Bytes = rememberBlobSha(hash, await gitObjectSha1("blob", packed));
+      nvBlobToGitSha.set(hash, sha1Bytes);
+      if (keepBodies) {
+        const sha1Hex = toHex(sha1Bytes);
+        if (!blobObjects.has(sha1Hex)) {
+          blobObjects.set(sha1Hex, { sha1Hex, sha1Bytes, typeCode: GIT_BLOB_TYPE, body: packed });
+        }
+      }
+      continue;
     }
     blobsToFetch.push(hash);
   }

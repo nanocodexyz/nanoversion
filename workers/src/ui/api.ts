@@ -303,7 +303,15 @@ export class Repo {
   }
 
   async blob(hash: string): Promise<Uint8Array> {
-    return this.proto("/v1/object/blob/" + hash);
+    const key = this.name + "/b/" + hash;
+    const held = recall<Uint8Array>(key);
+    if (held !== undefined) return held;
+    const bytes = await this.fetchProto("/v1/object/blob/" + hash);
+    return remember(key, bytes, bytes.length);
+  }
+
+  async packChangeset(id: string): Promise<Uint8Array> {
+    return this.fetchProto("/v1/pack/changeset/" + id);
   }
 
   async changeset(id: string): Promise<ChangesetJson> {
@@ -327,7 +335,7 @@ export class Repo {
     const key = this.name + "/t/" + hash;
     const held = recall<EntryJson[]>(key);
     if (held) return held;
-    const bytes = await this.proto("/v1/object/tree/" + hash);
+    const bytes = await this.fetchProto("/v1/object/tree/" + hash);
     return remember(key, decodeTree(bytes), bytes.length);
   }
 
