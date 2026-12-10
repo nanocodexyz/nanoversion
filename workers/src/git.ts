@@ -233,7 +233,7 @@ function pickHeadRef(refs: { name: string; id: string }[]): { name: string; id: 
 }
 
 async function buildGraph(repo: Repo, keepBodies: boolean): Promise<BuiltGraph | null> {
-  const rawRefs = await repo.refs();
+  const rawRefs = (await repo.refs()).filter((ref) => !ref.name.startsWith("bridge/"));
   if (rawRefs.length === 0) return null;
   const sortedRefs = rawRefs.slice().sort((left, right) => toGitRefName(left.name).localeCompare(toGitRefName(right.name)));
   const changesets = new Map<string, ChangesetJson>();
@@ -241,9 +241,16 @@ async function buildGraph(repo: Repo, keepBodies: boolean): Promise<BuiltGraph |
   while (frontier.length > 0 && changesets.size < COMMITS_MAX) {
     const batch = frontier.filter((id) => !changesets.has(id)).slice(0, COMMITS_MAX - changesets.size);
     if (batch.length === 0) break;
-    const fetched = await parallel(batch, FETCH_PARALLEL, (id) => repo.changeset(id));
+    const fetched = await parallel(batch, FETCH_PARALLEL, async (id) => {
+      try {
+        return await repo.changeset(id);
+      } catch {
+        return null;
+      }
+    });
     const next: string[] = [];
     for (const cs of fetched) {
+      if (cs === null) continue;
       changesets.set(cs.id, cs);
       for (const parent of cs.parents) {
         if (!changesets.has(parent)) next.push(parent);
@@ -251,6 +258,7 @@ async function buildGraph(repo: Repo, keepBodies: boolean): Promise<BuiltGraph |
     }
     frontier = Array.from(new Set(next));
   }
+  if (changesets.size === 0) return null;
   const allCommitIds = Array.from(changesets.keys());
   const rootPairs = await parallel(allCommitIds, FETCH_PARALLEL, async (id) => [id, await repo.rootTree(id)] as const);
   const rootTrees = new Map<string, string>(rootPairs);
