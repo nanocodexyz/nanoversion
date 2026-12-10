@@ -45,6 +45,9 @@ new_sqlite_classes = ["RepoObject"]
 tag = "v2"
 new_sqlite_classes = ["HubObject"]
 
+[limits]
+subrequests = 10000
+
 [vars]
 CACHE_BYTES_MAX = "33554432"
 REPO_CACHE_BYTES_MAX = "67108864"
