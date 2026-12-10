@@ -1,5 +1,6 @@
 use crate::timed::{Clock, SystemClock, Timed, Transport};
 use crate::wire::{HttpError, Limits, Request, Response, append_message, framing, io_error, read_body, read_head, write_message};
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{TrySendError, sync_channel};
@@ -203,7 +204,7 @@ impl Server {
         self.serve_with(handler, move |stream, clock, config| {
             let timed = Timed::new(stream, clock, config.read_timeout_ms, config.write_timeout_ms, config.limits.canary);
             let connection = rustls::ServerConnection::new(Arc::clone(&tls)).ok()?;
-            Some(TlsSession(rustls::StreamOwned::new(connection, timed)))
+            Some(TlsSession(crate::tls::stream::StreamOwned::new(connection, timed)))
         })
     }
 
@@ -408,7 +409,7 @@ fn reason(status: u16) -> &'static str {
 }
 
 #[cfg(feature = "tls")]
-struct TlsSession(rustls::StreamOwned<rustls::ServerConnection, Timed<TcpStream>>);
+struct TlsSession(crate::tls::stream::StreamOwned<rustls::ServerConnection, Timed<TcpStream>>);
 
 #[cfg(feature = "tls")]
 impl Read for TlsSession {

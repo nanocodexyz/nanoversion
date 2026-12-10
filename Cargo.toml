@@ -11,3 +11,12 @@ repository = "https://github.com/nanocodexyz/nanoversion"
 [profile.release]
 debug = 1
 panic = "abort"
+
+[patch.crates-io]
+serde = { git = "https://github.com/nanocodexyz/nanocode", rev = "be91d0718fa46758f733dcdcf375b2c65b0117fe" }
+serde_core = { git = "https://github.com/nanocodexyz/nanocode", rev = "be91d0718fa46758f733dcdcf375b2c65b0117fe" }
+serde_derive = { git = "https://github.com/nanocodexyz/nanocode", rev = "be91d0718fa46758f733dcdcf375b2c65b0117fe" }
+graviola = { git = "https://github.com/nanocodexyz/nanocode", rev = "be91d0718fa46758f733dcdcf375b2c65b0117fe" }
+rustls = { git = "https://github.com/nanocodexyz/nanocode", rev = "be91d0718fa46758f733dcdcf375b2c65b0117fe" }
+rustls-pki-types = { git = "https://github.com/nanocodexyz/nanocode", rev = "be91d0718fa46758f733dcdcf375b2c65b0117fe" }
+rustls-webpki = { git = "https://github.com/nanocodexyz/nanocode", rev = "be91d0718fa46758f733dcdcf375b2c65b0117fe" }

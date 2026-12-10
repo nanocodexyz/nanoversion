@@ -7,8 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-tls = ["dep:rustls", "dep:webpki-roots"]
+tls = ["dep:graviola", "dep:rustls"]
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"], optional = true }
-webpki-roots = { version = "1", optional = true }
+graviola = { version = "0.4.1", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }

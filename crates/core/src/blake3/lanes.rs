@@ -210,7 +210,6 @@ pub(super) mod level {
     }
 }
 
-/// Chaining value of one chunk of at most CHUNK_BYTES, with flags_last added to its final block.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn chunk(input: &[u8], counter: u64, flags_last: u32) -> Cv {
     assert!(input.len() <= CHUNK_BYTES);
@@ -235,7 +234,6 @@ pub(super) fn chunk(input: &[u8], counter: u64, flags_last: u32) -> Cv {
     chunk_portable(input, counter, flags_last)
 }
 
-/// Chaining value of one full block compressed from the IV, as for parent nodes.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn block(input: &[u8; BLOCK_BYTES], counter: u64, flags: u32) -> Cv {
     let level = level::get();
@@ -259,7 +257,6 @@ pub(super) fn block(input: &[u8; BLOCK_BYTES], counter: u64, flags: u32) -> Cv {
     block_portable(input, counter, flags)
 }
 
-/// Chaining values of every chunk of input, the last one possibly partial, none of them the root.
 pub(super) fn chunk_cvs(input: &[u8], cvs: &mut [Cv]) {
     assert_eq!(cvs.len(), input.len().div_ceil(CHUNK_BYTES));
     let full = input.len() / CHUNK_BYTES;
@@ -297,7 +294,6 @@ pub(super) fn chunk_cvs(input: &[u8], cvs: &mut [Cv]) {
     }
 }
 
-/// Leaves through the row kernels: up to row::WIDTH_MAX at once with AVX-512, one at a time with SSE4.1.
 #[cfg(target_arch = "x86_64")]
 unsafe fn rows(leaves: &[row::Leaf], out: *mut Cv, level: u8) {
     unsafe {

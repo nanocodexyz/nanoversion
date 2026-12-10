@@ -1,6 +1,64 @@
+#[cfg(feature = "tls")]
+mod provider;
+
 use crate::wire::HttpError;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+
+#[cfg(feature = "tls")]
+pub mod stream {
+    use rustls::ConnectionCommon;
+    use std::io::{self, Read, Write};
+    use std::ops::{Deref, DerefMut};
+
+    pub struct StreamOwned<C, T: Read + Write> {
+        pub conn: C,
+        pub sock: T,
+    }
+
+    impl<C, T: Read + Write> StreamOwned<C, T> {
+        pub fn new(conn: C, sock: T) -> Self {
+            Self { conn, sock }
+        }
+    }
+
+    impl<C, T, SD> Read for StreamOwned<C, T>
+    where
+        C: Deref<Target = ConnectionCommon<SD>> + DerefMut,
+        T: Read + Write,
+        SD: rustls::SideData,
+    {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            loop {
+                match self.conn.reader().read(buf) {
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        self.conn.complete_io(&mut self.sock)?;
+                    }
+                    result => return result,
+                }
+            }
+        }
+    }
+
+    impl<C, T, SD> Write for StreamOwned<C, T>
+    where
+        C: Deref<Target = ConnectionCommon<SD>> + DerefMut,
+        T: Read + Write,
+        SD: rustls::SideData,
+    {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let len = self.conn.writer().write(buf)?;
+            self.conn.complete_io(&mut self.sock)?;
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.conn.writer().flush()?;
+            self.conn.complete_io(&mut self.sock)?;
+            Ok(())
+        }
+    }
+}
 
 pub const CA_FILE_ENV: &str = "NV_TLS_CA_FILE";
 pub const PEM_FILE_BYTES_MAX: u64 = 1024 * 1024;
@@ -20,7 +78,15 @@ mod enabled {
     use std::net::TcpStream;
     use std::sync::{Arc, OnceLock};
 
-    pub type ClientStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+    const NATIVE_CERT_PATHS: &[&str] = &[
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/usr/share/ssl/certs/ca-bundle.crt",
+    ];
+
+    pub type ClientStream = super::stream::StreamOwned<rustls::ClientConnection, TcpStream>;
 
     fn failed(what: &str, error: impl std::fmt::Display) -> HttpError {
         HttpError::Tls {
@@ -29,7 +95,7 @@ mod enabled {
     }
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+        Arc::new(super::provider::provider())
     }
 
     fn pem(path: &str) -> Result<Vec<u8>, HttpError> {
@@ -54,11 +120,28 @@ mod enabled {
         Ok(certificates)
     }
 
+    fn native_roots() -> Result<Vec<CertificateDer<'static>>, HttpError> {
+        for path in NATIVE_CERT_PATHS {
+            if let Ok(bytes) = std::fs::read(path) {
+                let certs: Vec<_> = CertificateDer::pem_slice_iter(&bytes).filter_map(|r| r.ok()).collect();
+                if !certs.is_empty() {
+                    return Ok(certs);
+                }
+            }
+        }
+        Err(HttpError::Tls {
+            what: "no native root certificates found in standard paths".to_owned(),
+        })
+    }
+
     pub fn client_config(roots: &Roots) -> Result<Arc<rustls::ClientConfig>, HttpError> {
         let mut store = rustls::RootCertStore::empty();
         let extra = match roots {
             Roots::Default => {
-                store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let native = native_roots()?;
+                for cert in native {
+                    store.add(cert).map_err(|error| failed("native root", error))?;
+                }
                 std::env::var(CA_FILE_ENV).ok().filter(|path| !path.is_empty())
             }
             Roots::Only(path) => Some(path.clone()),
@@ -89,7 +172,7 @@ mod enabled {
         let name = ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']').to_string())
             .map_err(|error| failed(&format!("server name {host:?}"), error))?;
         let connection = rustls::ClientConnection::new(config, name).map_err(|error| failed("client", error))?;
-        let mut stream = rustls::StreamOwned::new(connection, tcp);
+        let mut stream = super::stream::StreamOwned::new(connection, tcp);
         while stream.conn.is_handshaking() {
             stream
                 .conn
