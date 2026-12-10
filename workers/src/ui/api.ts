@@ -34,8 +34,10 @@ const FETCH_PARALLEL_MAX = 16;
 const R2_LIST_REPOS_MAX = 1000;
 export const HUB_CACHE_TTL_MS = 2000;
 export const HUB_STALE_MS = 30_000;
-const LADDER_STEP_CHANGESETS = 8;
+const LADDER_STEP_CHANGESETS = 64;
 const BLAME_WARM_CHANGESETS_MAX = 1000;
+const BLAME_WARM_STEP = 32;
+const HISTORY_FALLBACK_CHUNK = 32;
 const LADDER_PROBES_MAX = 4096;
 const ROUNDS_FULL = /rounds_max/;
 const LOG_EDGE_STEPS_MAX = 8;
@@ -223,7 +225,7 @@ export class Repo {
 
   private probes = 0;
 
-  async ladder<T>(id: string, probe: (changeset: string) => Promise<T>): Promise<T> {
+  async ladder<T>(id: string, probe: (changeset: string) => Promise<T>, step = LADDER_STEP_CHANGESETS): Promise<T> {
     try {
       return await probe(id);
     } catch (error) {
@@ -231,19 +233,22 @@ export class Repo {
     }
     const chain: string[] = [];
     let cursor = id;
-    while (chain.length < LADDER_STEP_CHANGESETS) {
+    while (chain.length < step) {
       const parent = (await this.changeset(cursor)).parents[0];
       if (parent === undefined) break;
       chain.push(parent);
       cursor = parent;
     }
     if (chain.length === 0) return probe(id);
-    await this.ladder(chain[chain.length - 1], probe);
-    for (let index = chain.length - 2; index >= 0; index--) {
-      this.probes++;
-      await probe(chain[index]).catch(() => undefined);
+    await this.ladder(chain[chain.length - 1], probe, step);
+    try {
+      return await probe(id);
+    } catch (error) {
+      if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message) || chain.length < 2 || ++this.probes > LADDER_PROBES_MAX) throw error;
     }
-    return probe(id);
+    const mid = Math.floor(chain.length / 2);
+    await this.ladder(chain[mid], probe, Math.max(1, mid));
+    return this.ladder(id, probe, Math.max(1, mid));
   }
 
   async ref(name: string): Promise<string | null> {
@@ -515,14 +520,21 @@ async function historyIds(repo: Repo, id: string, path: string, limit: number): 
   } catch (error) {
     if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
   }
+  await repo.ladder(id, async (changeset) => repo.proto(target(changeset, 1)));
+  try {
+    return decodeHashes(await repo.proto(target(id, limit)));
+  } catch (error) {
+    if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
+  }
   const out: string[] = [];
   let cursor: string | undefined = id;
   while (cursor !== undefined && out.length < limit) {
     const at: string = cursor;
-    const last = await repo.ladder(at, async (changeset) => decodeHashes(await repo.proto(target(changeset, 1))));
-    if (last.length === 0) break;
-    out.push(last[0]);
-    cursor = (await repo.changeset(last[0])).parents[0];
+    const want = Math.min(HISTORY_FALLBACK_CHUNK, limit - out.length);
+    const batch = await repo.ladder(at, async (changeset) => decodeHashes(await repo.proto(target(changeset, want))));
+    if (batch.length === 0) break;
+    out.push(...batch);
+    cursor = (await repo.changeset(batch[batch.length - 1])).parents[0];
   }
   return out;
 }
@@ -535,7 +547,38 @@ async function blameRanges(repo: Repo, id: string, path: string): Promise<{ star
     if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
   }
   const changes = await historyIds(repo, id, path, BLAME_WARM_CHANGESETS_MAX);
-  for (const changeset of changes.reverse()) await repo.proto(target(changeset)).catch(() => undefined);
+  let lastBytes: Uint8Array | null = null;
+  let lastId = "";
+  let index = changes.length - 1;
+  while (index >= 0) {
+    const checkpoint = changes[index];
+    try {
+      lastBytes = await repo.proto(target(checkpoint));
+      lastId = checkpoint;
+      if (index === 0) break;
+      index = Math.max(0, index - BLAME_WARM_STEP);
+    } catch (error) {
+      if (!(error instanceof ApiError) || !ROUNDS_FULL.test(error.message)) throw error;
+      if (index + BLAME_WARM_STEP >= changes.length) break;
+      let step = Math.floor(BLAME_WARM_STEP / 2);
+      let cursor = Math.min(changes.length - 1, index + BLAME_WARM_STEP - step);
+      while (cursor >= index) {
+        try {
+          lastBytes = await repo.proto(target(changes[cursor]));
+          lastId = changes[cursor];
+          if (cursor === index) break;
+          cursor = Math.max(index, cursor - Math.max(1, step));
+        } catch (inner) {
+          if (!(inner instanceof ApiError) || !ROUNDS_FULL.test(inner.message) || step <= 1) throw inner;
+          step = Math.floor(step / 2);
+          cursor = Math.min(changes.length - 1, cursor + step);
+        }
+      }
+      if (index === 0) break;
+      index = Math.max(0, index - BLAME_WARM_STEP);
+    }
+  }
+  if (lastBytes !== null && lastId === id) return decodeBlame(lastBytes, BLAME_LINES_MAX);
   return decodeBlame(await repo.proto(target(id)), BLAME_LINES_MAX);
 }
 

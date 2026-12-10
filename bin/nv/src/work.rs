@@ -1,16 +1,17 @@
 use crate::error::{NvError, io, io_at, state};
+use crate::ignore::IgnoreStack;
 use crate::state::{Index, ObjectCache, STATE_DIRECTORY, State, Tracked, decode_index, encode_index, encode_index_entries};
 use nanoversion_core::dictionary::{Dictionary, DictionaryId};
 use nanoversion_core::frame::{decode as decode_frame_body, parse as parse_frame};
 use nanoversion_core::framed::{DERIVED_DICTIONARY, DICTIONARIES_MAX};
-use nanoversion_core::{Canary, Change, EntryKind, Hash, Kind, Namespace, Path, Refusal, StoreError, Tree};
+use nanoversion_core::{Canary, Change, Changeset, EntryKind, Hash, Kind, Namespace, Path, Refusal, StoreError, Tree};
 use nanoversion_protocol::{RemoteRepo, verify, wire_header};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{Metadata, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -365,11 +366,11 @@ impl Work {
         })
     }
 
-    pub fn open() -> Result<Work, NvError> {
+    pub fn try_open() -> Result<Option<Work>, NvError> {
         let mut root = std::env::current_dir().map_err(io("current directory"))?;
         while !root.join(STATE_DIRECTORY).is_dir() {
             if !root.pop() {
-                return Err(state("not inside an nv working copy (no .nv found)"));
+                return Ok(None);
             }
         }
         let directory = root.join(STATE_DIRECTORY);
@@ -377,7 +378,11 @@ impl Work {
         let index_text = std::fs::read_to_string(directory.join("index")).map_err(io("read .nv/index"))?;
         let mut work = Work::create(root, State::decode(&state_text)?)?;
         work.index = decode_index(&index_text)?;
-        Ok(work)
+        Ok(Some(work))
+    }
+
+    pub fn open() -> Result<Work, NvError> {
+        Work::try_open()?.ok_or_else(|| state("not inside an nv working copy (no .nv found)"))
     }
 
     pub fn save(&self) -> Result<(), NvError> {
@@ -1264,7 +1269,7 @@ impl Work {
         Ok(mtime_ns(&metadata))
     }
 
-    fn remove_file(&mut self, path: &Path) -> Result<(), NvError> {
+    pub fn remove_file(&mut self, path: &Path) -> Result<(), NvError> {
         let full = self.root.join(path.as_str());
         match std::fs::remove_file(&full) {
             Ok(()) => {}
@@ -1307,7 +1312,95 @@ impl Work {
         Ok((puts.len(), removed))
     }
 
-    fn working_files(&self, directory: &std::path::Path, prefix: &str, out: &mut Vec<(Path, PathBuf, Metadata)>) -> Result<(), NvError> {
+    pub fn has_tracked_under(&self, prefix: &str) -> bool {
+        let Ok(bound) = Path::new(prefix) else {
+            return false;
+        };
+        let prefix_slash = format!("{prefix}/");
+        for key in self.index.range((Bound::Excluded(bound), Bound::Unbounded)).map(|(key, _)| key) {
+            if key.as_str().starts_with(&prefix_slash) {
+                return true;
+            }
+            if !key.as_str().starts_with(prefix) {
+                break;
+            }
+        }
+        false
+    }
+
+    pub fn restore_tracked(&mut self, paths: &[Path]) -> Result<usize, NvError> {
+        let mut files = Vec::new();
+        for path in paths {
+            if let Some(tracked) = self.index.get(path) {
+                files.push(FileEntry {
+                    path: path.clone(),
+                    kind: tracked.kind,
+                    blob: tracked.blob,
+                    bytes: tracked.bytes,
+                });
+            }
+        }
+        let count = files.len();
+        self.write_files(&files)?;
+        Ok(count)
+    }
+
+    pub fn commit_local(&mut self, local: &[LocalChange], author: String, message: &str, time_ms: u64) -> Result<Hash, NvError> {
+        let mut changes = Vec::with_capacity(local.len());
+        let mut tracked = Vec::new();
+        for change in local {
+            let Some((kind, _, _, mtime_ns)) = change.current else {
+                changes.push(Change::Delete { path: change.path.clone() });
+                continue;
+            };
+            let content = Work::read_content(&self.root.join(change.path.as_str()), kind)?;
+            let blob = self.server.put_blob(&content)?;
+            let bytes = content.len() as u64;
+            changes.push(Change::Put {
+                path: change.path.clone(),
+                kind,
+                blob,
+                bytes,
+            });
+            tracked.push((
+                change.path.clone(),
+                Tracked {
+                    kind,
+                    blob,
+                    bytes,
+                    mtime_ns,
+                },
+            ));
+        }
+        let changeset = Changeset {
+            parents: self.state.head().into_iter().collect(),
+            author,
+            message: message.to_string(),
+            time_ms,
+            changes,
+        };
+        let id = self.server.commit(&changeset)?;
+        for change in local.iter().filter(|change| change.current.is_none()) {
+            self.index.remove(&change.path);
+        }
+        self.index.extend(tracked);
+        self.state.pending.push(id);
+        self.save()?;
+        Ok(id)
+    }
+
+    fn working_files(
+        &self,
+        directory: &std::path::Path,
+        prefix: &str,
+        ignore: &mut IgnoreStack,
+        ancestor_ignored: bool,
+        out: &mut Vec<(Path, PathBuf, Metadata)>,
+    ) -> Result<(), NvError> {
+        let checkpoint = ignore.checkpoint();
+        if !ancestor_ignored {
+            ignore.push_directory(directory, prefix)?;
+        }
         let mut names: Vec<(String, PathBuf)> = Vec::new();
         for entry in std::fs::read_dir(directory).map_err(io_at("read", directory))? {
             let entry = entry.map_err(io("read directory entry"))?;
@@ -1319,19 +1412,30 @@ impl Work {
         }
         names.sort();
         for (name, full) in names {
-            if (prefix.is_empty() && name == STATE_DIRECTORY) || name.starts_with(".nv-tmp-") {
+            if (prefix.is_empty() && name == STATE_DIRECTORY) || name == ".git" || name.starts_with(".nv-tmp-") {
                 continue;
             }
             let relative = join(prefix, &name);
             let metadata = std::fs::symlink_metadata(&full).map_err(io_at("stat", &full))?;
             if metadata.is_dir() {
-                if self.state.wants_directory(&relative) {
-                    self.working_files(&full, &relative, out)?;
+                if !self.state.wants_directory(&relative) {
+                    continue;
                 }
+                let dir_ignored = ancestor_ignored || ignore.is_ignored(&relative, true);
+                if dir_ignored && !self.has_tracked_under(&relative) {
+                    continue;
+                }
+                self.working_files(&full, &relative, ignore, dir_ignored, out)?;
             } else if self.state.in_sparse(&relative) {
-                out.push((path_of(&relative)?, full, metadata));
+                let path = path_of(&relative)?;
+                let tracked = self.index.contains_key(&path);
+                if !tracked && (ancestor_ignored || ignore.is_ignored(&relative, false)) {
+                    continue;
+                }
+                out.push((path, full, metadata));
             }
         }
+        ignore.restore(checkpoint);
         Ok(())
     }
 
@@ -1346,8 +1450,9 @@ impl Work {
 
     pub fn scan(&mut self) -> Result<Vec<LocalChange>, NvError> {
         let mut files = Vec::new();
+        let mut ignore = IgnoreStack::new();
         let root = self.root.clone();
-        self.working_files(&root, "", &mut files)?;
+        self.working_files(&root, "", &mut ignore, false, &mut files)?;
         let mut changes = Vec::new();
         let mut seen = BTreeSet::new();
         let mut refreshed = false;

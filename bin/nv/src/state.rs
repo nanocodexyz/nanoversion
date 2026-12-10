@@ -95,7 +95,7 @@ pub struct Tracked {
 
 pub type Index = BTreeMap<Path, Tracked>;
 
-fn kind_name(kind: Kind) -> &'static str {
+pub fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::File => "file",
         Kind::Executable => "exec",

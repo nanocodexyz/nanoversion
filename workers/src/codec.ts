@@ -429,6 +429,7 @@ export function decodeWsWriteFrames(message: ArrayBuffer, maxCount = WRITES_BATC
 }
 
 export function encodeWsWriteResponse(tag: number, status: number, body: Uint8Array): Uint8Array {
+  if (tag >>> 0 === WS_FRAMES_TAG) throw new Error("reserved ws frame tag");
   const out = new Uint8Array(6 + body.length);
   const view = new DataView(out.buffer);
   view.setUint32(0, tag, true);

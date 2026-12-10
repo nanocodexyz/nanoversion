@@ -803,6 +803,7 @@ class WsWriteClient {
   }
 
   private answerFrames(message: Buffer): void {
+    if (message.length < 8) return;
     const count = message.readUInt32LE(4);
     let offset = 8;
     for (let index = 0; index < count; index++) {
@@ -819,6 +820,7 @@ class WsWriteClient {
 
   private failAll(error: Error): void {
     this.closed = true;
+    this.queued = [];
     for (const waiter of this.pending.values()) {
       clearTimeout(waiter.timer);
       waiter.reject(error);

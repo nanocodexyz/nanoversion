@@ -33,6 +33,8 @@ const REPO_ENDPOINTS: Record<string, Set<string>> = {
   GET: new Set(["ref", "refs"]),
   POST: new Set(["land", "ref"]),
 };
+const DERIVED_LOCAL_ONLY = /^derived-4\//;
+const DERIVED_NO_FANOUT = /^derived-[1234]\//;
 
 let cache: ObjectCache | null = null;
 const laneCounts = new Map<string, number>();
@@ -152,7 +154,8 @@ function lookaside(env: Env, repo: string, spent: Cost, lanes: number, preferred
   return async (ids) => {
     const found: [string, Uint8Array][] = [];
     const have = new Set<string>();
-    let rest = ids;
+    let rest = ids.filter((id) => !DERIVED_LOCAL_ONLY.test(id));
+    if (rest.length === 0) return found;
     const tried = new Set<number>();
     const accept = (lane: number, answer: [string, Uint8Array][]): void => {
       if (answer.length === 0) return;
@@ -164,6 +167,7 @@ function lookaside(env: Env, repo: string, spent: Cost, lanes: number, preferred
       }
       rest = rest.filter((id) => !have.has(id));
     };
+    const needsFanout = (): boolean => rest.some((id) => !DERIVED_NO_FANOUT.test(id));
     const tryLane = async (lane: number): Promise<void> => {
       if (tried.has(lane) || rest.length === 0) return;
       tried.add(lane);
@@ -175,7 +179,8 @@ function lookaside(env: Env, repo: string, spent: Cost, lanes: number, preferred
     const seeded = await seedLaneOf(repo, lanes, spent);
     if (seeded !== undefined && rest.length > 0) await tryLane(seeded);
     if (rest.length > 0) await tryLane(laneOf("main", lanes));
-    if (lanes === 1 || rest.length === 0) return found;
+    if (rest.some((id) => id.startsWith("derived-200/"))) await tryLane(0);
+    if (lanes === 1 || rest.length === 0 || !needsFanout()) return found;
     const others = Array.from({ length: lanes }, (_, lane) => lane).filter((lane) => !tried.has(lane));
     if (others.length === 0) return found;
     await new Promise<void>((resolve) => {
@@ -196,13 +201,13 @@ function lookaside(env: Env, repo: string, spent: Cost, lanes: number, preferred
             .then((answer) => {
               if (!settled && answer.length > 0) {
                 accept(lane, answer);
-                if (rest.length === 0) finish();
+                if (rest.length === 0 || !needsFanout()) finish();
               }
             })
             .finally(() => {
               active--;
               if (settled) return;
-              if (nextIndex < others.length) pump();
+              if (nextIndex < others.length && needsFanout()) pump();
               else if (active === 0) finish();
             });
         }

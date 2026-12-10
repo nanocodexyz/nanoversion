@@ -1,0 +1,38 @@
+name: Sync Nanoversion to GitHub PR
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: nanoversion-bridge-pr-main
+  cancel-in-progress: false
+
+jobs:
+  nanoversion-to-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Export Nanoversion changesets to PR branch and open PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REF_NAME: main
+          NV_URL: https://nanoversion.nanocode.xyz/my-repo
+          NV_REF: main
+          NV_DIRECTION: nv-to-git
+          NV_PR_BRANCH: nv/main
+          NV_OPEN_PR: "true"
+        run: bunx @nanoversion/bridge github-actions --json

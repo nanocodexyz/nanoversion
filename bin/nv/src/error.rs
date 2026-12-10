@@ -4,10 +4,12 @@ use std::fmt;
 #[derive(Debug)]
 pub enum NvError {
     Usage(String),
+    Exit(i32),
     Refused(Refusal),
     Io { what: String, error: std::io::Error },
     State { what: String },
     Conflict { paths: Vec<Path> },
+    LandConflict { ref_name: String, paths: Vec<Path> },
     Full { bound: &'static str, value: u64 },
 }
 
@@ -45,12 +47,21 @@ impl fmt::Display for NvError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NvError::Usage(text) => write!(formatter, "{text}"),
+            NvError::Exit(_) => Ok(()),
             NvError::Refused(Refusal::Conflict(conflict)) => {
                 write!(formatter, "conflict in {} paths:", conflict.paths.len())?;
                 conflict
                     .paths
                     .iter()
-                    .try_for_each(|path| write!(formatter, "\n  {}", path.as_str()))
+                    .try_for_each(|path| write!(formatter, "\n  {}", path.as_str()))?;
+                if let Some(first) = conflict.paths.first() {
+                    write!(
+                        formatter,
+                        "\nhint: inspect upstream with `nv cat <rev> {}` or `nv diff <from> <to>`",
+                        first.as_str()
+                    )?;
+                }
+                Ok(())
             }
             NvError::Refused(refusal) => write!(formatter, "refused: {refusal:?}"),
             NvError::Io { what, error } => write!(formatter, "{what}: {error}"),
@@ -58,6 +69,18 @@ impl fmt::Display for NvError {
             NvError::Conflict { paths } => {
                 write!(formatter, "local changes conflict with incoming changes in {} paths:", paths.len())?;
                 paths.iter().try_for_each(|path| write!(formatter, "\n  {}", path.as_str()))
+            }
+            NvError::LandConflict { ref_name, paths } => {
+                write!(formatter, "conflict in {} paths:", paths.len())?;
+                paths.iter().try_for_each(|path| write!(formatter, "\n  {}", path.as_str()))?;
+                if let Some(first) = paths.first() {
+                    write!(
+                        formatter,
+                        "\nhint: inspect upstream with `nv cat {ref_name} {}` or `nv diff . {ref_name}`",
+                        first.as_str()
+                    )?;
+                }
+                Ok(())
             }
             NvError::Full { bound, value } => write!(formatter, "full: {bound} {value}"),
         }

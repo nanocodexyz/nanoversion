@@ -6,18 +6,21 @@ use crate::shared::Shared;
 use crate::stack::Stacks;
 use crate::walk::walk;
 use crate::write::{COMMIT_PATH, commit_for_land, encode_committed};
+use nanoversion_core::blame::blame_key;
 use nanoversion_core::cache::TreeCache;
 use nanoversion_core::codec::DecodeError;
+use nanoversion_core::derived::{Ancestry, DERIVED_ANCESTRY, DERIVED_BLAME, DERIVED_HISTORY_TREE, DERIVED_ROOT_TREE};
 use nanoversion_core::dictionary::{DICTIONARY_CONTENT_BYTES_MAX, Dictionary, train};
 use nanoversion_core::frame::{decode, parse};
 use nanoversion_core::framed::{DERIVED_DICTIONARY, DICTIONARY_REF};
 use nanoversion_core::{
-    Canary, Change, Changeset, Config, FramedConfig, FramedStore, Hash, Namespace, ObjectStore, RefStore, Refusal, Repo, StoreError,
+    Canary, Change, Changeset, Config, EntryKind, FramedConfig, FramedStore, Hash, Namespace, ObjectStore, Path, RefStore, Refusal, Repo,
+    StoreError,
 };
 use nanoversion_http::{Handler, Request, Response};
 use nanoversion_protocol::wire::{Limits, WriteRequest, decode_wants, encode_objects};
-use nanoversion_protocol::{BINARY_TYPE, RepoService, refusal_response};
-use std::collections::BTreeSet;
+use nanoversion_protocol::{BINARY_TYPE, RepoService, percent_decode, query_param, refusal_response};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub const TRAIN_PATH: &str = "/v1/edge/train";
@@ -28,6 +31,9 @@ pub const EDGE_DECODED_CACHE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 pub const EDGE_REPOS_MAX: usize = 2;
 pub const EDGE_TREE_CACHE_ENTRIES_MAX: u64 = 4096;
 pub const TRAIN_SAMPLES_MAX: u64 = 4096;
+const READ_CHAIN_CHANGESETS_MAX: usize = 256;
+const READ_TREE_DIRS_MAX: usize = 512;
+const READ_HISTORY_HOPS_MAX: usize = 256;
 
 type Store<H> = FramedStore<Overlay<Arc<H>>>;
 type Trees = Arc<Mutex<Arc<TreeCache>>>;
@@ -213,15 +219,25 @@ impl<H: Host> Edge<H> {
                 Err(error) => refusal_response(&Refusal::Store(error)),
             }
         } else if request.method == "GET" && request.path().starts_with(PACK_PREFIX) {
-            prefetch(overlay, pack_target(request.path()).into_iter(), config);
+            if let Some((namespace, key)) = pack_target(request.path()) {
+                if namespace == Namespace::Changeset {
+                    let _ = prefetch_derived_tree_chain(&service.repo, overlay, key, DERIVED_ROOT_TREE, None, config);
+                } else {
+                    overlay.lookup(namespace, &key);
+                }
+            }
             if overlay.needs_count() > 0 {
-                return Outcome::Need(overlay.needs());
+                return Outcome::Need(needs_capped(overlay, config));
             }
             pack(&service.repo, request.path())
         } else {
-            prefetch(overlay, hints(&request, config), config);
+            if request.method == "GET" {
+                prefetch_read(&service.repo, overlay, &request, config);
+            } else {
+                prefetch(overlay, hints(&request, config), config);
+            }
             if overlay.needs_count() > 0 {
-                return Outcome::Need(overlay.needs());
+                return Outcome::Need(needs_capped(overlay, config));
             }
             if request.method == "POST" && request.path() == COMMIT_PATH {
                 if WriteRequest::land_ref(&request.body, &config.limits).is_ok_and(|land| land.is_some()) {
@@ -313,9 +329,343 @@ fn train_dictionary<H: Host>(store: &Store<H>, body: &[u8], config: &StepConfig,
     }
 }
 
+fn needs_capped<H: Host>(overlay: &Overlay<H>, config: &StepConfig) -> Vec<(Namespace, Hash)> {
+    let mut needs = overlay.needs();
+    needs.truncate(config.needs_max as usize);
+    needs
+}
+
+fn needs_full<H: Host>(overlay: &Overlay<H>, config: &StepConfig) -> bool {
+    overlay.needs_count() >= config.needs_max as usize
+}
+
 fn prefetch<H: Host>(store: &Overlay<H>, hints: impl Iterator<Item = (Namespace, Hash)>, config: &StepConfig) {
     for (namespace, key) in hints.take(config.needs_max as usize) {
         store.lookup(namespace, &key);
+    }
+}
+
+fn parse_hash_and_path(rest: &str) -> Option<(Hash, Path)> {
+    let (hash_text, raw_path) = rest.split_once('/')?;
+    let hash = Hash::from_hex(hash_text).ok()?;
+    let decoded = percent_decode(raw_path)?;
+    let path = Path::new(&decoded).ok()?;
+    Some((hash, path))
+}
+
+fn parse_two_hashes(rest: &str) -> Option<(Hash, Hash)> {
+    let (first, second) = rest.split_once('/')?;
+    Some((Hash::from_hex(first).ok()?, Hash::from_hex(second).ok()?))
+}
+
+fn decode_derived_hash(bytes: &[u8]) -> Option<Hash> {
+    let array: [u8; 32] = bytes.try_into().ok()?;
+    Some(Hash(array))
+}
+
+fn parent_dir(path: &str) -> Option<&str> {
+    path.rsplit_once('/').map(|(dir, _)| dir)
+}
+
+fn prefetch_path_in_tree<S: ObjectStore + RefStore, H: Host>(
+    repo: &Repo<S>,
+    overlay: &Overlay<Arc<H>>,
+    root: Hash,
+    path: &Path,
+    need_blob: bool,
+    config: &StepConfig,
+) -> Option<Hash> {
+    let mut segments = path.as_str().split('/').peekable();
+    let mut current = root;
+    while let Some(segment) = segments.next() {
+        if needs_full(overlay, config) {
+            return None;
+        }
+        let Ok(tree) = repo.tree(&current) else {
+            return None;
+        };
+        let entry = tree.entries.iter().find(|entry| entry.name.as_str() == segment)?;
+        if segments.peek().is_some() {
+            if entry.kind != EntryKind::Directory {
+                return None;
+            }
+            current = entry.hash;
+        } else {
+            if need_blob && matches!(entry.kind, EntryKind::File(_)) && !needs_full(overlay, config) {
+                let _ = repo.get_blob(&entry.hash);
+            }
+            return Some(entry.hash);
+        }
+    }
+    None
+}
+
+fn prefetch_dirs_in_tree<S: ObjectStore + RefStore, H: Host>(
+    repo: &Repo<S>,
+    overlay: &Overlay<Arc<H>>,
+    root: Hash,
+    dirs: &BTreeSet<String>,
+    config: &StepConfig,
+) {
+    if needs_full(overlay, config) {
+        return;
+    }
+    let Ok(root_tree) = repo.tree(&root) else {
+        return;
+    };
+    let mut visited: BTreeSet<Hash> = BTreeSet::new();
+    visited.insert(root);
+    for dir in dirs.iter().take(READ_TREE_DIRS_MAX) {
+        if needs_full(overlay, config) {
+            break;
+        }
+        if dir.is_empty() {
+            continue;
+        }
+        let mut current = root_tree.clone();
+        for segment in dir.split('/') {
+            if needs_full(overlay, config) {
+                break;
+            }
+            let Some(entry) = current
+                .entries
+                .iter()
+                .find(|entry| entry.kind == EntryKind::Directory && entry.name.as_str() == segment)
+            else {
+                break;
+            };
+            let next_hash = entry.hash;
+            let Ok(next_tree) = repo.tree(&next_hash) else {
+                break;
+            };
+            visited.insert(next_hash);
+            current = next_tree;
+        }
+    }
+}
+
+fn prefetch_derived_tree_chain<S: ObjectStore + RefStore, H: Host>(
+    repo: &Repo<S>,
+    overlay: &Overlay<Arc<H>>,
+    start: Hash,
+    kind: u8,
+    blame_path: Option<&Path>,
+    config: &StepConfig,
+) -> Option<Hash> {
+    if needs_full(overlay, config) {
+        return None;
+    }
+    if let Ok(Some(bytes)) = repo.get_derived(kind, &start) {
+        return decode_derived_hash(&bytes);
+    }
+    let mut current = start;
+    let mut touched_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut collect_blame = blame_path.is_some();
+    for step in 0..READ_CHAIN_CHANGESETS_MAX {
+        if needs_full(overlay, config) {
+            break;
+        }
+        if step > 0
+            && let Ok(Some(bytes)) = repo.get_derived(kind, &current)
+        {
+            if let Some(base_root) = decode_derived_hash(&bytes) {
+                prefetch_dirs_in_tree(repo, overlay, base_root, &touched_dirs, config);
+            }
+            break;
+        }
+        let Ok(loaded) = repo.changeset(&current) else {
+            break;
+        };
+        for change in &loaded.changes {
+            if touched_dirs.len() < READ_TREE_DIRS_MAX
+                && let Some(dir) = parent_dir(change.path().as_str())
+            {
+                touched_dirs.insert(dir.to_string());
+            }
+            if collect_blame
+                && let Some(target) = blame_path
+                && change.path() == target
+            {
+                match change {
+                    Change::Put { blob, .. } => {
+                        if !needs_full(overlay, config) {
+                            let key = blame_key(&current, target);
+                            let has_blame = matches!(repo.get_derived(DERIVED_BLAME, &key), Ok(Some(_)));
+                            if !needs_full(overlay, config) {
+                                let _ = repo.get_blob(blob);
+                            }
+                            if has_blame {
+                                collect_blame = false;
+                            }
+                        }
+                    }
+                    Change::Delete { .. } => {
+                        collect_blame = false;
+                    }
+                }
+            }
+        }
+        let Some(parent) = loaded.first_parent() else {
+            break;
+        };
+        current = parent;
+    }
+    None
+}
+
+fn prefetch_ancestry_chain<S: ObjectStore + RefStore, H: Host>(
+    repo: &Repo<S>,
+    overlay: &Overlay<Arc<H>>,
+    start: Hash,
+    config: &StepConfig,
+) {
+    let mut queue: VecDeque<Hash> = VecDeque::new();
+    let mut seen: BTreeSet<Hash> = BTreeSet::new();
+    queue.push_back(start);
+    let mut steps = 0usize;
+    while steps < READ_CHAIN_CHANGESETS_MAX && !needs_full(overlay, config) {
+        let Some(current) = queue.pop_front() else {
+            break;
+        };
+        if !seen.insert(current) {
+            continue;
+        }
+        steps += 1;
+        if matches!(repo.get_derived(DERIVED_ANCESTRY, &current), Ok(Some(_))) {
+            continue;
+        }
+        let Ok(loaded) = repo.changeset(&current) else {
+            continue;
+        };
+        for parent in loaded.parents {
+            queue.push_back(parent);
+        }
+    }
+}
+
+fn prefetch_history_walk<S: ObjectStore + RefStore, H: Host>(
+    repo: &Repo<S>,
+    overlay: &Overlay<Arc<H>>,
+    start: Hash,
+    path: &Path,
+    limit: usize,
+    with_blame: bool,
+    config: &StepConfig,
+) {
+    let mut cursor = start;
+    let max_hops = limit.min(READ_HISTORY_HOPS_MAX);
+    for _ in 0..max_hops {
+        if needs_full(overlay, config) {
+            break;
+        }
+        let hist_root = match repo.get_derived(DERIVED_HISTORY_TREE, &cursor) {
+            Ok(Some(bytes)) => match decode_derived_hash(&bytes) {
+                Some(hash) => hash,
+                None => break,
+            },
+            Ok(None) => {
+                let _ = prefetch_derived_tree_chain(
+                    repo,
+                    overlay,
+                    cursor,
+                    DERIVED_HISTORY_TREE,
+                    if with_blame { Some(path) } else { None },
+                    config,
+                );
+                break;
+            }
+            Err(_) => break,
+        };
+        let Some(last) = prefetch_path_in_tree(repo, overlay, hist_root, path, false, config) else {
+            break;
+        };
+        if with_blame {
+            let key = blame_key(&last, path);
+            let has_blame = matches!(repo.get_derived(DERIVED_BLAME, &key), Ok(Some(_)));
+            if let Some(root) = prefetch_derived_tree_chain(repo, overlay, last, DERIVED_ROOT_TREE, None, config) {
+                let _ = prefetch_path_in_tree(repo, overlay, root, path, true, config);
+            }
+            if has_blame {
+                break;
+            }
+        }
+        match repo.get_derived(DERIVED_ANCESTRY, &last) {
+            Ok(Some(bytes)) => match Ancestry::decode(&bytes).and_then(|ancestry| ancestry.first_parent()) {
+                Some(parent) => cursor = parent,
+                None => break,
+            },
+            Ok(None) => {
+                prefetch_ancestry_chain(repo, overlay, last, config);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn prefetch_read<S: ObjectStore + RefStore, H: Host>(repo: &Repo<S>, overlay: &Overlay<Arc<H>>, request: &Request, config: &StepConfig) {
+    let path = request.path().strip_prefix("/v1/").unwrap_or_default();
+    let (endpoint, rest) = path.split_once('/').unwrap_or((path, ""));
+    let first = rest.split('/').next().unwrap_or_default();
+    match endpoint {
+        "changeset" => prefetch(overlay, changesets(first).into_iter(), config),
+        "root-tree" => {
+            if let Ok(cs) = Hash::from_hex(first) {
+                let _ = prefetch_derived_tree_chain(repo, overlay, cs, DERIVED_ROOT_TREE, None, config);
+            }
+        }
+        "file" => {
+            if let Some((cs, file_path)) = parse_hash_and_path(rest)
+                && let Some(root) = prefetch_derived_tree_chain(repo, overlay, cs, DERIVED_ROOT_TREE, None, config)
+            {
+                let _ = prefetch_path_in_tree(repo, overlay, root, &file_path, true, config);
+            }
+        }
+        "diff" => {
+            if let Some((from, to)) = parse_two_hashes(rest) {
+                let from_root = prefetch_derived_tree_chain(repo, overlay, from, DERIVED_ROOT_TREE, None, config);
+                let to_root = prefetch_derived_tree_chain(repo, overlay, to, DERIVED_ROOT_TREE, None, config);
+                if let Some(root) = from_root {
+                    let _ = repo.tree(&root);
+                }
+                if let Some(root) = to_root {
+                    let _ = repo.tree(&root);
+                }
+            }
+        }
+        "merge-base" | "is-ancestor" => {
+            if let Some((a, b)) = parse_two_hashes(rest) {
+                prefetch_ancestry_chain(repo, overlay, a, config);
+                prefetch_ancestry_chain(repo, overlay, b, config);
+            }
+        }
+        "history" => {
+            if let Some((cs, file_path)) = parse_hash_and_path(rest) {
+                let limit = query_param(request.query(), "limit")
+                    .and_then(|text| text.parse::<usize>().ok())
+                    .unwrap_or(config.repo.history_entries_max as usize);
+                let hist_root = prefetch_derived_tree_chain(repo, overlay, cs, DERIVED_HISTORY_TREE, None, config);
+                prefetch_ancestry_chain(repo, overlay, cs, config);
+                if hist_root.is_some() {
+                    prefetch_history_walk(repo, overlay, cs, &file_path, limit, false, config);
+                }
+            }
+        }
+        "blame" => {
+            if let Some((cs, file_path)) = parse_hash_and_path(rest) {
+                let _ = repo.get_derived(DERIVED_BLAME, &blame_key(&cs, &file_path));
+                let hist_root = prefetch_derived_tree_chain(repo, overlay, cs, DERIVED_HISTORY_TREE, Some(&file_path), config);
+                prefetch_ancestry_chain(repo, overlay, cs, config);
+                let root = prefetch_derived_tree_chain(repo, overlay, cs, DERIVED_ROOT_TREE, None, config);
+                if let Some(root_hash) = root {
+                    let _ = prefetch_path_in_tree(repo, overlay, root_hash, &file_path, true, config);
+                }
+                if hist_root.is_some() {
+                    prefetch_history_walk(repo, overlay, cs, &file_path, READ_HISTORY_HOPS_MAX, true, config);
+                }
+            }
+        }
+        _ => prefetch(overlay, hints(request, config), config),
     }
 }
 
@@ -348,8 +698,40 @@ fn hints_of(request: &Request, config: &StepConfig) -> Vec<(Namespace, Hash)> {
             _ => Vec::new(),
         },
         ("POST", "land") => changesets(rest.rsplit('/').next().unwrap_or_default()),
-        ("POST", "rebase") | ("GET", "diff" | "merge-base" | "is-ancestor") => changesets(rest),
-        ("GET", "changeset" | "root-tree" | "history" | "blame" | "file") => changesets(first),
+        ("POST", "rebase") => changesets(rest),
+        ("GET", "diff") => changesets(rest)
+            .into_iter()
+            .flat_map(|(_, key)| [(Namespace::Derived(DERIVED_ROOT_TREE), key), (Namespace::Changeset, key)])
+            .collect(),
+        ("GET", "merge-base" | "is-ancestor") => changesets(rest)
+            .into_iter()
+            .flat_map(|(_, key)| [(Namespace::Derived(DERIVED_ANCESTRY), key), (Namespace::Changeset, key)])
+            .collect(),
+        ("GET", "root-tree" | "file") => changesets(first)
+            .into_iter()
+            .flat_map(|(_, key)| [(Namespace::Derived(DERIVED_ROOT_TREE), key), (Namespace::Changeset, key)])
+            .collect(),
+        ("GET", "history") => changesets(first)
+            .into_iter()
+            .flat_map(|(_, key)| {
+                [
+                    (Namespace::Derived(DERIVED_HISTORY_TREE), key),
+                    (Namespace::Derived(DERIVED_ANCESTRY), key),
+                    (Namespace::Changeset, key),
+                ]
+            })
+            .collect(),
+        ("GET", "blame") => match parse_hash_and_path(rest) {
+            Some((key, file_path)) => vec![
+                (Namespace::Derived(DERIVED_BLAME), blame_key(&key, &file_path)),
+                (Namespace::Derived(DERIVED_HISTORY_TREE), key),
+                (Namespace::Derived(DERIVED_ANCESTRY), key),
+                (Namespace::Derived(DERIVED_ROOT_TREE), key),
+                (Namespace::Changeset, key),
+            ],
+            None => changesets(first),
+        },
+        ("GET", "changeset") => changesets(first),
         _ => Vec::new(),
     }
 }

@@ -2,7 +2,14 @@
 
 Version control for agent swarms, after Anthropic's Scion: the server commits, rebases, merges and lands; clients fetch only the trees and blobs they ask for; the repository lives in any object store (a directory, S3, Postgres, memory). Rust, std only, TigerStyle, tested by a deterministic simulator.
 
-docs/DESIGN.md has the design and the numbers it is measured against. AGENTS.md has how to work here. [site/](site/README.md) has the static documentation site and design system ([site/ds/](site/ds/index.html)).
+docs/DESIGN.md has the design and the numbers it is measured against. [docs/BRIDGE.md](docs/BRIDGE.md) and [sdk/bridge/](sdk/bridge/) provide a zero-dependency TypeScript/Bun SDK for rolling your own Nanoversion <-> GitHub bridge in GitHub Actions CI. AGENTS.md has how to work here. [site/](site/README.md) has the static documentation site and design system ([site/ds/](site/ds/index.html)).
+
+## CLI
+
+Install `nv` and `nv-server` with `curl -fsSL https://nanoversion.nanocode.xyz/install.sh | sh` or build from source (`cargo build --release -p nv -p nv-server`).
+
+- Working copy: `init`, `clone`, `status`, `diff`, `commit`, `land` (supports one-shot `-m`), `sync`, `switch`, `reset` (respects `.gitignore` and `.nvignore`).
+- Checkout-free & server-native (`--server URL` or `NV_SERVER`): `write` (`--put`, `--exec`, `--link`, `--delete`, or stdin), `ls`, `cat`, `show`, `diff FROM [TO] [--stat]`, `log`, `blame`, `refs`, `branch`, `cas`, `merge-base`, `is-ancestor`, `rebase`, `merge`, `info`. Pass `--json` for machine-readable output.
 
 ```
 scripts/check

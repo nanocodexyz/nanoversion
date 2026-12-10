@@ -16,6 +16,7 @@ export interface Context {
   pending: Map<string, Pending>;
   inflight: Held | null;
   index: Lookaside | null;
+  skipRecomputable?: boolean;
   fresh: { has(id: string): boolean };
   refs: HostRefs;
   counters: Counters;

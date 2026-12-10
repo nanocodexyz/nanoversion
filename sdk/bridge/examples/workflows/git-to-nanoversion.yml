@@ -1,0 +1,33 @@
+name: Sync Git to Nanoversion
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: nanoversion-bridge-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  git-to-nanoversion:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Import new commits into Nanoversion
+        env:
+          NV_URL: https://nanoversion.nanocode.xyz/my-repo
+          # Optional: set NV_TOKEN for self-hosted servers with auth enabled
+          # NV_TOKEN: ${{ secrets.NV_TOKEN }}
+        run: |
+          bunx @nanoversion/bridge git-to-nv \
+            --branch "${{ github.ref_name }}" \
+            --nv-ref "${{ github.ref_name }}" \
+            --mode commits

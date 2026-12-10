@@ -4,13 +4,14 @@ import { type ChangesetJson, type EntryJson, type EntryKind } from "./ui/wire";
 
 const GIT_PATH = /^\/([a-z0-9][a-z0-9_-]{0,62})\.git(?:\/(.*))?$/;
 const FETCH_PARALLEL = 16;
-const COMMITS_MAX = 512;
+const COMMITS_MAX = 4096;
 const SIDEBAND_64K_CHUNK = 65500;
 const SIDEBAND_1K_CHUNK = 995;
 const CACHE_ENTRIES_MAX = 50000;
 const GIT_COMMIT_TYPE = 1;
 const GIT_TREE_TYPE = 2;
 const GIT_BLOB_TYPE = 3;
+const READ_ONLY_MESSAGE = "read-only git mirror; write with nv or sync via the GitHub Bridge SDK (sdk/bridge)\n";
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -158,11 +159,24 @@ async function readRequestBytes(request: Request): Promise<Uint8Array> {
   return new Uint8Array(await request.arrayBuffer());
 }
 
-function parseUploadPackRequest(bytes: Uint8Array): { wants: string[]; haves: Set<string>; caps: Set<string> } {
+interface UploadPackRequest {
+  wants: string[];
+  haves: string[];
+  clientShallows: Set<string>;
+  deepen: number | null;
+  done: boolean;
+  caps: Set<string>;
+}
+
+function parseUploadPackRequest(bytes: Uint8Array): UploadPackRequest {
   const wants: string[] = [];
   const wantSet = new Set<string>();
-  const haves = new Set<string>();
+  const haves: string[] = [];
+  const haveSet = new Set<string>();
+  const clientShallows = new Set<string>();
   const caps = new Set<string>();
+  let deepen: number | null = null;
+  let done = false;
   let offset = 0;
   let sawFirstWant = false;
   while (offset + 4 <= bytes.length) {
@@ -188,12 +202,22 @@ function parseUploadPackRequest(bytes: Uint8Array): { wants: string[]; haves: Se
       }
     } else if (payload.startsWith("have ")) {
       const oid = payload.slice(5).trim().split(/\s+/)[0] ?? "";
-      if (/^[0-9a-f]{40}$/.test(oid)) haves.add(oid);
+      if (/^[0-9a-f]{40}$/.test(oid) && !haveSet.has(oid)) {
+        haveSet.add(oid);
+        haves.push(oid);
+      }
+    } else if (payload.startsWith("shallow ")) {
+      const oid = payload.slice(8).trim().split(/\s+/)[0] ?? "";
+      if (/^[0-9a-f]{40}$/.test(oid)) clientShallows.add(oid);
+    } else if (payload.startsWith("deepen ")) {
+      const parsed = Number(payload.slice(7).trim());
+      if (Number.isInteger(parsed) && parsed >= 1) deepen = parsed;
     } else if (payload === "done") {
+      done = true;
       break;
     }
   }
-  return { wants, haves, caps };
+  return { wants, haves, clientShallows, deepen, done, caps };
 }
 
 function toGitRefName(nvRef: string): string {
@@ -367,48 +391,139 @@ async function buildGraph(repo: Repo, keepBodies: boolean): Promise<BuiltGraph |
   };
 }
 
-function collectWantedObjects(graph: BuiltGraph, wants: string[]): GitObject[] {
-  const includedCommits = new Set<string>();
-  const stack: string[] = [];
-  for (const want of wants) {
-    const nvId = graph.gitCommitToNv.get(want);
-    if (nvId !== undefined && !includedCommits.has(nvId)) {
-      includedCommits.add(nvId);
-      stack.push(nvId);
+interface UploadPackSelection {
+  objects: GitObject[];
+  commonHave: string | null;
+  newShallows: string[];
+  unshallows: string[];
+}
+
+function selectUploadPack(graph: BuiltGraph, req: UploadPackRequest): UploadPackSelection {
+  let commonHave: string | null = null;
+  const excludedCommits = new Set<string>();
+  const haveQueue: string[] = [];
+  for (const have of req.haves) {
+    const nvId = graph.gitCommitToNv.get(have);
+    if (nvId === undefined) continue;
+    if (commonHave === null) commonHave = have;
+    if (!excludedCommits.has(nvId)) {
+      excludedCommits.add(nvId);
+      haveQueue.push(nvId);
     }
   }
-  while (stack.length > 0) {
-    const nvId = stack.pop() as string;
+  let haveHead = 0;
+  while (haveHead < haveQueue.length) {
+    const nvId = haveQueue[haveHead++];
+    const gitSha = graph.nvToGitCommit.get(nvId);
+    if (gitSha !== undefined && req.clientShallows.has(gitSha)) continue;
     const cs = graph.changesets.get(nvId);
     if (cs === undefined) continue;
     for (const parent of cs.parents) {
-      if (graph.changesets.has(parent) && !includedCommits.has(parent)) {
-        includedCommits.add(parent);
-        stack.push(parent);
+      if (graph.changesets.has(parent) && !excludedCommits.has(parent)) {
+        excludedCommits.add(parent);
+        haveQueue.push(parent);
       }
     }
+  }
+  const includedCommits = new Set<string>();
+  const depthByNv = new Map<string, number>();
+  const wantQueue: { nvId: string; depth: number }[] = [];
+  for (const want of req.wants) {
+    const nvId = graph.gitCommitToNv.get(want);
+    if (nvId === undefined || excludedCommits.has(nvId) || depthByNv.has(nvId)) continue;
+    depthByNv.set(nvId, 1);
+    wantQueue.push({ nvId, depth: 1 });
+  }
+  let wantHead = 0;
+  while (wantHead < wantQueue.length && includedCommits.size < COMMITS_MAX) {
+    const { nvId, depth } = wantQueue[wantHead++];
+    if (includedCommits.has(nvId) || excludedCommits.has(nvId)) continue;
+    const cs = graph.changesets.get(nvId);
+    if (cs === undefined) continue;
+    includedCommits.add(nvId);
+    if (req.deepen !== null && depth >= req.deepen) continue;
+    for (const parent of cs.parents) {
+      if (!graph.changesets.has(parent) || excludedCommits.has(parent) || includedCommits.has(parent)) continue;
+      if (!depthByNv.has(parent)) {
+        depthByNv.set(parent, depth + 1);
+        wantQueue.push({ nvId: parent, depth: depth + 1 });
+      }
+    }
+  }
+  const newShallows: string[] = [];
+  const newShallowSet = new Set<string>();
+  for (const nvId of includedCommits) {
+    const cs = graph.changesets.get(nvId);
+    const gitSha = graph.nvToGitCommit.get(nvId);
+    if (cs === undefined || gitSha === undefined) continue;
+    const hasOmittedParent = cs.parents.some(
+      (parent) => graph.nvToGitCommit.has(parent) && !includedCommits.has(parent) && !excludedCommits.has(parent),
+    );
+    if (hasOmittedParent && !req.clientShallows.has(gitSha)) {
+      newShallows.push(gitSha);
+      newShallowSet.add(gitSha);
+    }
+  }
+  const unshallows: string[] = [];
+  if (req.deepen !== null) {
+    for (const sha of req.clientShallows) {
+      if (newShallowSet.has(sha)) continue;
+      const nvId = graph.gitCommitToNv.get(sha);
+      if (nvId === undefined) continue;
+      const cs = graph.changesets.get(nvId);
+      if (cs === undefined) continue;
+      const allParentsAvailable = cs.parents.every(
+        (parent) => !graph.nvToGitCommit.has(parent) || includedCommits.has(parent) || excludedCommits.has(parent),
+      );
+      if (allParentsAvailable) unshallows.push(sha);
+    }
+  }
+  const excludedTrees = new Set<string>();
+  const excludedBlobs = new Set<string>();
+  const excludedGitShas = new Set<string>();
+  const markExcludedTree = (nvTreeHash: string): void => {
+    if (excludedTrees.has(nvTreeHash)) return;
+    excludedTrees.add(nvTreeHash);
+    const treeSha = graph.nvTreeToGitSha.get(nvTreeHash);
+    if (treeSha !== undefined) excludedGitShas.add(toHex(treeSha));
+    const entries = graph.trees.get(nvTreeHash) ?? [];
+    for (const entry of entries) {
+      if (entry.kind === "dir") {
+        markExcludedTree(entry.hash);
+      } else {
+        excludedBlobs.add(entry.hash);
+        const blobSha = graph.nvBlobToGitSha.get(entry.hash);
+        if (blobSha !== undefined) excludedGitShas.add(toHex(blobSha));
+      }
+    }
+  };
+  for (const nvId of excludedCommits) {
+    const gitSha = graph.nvToGitCommit.get(nvId);
+    if (gitSha !== undefined) excludedGitShas.add(gitSha);
+    const rootTree = graph.rootTrees.get(nvId);
+    if (rootTree !== undefined) markExcludedTree(rootTree);
   }
   const objects = new Map<string, GitObject>();
   const seenTrees = new Set<string>();
   const addTree = (nvTreeHash: string): void => {
-    if (seenTrees.has(nvTreeHash)) return;
+    if (seenTrees.has(nvTreeHash) || excludedTrees.has(nvTreeHash)) return;
     seenTrees.add(nvTreeHash);
     const treeSha = graph.nvTreeToGitSha.get(nvTreeHash);
     if (treeSha !== undefined) {
       const treeHex = toHex(treeSha);
       const treeObj = graph.treeObjects.get(treeHex);
-      if (treeObj !== undefined) objects.set(treeHex, treeObj);
+      if (treeObj !== undefined && !excludedGitShas.has(treeHex)) objects.set(treeHex, treeObj);
     }
     const entries = graph.trees.get(nvTreeHash) ?? [];
     for (const entry of entries) {
       if (entry.kind === "dir") {
         addTree(entry.hash);
-      } else {
+      } else if (!excludedBlobs.has(entry.hash)) {
         const blobSha = graph.nvBlobToGitSha.get(entry.hash);
         if (blobSha !== undefined) {
           const blobHex = toHex(blobSha);
           const blobObj = graph.blobObjects.get(blobHex);
-          if (blobObj !== undefined) objects.set(blobHex, blobObj);
+          if (blobObj !== undefined && !excludedGitShas.has(blobHex)) objects.set(blobHex, blobObj);
         }
       }
     }
@@ -422,7 +537,7 @@ function collectWantedObjects(graph: BuiltGraph, wants: string[]): GitObject[] {
     const rootTree = graph.rootTrees.get(nvId);
     if (rootTree !== undefined) addTree(rootTree);
   }
-  return Array.from(objects.values());
+  return { objects: Array.from(objects.values()), commonHave, newShallows, unshallows };
 }
 
 async function buildPack(objects: GitObject[]): Promise<Uint8Array> {
@@ -443,13 +558,21 @@ async function buildPack(objects: GitObject[]): Promise<Uint8Array> {
   return concatBytes([body, checksum]);
 }
 
-function buildSideBandResponse(pack: Uint8Array, caps: Set<string>): Uint8Array {
-  const nak = textEncoder.encode("0008NAK\n");
+function buildShallowSection(newShallows: string[], unshallows: string[]): Uint8Array[] {
+  const parts: Uint8Array[] = [];
+  for (const sha of newShallows) parts.push(pktLine("shallow " + sha + "\n"));
+  for (const sha of unshallows) parts.push(pktLine("unshallow " + sha + "\n"));
+  parts.push(textEncoder.encode("0000"));
+  return parts;
+}
+
+function buildSideBandResponse(pack: Uint8Array, caps: Set<string>, commonHave: string | null, shallowPrefix: Uint8Array[]): Uint8Array {
+  const ack = commonHave !== null ? pktLine("ACK " + commonHave + "\n") : textEncoder.encode("0008NAK\n");
   const use64k = caps.has("side-band-64k");
   const use1k = !use64k && caps.has("side-band");
-  if (!use64k && !use1k) return concatBytes([nak, pack]);
+  if (!use64k && !use1k) return concatBytes([...shallowPrefix, ack, pack]);
   const chunkMax = use64k ? SIDEBAND_64K_CHUNK : SIDEBAND_1K_CHUNK;
-  const frames: Uint8Array[] = [nak];
+  const frames: Uint8Array[] = [...shallowPrefix, ack];
   for (let offset = 0; offset < pack.length; offset += chunkMax) {
     const slice = pack.subarray(offset, Math.min(offset + chunkMax, pack.length));
     const bandPayload = new Uint8Array(1 + slice.length);
@@ -474,7 +597,7 @@ export async function handleGit(request: Request, _env: UiEnv, _context: Executi
     return new Response("method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
   }
   if (rest === "git-receive-pack") {
-    return new Response("read-only git mirror; push with nv\n", {
+    return new Response(READ_ONLY_MESSAGE, {
       status: 403,
       headers: { "content-type": "text/plain; charset=utf-8" },
     });
@@ -487,7 +610,7 @@ export async function handleGit(request: Request, _env: UiEnv, _context: Executi
       }
       const service = url.searchParams.get("service");
       if (service === "git-receive-pack") {
-        return new Response("read-only git mirror; push with nv\n", {
+        return new Response(READ_ONLY_MESSAGE, {
           status: 403,
           headers: { "content-type": "text/plain; charset=utf-8" },
         });
@@ -500,7 +623,7 @@ export async function handleGit(request: Request, _env: UiEnv, _context: Executi
       }
       const graph = await buildGraph(repo, false);
       if (graph === null) return new Response("repository not found\n", { status: 404 });
-      const caps = "side-band-64k ofs-delta no-progress symref=HEAD:" + graph.headRef + " agent=nanoversion/0.1";
+      const caps = "multi_ack_detailed side-band-64k ofs-delta shallow no-progress symref=HEAD:" + graph.headRef + " agent=nanoversion/0.1";
       const chunks: Uint8Array[] = [
         pktLine("# service=git-upload-pack\n"),
         textEncoder.encode("0000"),
@@ -524,8 +647,8 @@ export async function handleGit(request: Request, _env: UiEnv, _context: Executi
         return new Response("method not allowed\n", { status: 405, headers: { allow: "POST" } });
       }
       const reqBytes = await readRequestBytes(request);
-      const { wants, caps } = parseUploadPackRequest(reqBytes);
-      if (wants.length === 0) {
+      const req = parseUploadPackRequest(reqBytes);
+      if (req.wants.length === 0) {
         return new Response("0008NAK\n", {
           status: 200,
           headers: {
@@ -536,14 +659,39 @@ export async function handleGit(request: Request, _env: UiEnv, _context: Executi
       }
       const graph = await buildGraph(repo, true);
       if (graph === null) return new Response("repository not found\n", { status: 404 });
-      for (const want of wants) {
+      for (const want of req.wants) {
         if (!graph.gitCommitToNv.has(want)) {
           return new Response("unknown want " + want + "\n", { status: 400 });
         }
       }
-      const objects = collectWantedObjects(graph, wants);
-      const pack = await buildPack(objects);
-      const responseBody = buildSideBandResponse(pack, caps);
+      const selection = selectUploadPack(graph, req);
+      const shallowPrefix = req.deepen !== null ? buildShallowSection(selection.newShallows, selection.unshallows) : [];
+      if (!req.done && req.deepen !== null && req.haves.length === 0) {
+        return new Response(concatBytes(shallowPrefix), {
+          status: 200,
+          headers: {
+            "content-type": "application/x-git-upload-pack-result",
+            "cache-control": "no-cache",
+          },
+        });
+      }
+      if (!req.done && req.haves.length > 0) {
+        const ackParts: Uint8Array[] = [...shallowPrefix];
+        if (selection.commonHave !== null && req.caps.has("multi_ack_detailed")) {
+          ackParts.push(pktLine("ACK " + selection.commonHave + " common\n"));
+          ackParts.push(pktLine("ACK " + selection.commonHave + " ready\n"));
+        }
+        ackParts.push(textEncoder.encode("0008NAK\n"));
+        return new Response(concatBytes(ackParts), {
+          status: 200,
+          headers: {
+            "content-type": "application/x-git-upload-pack-result",
+            "cache-control": "no-cache",
+          },
+        });
+      }
+      const pack = await buildPack(selection.objects);
+      const responseBody = buildSideBandResponse(pack, req.caps, selection.commonHave, shallowPrefix);
       return new Response(responseBody, {
         status: 200,
         headers: {

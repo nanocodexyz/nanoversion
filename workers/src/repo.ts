@@ -28,6 +28,8 @@ export const FLUSH_RETRY_MS = 1000;
 export const TRAIN_IDLE_DELAY_MS = 5_000;
 export const PACK_READ_GAP_BYTES_MAX = 256 * 1024;
 export const CHANGESET_NEIGHBORS_MAX = 4096;
+const LOG_CHANGESET_NEIGHBORS_MAX = 512;
+const LOG_CHANGESET_NEIGHBORS_BYTES_MAX = 512 * 1024;
 const CHANGESET_PREFIX = "changeset/";
 const INDEX_TAG_CHANGESET = 2;
 export const DICTIONARY_RECHECK_MS = 30_000;
@@ -1122,6 +1124,22 @@ export class RepoObject extends DurableObject<Env> {
           spilledByBatch.set(seq, group);
         }
         group.items.push({ id: entry.id, offset: entry.offset, length: entry.length });
+      }
+    }
+    if (batches.size > 0 && this.log.size > batches.size) {
+      let extraCount = 0;
+      let extraBytes = 0;
+      const ordered = [...this.log.values()];
+      for (let index = ordered.length - 1; index >= 0 && extraCount < LOG_CHANGESET_NEIGHBORS_MAX && extraBytes < LOG_CHANGESET_NEIGHBORS_BYTES_MAX; index--) {
+        const batch = ordered[index];
+        if (batch.bytes === null || batches.has(batch.seq)) continue;
+        for (const entry of batch.entries) {
+          if (extraCount >= LOG_CHANGESET_NEIGHBORS_MAX || extraBytes >= LOG_CHANGESET_NEIGHBORS_BYTES_MAX) break;
+          if (!entry.id.startsWith(CHANGESET_PREFIX) || !take(entry.id)) continue;
+          found.push([entry.id, batch.bytes.subarray(entry.offset, entry.offset + entry.length)]);
+          extraCount++;
+          extraBytes += entry.length;
+        }
       }
     }
     for (const [key, index] of packIndexes) {

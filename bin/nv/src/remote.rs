@@ -1,6 +1,7 @@
 use crate::error::{NvError, io, state};
 use nanoversion_protocol::{RemoteConfig, RemoteRepo};
 
+pub const SERVER_ENV: &str = "NV_SERVER";
 pub const TOKEN_ENV: &str = "NV_TOKEN";
 pub const TOKENS_FILE_ENV: &str = "NV_TOKENS_FILE";
 pub const INSECURE_ENV: &str = "NV_INSECURE_TRANSPORT";
@@ -8,6 +9,10 @@ pub const TOKENS_FILE_BYTES_MAX: u64 = 1024 * 1024;
 
 fn environment(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+pub fn server_from_env() -> Option<String> {
+    environment(SERVER_ENV)
 }
 
 fn tokens_file() -> Option<std::path::PathBuf> {

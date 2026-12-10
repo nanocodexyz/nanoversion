@@ -175,6 +175,7 @@ export class Combiner {
   read(call: Call): Promise<Answer> {
     const context = newContext(this.repo, this.cache, new RefOverlay(this.published));
     context.index = this.storage.readIndexed;
+    context.skipRecomputable = true;
     return run(this.engines, this.bucket, context, call);
   }
 
@@ -259,6 +260,7 @@ export class Combiner {
     if (this.dictionary() !== null || ids.length === 0 || !this.isIdle()) return;
     const context = newContext(this.repo, this.cache, new RefOverlay(this.published));
     context.index = this.storage.readIndexed;
+    context.skipRecomputable = true;
     const answer = await run(engines, this.bucket, context, { method: "POST", target: TRAIN_BYTES_PATH, body: encodeWants(ids) });
     if (answer.status === 200 && answer.body.length > 0) this.offerTrained(answer.body);
   }
@@ -319,6 +321,7 @@ export class Combiner {
     const overlay = new RefOverlay(this.speculative);
     const context = newContext(this.repo, this.cache, overlay, this.held);
     context.index = this.storage.readIndexed;
+    context.skipRecomputable = true;
     const written = new Map<string, Pending>();
     context.fresh = this.created;
     for (const call of batch) {
